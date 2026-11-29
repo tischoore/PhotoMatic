@@ -559,7 +559,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 20);
+        assert_eq!(db.schema_version().unwrap(), 21);
 
         std::fs::remove_file(&path).ok();
     }

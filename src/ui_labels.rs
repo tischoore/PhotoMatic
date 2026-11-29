@@ -182,6 +182,8 @@ pub const ALBUM_VIEW_DESIGN_MODE: &str = "De&sign Mode";
 // ---- Album window: the Designs strip's context menu, and the photo-area popup ----
 pub const ALBUM_DESIGN_DELETE: &str = "&Delete Design";
 pub const ALBUM_POPUP_DELETE: &str = "&Delete";
+/// The photo-area popup's border colour button: opens the standard Windows colour dialog.
+pub const ALBUM_POPUP_BORDER_COLOR: &str = "&Color...";
 /// The "+ New Design" kind menu (double-sided albums).
 pub const ALBUM_NEW_PAGE_DESIGN: &str = "One &Page Design";
 pub const ALBUM_NEW_SPREAD_DESIGN: &str = "&Spread Design";
@@ -380,8 +382,8 @@ mod tests {
             &[ALBUM_DESIGN_DELETE][..],
             &[ALBUM_NEW_PAGE_DESIGN, ALBUM_NEW_SPREAD_DESIGN][..],
             &[ALBUM_REMOVE_PHOTO][..],
-            // The photo-area popup is a window of its own: its Delete button is its only access key.
-            &[ALBUM_POPUP_DELETE][..],
+            // The photo-area popup is a window of its own, with its own access keys.
+            &[ALBUM_POPUP_DELETE, ALBUM_POPUP_BORDER_COLOR][..],
         ] {
             assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");
         }

@@ -417,9 +417,13 @@ pub fn rescale(area: &DesignAreaRecord, kind: DesignKind, old_page_mm: (f64, f64
     let (sx, sy) = (new_page_mm.0 / old_page_mm.0.max(EPSILON), new_page_mm.1 / old_page_mm.1.max(EPSILON));
     let g = geom(area);
     let scaled = Geom { center: (g.center.0 * sx, g.center.1 * sy), size: (g.size.0 * sx, g.size.1 * sy), ..g };
-    // A rounded corner stays round: its radius follows the smaller of the two scalings.
-    let radius = area.corner_radius_mm * sx.min(sy);
-    with_geom(&DesignAreaRecord { corner_radius_mm: radius, ..area.clone() }, fit_into(&scaled, design_extent(kind, new_page_mm)))
+    // A rounded corner stays round and a border stays even: both follow the smaller scaling.
+    let scaled_record = DesignAreaRecord {
+        corner_radius_mm: area.corner_radius_mm * sx.min(sy),
+        border_width_mm: area.border_width_mm * sx.min(sy),
+        ..area.clone()
+    };
+    with_geom(&scaled_record, fit_into(&scaled, design_extent(kind, new_page_mm)))
 }
 
 // ---- Rounded corners ----
@@ -439,10 +443,44 @@ pub fn parse_corner_radius(text: &str, size: (f64, f64)) -> Result<f64, ()> {
     }
 }
 
-/// A corner radius as the popup shows it: "0", "3", "2.5" (at most two decimals).
-pub fn format_corner_radius(mm: f64) -> String {
+/// A length in mm as the popup shows it: "0", "3", "2.5" (at most two decimals).
+pub fn format_mm(mm: f64) -> String {
     let text = format!("{:.2}", (mm * 100.0).round() / 100.0);
     text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Parses the popup's Border width box: a number of mm, 0 or more (`.` or `,` as the decimal
+/// separator), capped at half the area's shorter side, where the border fills the whole area.
+pub fn parse_border_width(text: &str, size: (f64, f64)) -> Result<f64, ()> {
+    parse_corner_radius(text, size)
+}
+
+/// Area `g`'s border, `width` mm wide inside its edge and following its corners rounded by
+/// `radius`: the outer outline and, unless the border fills the whole area, the inner one (the
+/// area inset by `width` on every side, its corners rounded by what is left of `radius`).
+/// `None` when there is no border.
+pub fn border_rings(g: &Geom, radius: f64, width: f64) -> Option<(Vec<Point>, Option<Vec<Point>>)> {
+    if !(width >= 0.01) {
+        return None;
+    }
+    let radius = radius.min(max_corner_radius(g.size));
+    let outer = rounded_outline(g, radius);
+    let inner_size = (g.size.0 - 2.0 * width, g.size.1 - 2.0 * width);
+    if inner_size.0 < 0.01 || inner_size.1 < 0.01 {
+        return Some((outer, None));
+    }
+    let inner = Geom { size: inner_size, ..*g };
+    Some((outer, Some(rounded_outline(&inner, (radius - width).max(0.0)))))
+}
+
+/// A 0xRRGGBB colour as a Win32 COLORREF (0x00BBGGRR).
+pub fn rgb_to_colorref(rgb: u32) -> u32 {
+    ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)
+}
+
+/// A Win32 COLORREF (0x00BBGGRR) as a 0xRRGGBB colour.
+pub fn colorref_to_rgb(colorref: u32) -> u32 {
+    rgb_to_colorref(colorref & 0xFF_FFFF)
 }
 
 /// Segments per rounded corner in `rounded_outline`.
@@ -942,6 +980,8 @@ mod tests {
             layer,
             letter_order: letter,
             corner_radius_mm: 0.0,
+            border_width_mm: 0.0,
+            border_color: 0,
         }
     }
 
@@ -1528,10 +1568,68 @@ mod tests {
 
     #[test]
     fn corner_radii_are_shown_without_trailing_zeros() {
-        assert_eq!(format_corner_radius(0.0), "0");
-        assert_eq!(format_corner_radius(3.0), "3");
-        assert_eq!(format_corner_radius(2.5), "2.5");
-        assert_eq!(format_corner_radius(1.234), "1.23");
+        assert_eq!(format_mm(0.0), "0");
+        assert_eq!(format_mm(3.0), "3");
+        assert_eq!(format_mm(2.5), "2.5");
+        assert_eq!(format_mm(1.234), "1.23");
+    }
+
+    #[test]
+    fn a_border_width_is_a_non_negative_number_capped_at_half_the_short_side() {
+        assert_eq!(parse_border_width("1,5", (40.0, 20.0)), Ok(1.5));
+        assert_eq!(parse_border_width("0", (40.0, 20.0)), Ok(0.0));
+        assert_eq!(parse_border_width("30", (40.0, 20.0)), Ok(10.0));
+        assert!(parse_border_width("-2", (40.0, 20.0)).is_err());
+        assert!(parse_border_width("thick", (40.0, 20.0)).is_err());
+    }
+
+    #[test]
+    fn no_width_means_no_border() {
+        let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
+        assert!(border_rings(&g, 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn a_border_lies_inside_the_area_edge() {
+        let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
+        let (outer, inner) = border_rings(&g, 0.0, 2.0).unwrap();
+        assert_eq!(outer, g.corners().to_vec());
+        assert_eq!(inner.unwrap(), Geom { size: (36.0, 16.0), ..g }.corners().to_vec());
+    }
+
+    #[test]
+    fn a_borders_inner_corners_are_rounded_by_what_is_left_of_the_radius() {
+        let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
+        let (outer, inner) = border_rings(&g, 5.0, 2.0).unwrap();
+        assert_eq!(outer, rounded_outline(&g, 5.0));
+        assert_eq!(inner.unwrap(), rounded_outline(&Geom { size: (36.0, 16.0), ..g }, 3.0));
+        // A border wider than the radius leaves square inner corners.
+        let (_, inner) = border_rings(&g, 2.0, 3.0).unwrap();
+        assert_eq!(inner.unwrap(), Geom { size: (34.0, 14.0), ..g }.corners().to_vec());
+    }
+
+    #[test]
+    fn a_border_turns_with_its_area_and_can_fill_it() {
+        let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 30.0 };
+        let (_, inner) = border_rings(&g, 0.0, 2.0).unwrap();
+        assert_eq!(inner.unwrap(), Geom { size: (36.0, 16.0), ..g }.corners().to_vec());
+        let (_, inner) = border_rings(&g, 0.0, 10.0).unwrap();
+        assert!(inner.is_none());
+    }
+
+    #[test]
+    fn colours_convert_to_and_from_colorref() {
+        assert_eq!(rgb_to_colorref(0x112233), 0x332211);
+        assert_eq!(colorref_to_rgb(0x332211), 0x112233);
+        assert_eq!(colorref_to_rgb(rgb_to_colorref(0xABCDEF)), 0xABCDEF);
+        assert_eq!(rgb_to_colorref(0), 0);
+    }
+
+    #[test]
+    fn rescaling_keeps_a_border_even() {
+        let a = DesignAreaRecord { border_width_mm: 3.0, ..area(1, (50.0, 50.0), (20.0, 20.0), 1, 0) };
+        let turned = rescale(&a, DesignKind::Page, A4, (297.0, 210.0));
+        assert!((turned.border_width_mm - 3.0 * 210.0 / 297.0).abs() < 1e-9);
     }
 
     #[test]

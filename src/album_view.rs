@@ -193,6 +193,12 @@ pub struct AlbumView {
     pending_pick: Cell<Option<(i64, i64)>>,
     /// The filled photo area the canvas's context menu (Remove Photo) was opened on.
     area_context: Cell<Option<i64>>,
+    /// Set while the popup's colour dialog is open, so the popup stays open behind it.
+    choosing_color: Cell<bool>,
+    /// The colour dialog's 16 custom colours (COLORREFs), kept for the session.
+    custom_colors: RefCell<[u32; 16]>,
+    /// The brush painting the popup's colour swatch, with the 0xRRGGBB colour it was made for.
+    swatch_brush: Cell<Option<(u32, winapi::shared::windef::HBRUSH)>>,
     /// Album mode: a Ctrl+drag moving a placed photo inside its area (the live crop is kept in
     /// `photos`; `start` is put back on Esc).
     photo_pan: Cell<Option<PhotoPan>>,
@@ -408,7 +414,7 @@ pub struct AlbumView {
     // ---- The photo-area popup: a small tool window shown beside a clicked area ----
     #[nwg_control(
         parent: Some(&data.window),
-        size: (292, 215),
+        size: (292, 280),
         position: (0, 0),
         title: "Photo Area",
         flags: "WINDOW",
@@ -442,7 +448,26 @@ pub struct AlbumView {
     #[nwg_control(parent: area_popup, text: "", position: (144, 105), size: (120, 24))]
     popup_radius_input: nwg::TextInput,
 
-    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_DELETE, position: (154, 142), size: (110, 28))]
+    #[nwg_control(parent: area_popup, text: "Border width (mm):", position: (12, 140), size: (128, 22))]
+    popup_border_caption: nwg::Label,
+
+    /// The border's width, drawn inside the area's edge; saved on Enter or when focus leaves
+    /// it (`commit_border_width`); an invalid width reverts.
+    #[nwg_control(parent: area_popup, text: "", position: (144, 137), size: (120, 24))]
+    popup_border_input: nwg::TextInput,
+
+    #[nwg_control(parent: area_popup, text: "Border color:", position: (12, 174), size: (128, 22))]
+    popup_color_caption: nwg::Label,
+
+    /// The border color, painted through `WM_CTLCOLORSTATIC` in the popup's handler.
+    #[nwg_control(parent: area_popup, text: "", position: (144, 171), size: (36, 24), ex_flags: winapi::um::winuser::WS_EX_STATICEDGE)]
+    popup_color_swatch: nwg::Label,
+
+    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_BORDER_COLOR, position: (186, 169), size: (78, 28))]
+    #[nwg_events(OnButtonClick: [AlbumView::choose_border_color])]
+    popup_color_button: nwg::Button,
+
+    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_DELETE, position: (154, 208), size: (110, 28))]
     #[nwg_events(OnButtonClick: [AlbumView::delete_popup_area])]
     popup_delete_button: nwg::Button,
 
@@ -798,6 +823,8 @@ impl AlbumView {
                 layer: album_designs::next_layer(&others),
                 letter_order: album_designs::next_letter(&others),
                 corner_radius_mm: 0.0,
+                border_width_mm: 0.0,
+                border_color: 0,
             };
             db.create_area(&album_designs::with_geom(&blank, g)).map(|_| ())
         });
@@ -1061,7 +1088,13 @@ impl AlbumView {
         self.popup_letter_combo.set_collection((0..areas.len() as i64).map(album_designs::order_letter).collect());
         self.popup_letter_combo.set_selection(Some(area.letter_order as usize));
         self.popup_layer_input.set_text(&area.layer.to_string());
-        self.popup_radius_input.set_text(&album_designs::format_corner_radius(area.corner_radius_mm));
+        self.popup_radius_input.set_text(&album_designs::format_mm(area.corner_radius_mm));
+        self.popup_border_input.set_text(&album_designs::format_mm(area.border_width_mm));
+        if let Some(swatch) = self.popup_color_swatch.handle.hwnd() {
+            unsafe {
+                winapi::um::winuser::InvalidateRect(swatch, std::ptr::null(), 1);
+            }
+        }
         self.filling.set(false);
     }
 
@@ -1109,7 +1142,7 @@ impl AlbumView {
                 let changed = album_designs::set_layer(&self.areas.borrow(), id, layer);
                 self.change_designs(|db, _| db.update_areas(&changed));
             }
-            _ => self.fill_popup(id),
+            _ => self.popup_layer_input.set_text(&area.layer.to_string()),
         }
     }
 
@@ -1126,14 +1159,90 @@ impl AlbumView {
             Ok(radius) if (radius - area.corner_radius_mm).abs() > 1e-9 => {
                 self.change_designs(|db, _| db.update_area(&DesignAreaRecord { corner_radius_mm: radius, ..area.clone() }));
             }
-            _ => self.fill_popup(id),
+            _ => self.popup_radius_input.set_text(&album_designs::format_mm(area.corner_radius_mm)),
         }
     }
 
-    /// Enter in the popup, or the popup losing activation: both its boxes are committed.
+    /// Commits the popup's Border width box (Enter, or focus leaving it): a width of 0 mm or
+    /// more is saved (capped at half the area's shorter side), anything else is put back.
+    fn commit_border_width(&self) {
+        let Some(id) = self.popup_area.get() else { return };
+        if self.filling.get() {
+            return;
+        }
+        let Some(area) = self.areas.borrow().iter().find(|a| a.id == id).cloned() else { return };
+        let size = (area.width_mm, area.height_mm);
+        match album_designs::parse_border_width(&self.popup_border_input.text(), size) {
+            Ok(width) if (width - area.border_width_mm).abs() > 1e-9 => {
+                self.change_designs(|db, _| db.update_area(&DesignAreaRecord { border_width_mm: width, ..area.clone() }));
+            }
+            _ => self.popup_border_input.set_text(&album_designs::format_mm(area.border_width_mm)),
+        }
+    }
+
+    /// Enter in the popup, or the popup losing activation: all its boxes are committed. Saving
+    /// one refills the popup from the saved area, so every box's text is read first and put
+    /// back before its own commit.
     fn commit_popup_boxes(&self) {
+        if self.filling.get() {
+            return;
+        }
+        let (radius, border) = (self.popup_radius_input.text(), self.popup_border_input.text());
         self.commit_layer();
+        self.popup_radius_input.set_text(&radius);
         self.commit_corner_radius();
+        self.popup_border_input.set_text(&border);
+        self.commit_border_width();
+    }
+
+    /// The popup's Colour... button: the standard Windows colour dialog, starting at the area's
+    /// border colour; OK saves the chosen colour.
+    fn choose_border_color(&self) {
+        use winapi::um::commdlg::{ChooseColorW, CHOOSECOLORW, CC_FULLOPEN, CC_RGBINIT};
+        let Some(id) = self.popup_area.get() else { return };
+        let Some(area) = self.areas.borrow().iter().find(|a| a.id == id).cloned() else { return };
+        self.commit_popup_boxes();
+        let mut custom = *self.custom_colors.borrow();
+        let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+        cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+        cc.hwndOwner = self.area_popup.handle.hwnd().unwrap_or(std::ptr::null_mut());
+        cc.rgbResult = album_designs::rgb_to_colorref(area.border_color);
+        cc.lpCustColors = custom.as_mut_ptr();
+        cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+        self.choosing_color.set(true);
+        let chosen = unsafe { ChooseColorW(&mut cc) } != 0;
+        self.choosing_color.set(false);
+        *self.custom_colors.borrow_mut() = custom;
+        if chosen {
+            self.set_border_color(id, album_designs::colorref_to_rgb(cc.rgbResult));
+        }
+        self.popup_color_button.set_focus();
+    }
+
+    /// Saves `rgb` (0xRRGGBB) as area `id`'s border colour.
+    fn set_border_color(&self, id: i64, rgb: u32) {
+        let Some(area) = self.areas.borrow().iter().find(|a| a.id == id).cloned() else { return };
+        if area.border_color != rgb {
+            self.change_designs(|db, _| db.update_area(&DesignAreaRecord { border_color: rgb, ..area.clone() }));
+        }
+        self.fill_popup(id);
+    }
+
+    /// The brush for the popup's colour swatch: the popup's area's border colour.
+    fn swatch_brush(&self) -> Option<winapi::shared::windef::HBRUSH> {
+        let id = self.popup_area.get()?;
+        let rgb = self.areas.borrow().iter().find(|a| a.id == id)?.border_color;
+        if let Some((made_for, brush)) = self.swatch_brush.get() {
+            if made_for == rgb {
+                return Some(brush);
+            }
+            unsafe {
+                winapi::um::wingdi::DeleteObject(brush as _);
+            }
+        }
+        let brush = unsafe { winapi::um::wingdi::CreateSolidBrush(album_designs::rgb_to_colorref(rgb)) };
+        self.swatch_brush.set(Some((rgb, brush)));
+        Some(brush)
     }
 
     /// The popup's Delete button (and the Delete key while the popup is open): deletes the area
@@ -1722,11 +1831,20 @@ impl AlbumView {
                     album.commit_corner_radius();
                     return None;
                 }
+                WM_COMMAND if HIWORD(w as u32) == EN_KILLFOCUS && album.popup_border_input.handle.hwnd() == Some(l as HWND) => {
+                    album.commit_border_width();
+                    return None;
+                }
+                winapi::um::winuser::WM_CTLCOLORSTATIC if album.popup_color_swatch.handle.hwnd() == Some(l as HWND) => {
+                    return album.swatch_brush().map(|brush| brush as isize);
+                }
                 // Losing activation (a click elsewhere) closes the popup, but not from inside
                 // WM_ACTIVATE: hiding the window that is still active mid-switch cancels the
                 // switch and leaves no window of the app active, sending it behind the others.
                 // The hide is posted, and skipped if the popup is active again by then (the
                 // click reopened it on another area).
+                // The colour dialog taking activation keeps the popup open behind it.
+                WM_ACTIVATE if LOWORD(w as u32) == WA_INACTIVE && album.choosing_color.get() => return None,
                 WM_ACTIVATE if LOWORD(w as u32) == WA_INACTIVE => {
                     album.commit_popup_boxes();
                     if let Some(popup) = album.area_popup.handle.hwnd() {
@@ -1913,6 +2031,8 @@ impl AlbumView {
             if let Some(photo) = fill_page.and_then(|page| album_designs::photo_for(&self.photos.borrow(), page, area.id).cloned()) {
                 self.draw_photo(dc, &photo, &g, area.corner_radius_mm, origin, layout.scale);
             }
+            // The border goes over the photo, under the green outline.
+            fill_border(dc, &g, area, &to_px);
             let picking = self.pending_pick.get().map(|(id, _)| id) == Some(area.id);
             let width = if editing || picking || self.popup_area.get() == Some(area.id) { 2 } else { 1 };
             let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&g, area.corner_radius_mm).into_iter().map(to_px).collect();
@@ -1920,9 +2040,11 @@ impl AlbumView {
             let (cx, cy) = to_px(g.center);
             let (x0, y0) = to_px(g.corners()[0]);
             let dist = (((cx - x0).pow(2) + (cy - y0).pow(2)) as f64).sqrt().max(1.0);
-            // The letter sits inside the top-left corner, further in when the corner is rounded.
+            // The letter sits inside the top-left corner, further in when the corner is rounded
+            // or there is a border.
             let radius_px = area.corner_radius_mm.min(album_designs::max_corner_radius(g.size)) * layout.scale;
-            let t = ((14.0 + radius_px * 0.45) / dist).min(0.5);
+            let border_px = area.border_width_mm.min(album_designs::max_corner_radius(g.size)) * layout.scale;
+            let t = ((14.0 + radius_px * 0.45 + border_px * std::f64::consts::SQRT_2) / dist).min(0.5);
             let label = album_designs::order_letter(area.letter_order);
             let at = (x0 as f64 + (cx - x0) as f64 * t, y0 as f64 + (cy - y0) as f64 * t);
             text(dc, at.0.round() as i32 - 3, at.1.round() as i32 - 7, &label);
@@ -2268,6 +2390,35 @@ impl AlbumView {
     }
 }
 
+/// Fills `area`'s border (if it has one) in its colour, inside geometry `g`'s edge and following
+/// its rounded corners; `to_px` maps design mm to `dc`'s pixels.
+fn fill_border(dc: HDC, g: &Geom, area: &DesignAreaRecord, to_px: &dyn Fn(album_designs::Point) -> (i32, i32)) {
+    use winapi::um::wingdi::{CombineRgn, CreatePolygonRgn, CreateSolidBrush, DeleteObject, FillRgn, RGN_DIFF, WINDING};
+    let Some((outer, inner)) = album_designs::border_rings(g, area.corner_radius_mm, area.border_width_mm) else { return };
+    let points = |ring: Vec<album_designs::Point>| -> Vec<winapi::shared::windef::POINT> {
+        ring.into_iter()
+            .map(|p| {
+                let (x, y) = to_px(p);
+                winapi::shared::windef::POINT { x, y }
+            })
+            .collect()
+    };
+    unsafe {
+        let outer = points(outer);
+        let region = CreatePolygonRgn(outer.as_ptr(), outer.len() as i32, WINDING as i32);
+        if let Some(inner) = inner {
+            let inner = points(inner);
+            let hole = CreatePolygonRgn(inner.as_ptr(), inner.len() as i32, WINDING as i32);
+            CombineRgn(region, region, hole, RGN_DIFF);
+            DeleteObject(hole as _);
+        }
+        let brush = CreateSolidBrush(album_designs::rgb_to_colorref(area.border_color));
+        FillRgn(dc, region, brush);
+        DeleteObject(brush as _);
+        DeleteObject(region as _);
+    }
+}
+
 /// The pending pick as the viewer shows it: "photo area B on pages 2–3" / "… on page 1".
 pub fn pick_label_text(area: &str, spread: Spread) -> String {
     match (spread.left, spread.right) {
@@ -2393,6 +2544,13 @@ fn render_thumbnail(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas
                 line(mem, (cx, cy - 10), (cx, cy + 11));
             });
         } else {
+            let to_px = |p: album_designs::Point| {
+                let (x, y) = album_designs::mm_to_px(origin, scale, p);
+                (x.round() as i32, y.round() as i32)
+            };
+            for area in album_designs::paint_order(areas) {
+                fill_border(mem, &album_designs::geom(area), area, &to_px);
+            }
             with_pen_style(mem, AREA_COLOR, 1, PS_SOLID as i32, || {
                 for area in album_designs::paint_order(areas) {
                     let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&album_designs::geom(area), area.corner_radius_mm)

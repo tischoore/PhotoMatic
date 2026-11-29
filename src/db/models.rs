@@ -177,6 +177,10 @@ pub struct DesignAreaRecord {
     pub letter_order: i64,
     /// How far the area's corners are rounded, in mm (0 = square corners).
     pub corner_radius_mm: f64,
+    /// The border's width in mm, drawn inside the area's edge (0 = no border).
+    pub border_width_mm: f64,
+    /// The border's colour as 0xRRGGBB (0 = black).
+    pub border_color: u32,
 }
 
 /// A row in the `album_settings` table: one photo album laid out from a collection's photos.

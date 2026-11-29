@@ -12,7 +12,7 @@ use super::models::{AreaPhotoRecord, DesignAreaRecord, DesignRecord};
 use super::DbError;
 
 const AREA_COLUMNS: &str =
-    "id, guid, design_id, center_x_mm, center_y_mm, width_mm, height_mm, rotation_deg, layer, letter_order, corner_radius_mm";
+    "id, guid, design_id, center_x_mm, center_y_mm, width_mm, height_mm, rotation_deg, layer, letter_order, corner_radius_mm, border_width_mm, border_color";
 
 fn map_area_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DesignAreaRecord> {
     Ok(DesignAreaRecord {
@@ -27,6 +27,8 @@ fn map_area_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DesignAreaRecord> {
         layer: row.get(8)?,
         letter_order: row.get(9)?,
         corner_radius_mm: row.get(10)?,
+        border_width_mm: row.get(11)?,
+        border_color: row.get(12)?,
     })
 }
 
@@ -120,7 +122,8 @@ pub fn get_area(conn: &Connection, id: i64) -> Result<Option<DesignAreaRecord>, 
 pub fn create_area(conn: &Connection, area: &DesignAreaRecord) -> Result<i64, DbError> {
     conn.execute(
         "INSERT INTO album_design_areas (guid, design_id, center_x_mm, center_y_mm, width_mm, height_mm, \
-         rotation_deg, layer, letter_order, created_at, corner_radius_mm) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+         rotation_deg, layer, letter_order, created_at, corner_radius_mm, \
+         border_width_mm, border_color) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         rusqlite::params![
             new_guid(),
             area.design_id,
@@ -132,7 +135,9 @@ pub fn create_area(conn: &Connection, area: &DesignAreaRecord) -> Result<i64, Db
             area.layer,
             area.letter_order,
             chrono::Utc::now(),
-            area.corner_radius_mm
+            area.corner_radius_mm,
+            area.border_width_mm,
+            area.border_color
         ],
     )
     .map_err(DbError::Sqlite)?;
@@ -142,7 +147,8 @@ pub fn create_area(conn: &Connection, area: &DesignAreaRecord) -> Result<i64, Db
 fn write_area(conn: &Connection, area: &DesignAreaRecord) -> Result<(), DbError> {
     conn.execute(
         "UPDATE album_design_areas SET center_x_mm = ?2, center_y_mm = ?3, width_mm = ?4, height_mm = ?5, \
-         rotation_deg = ?6, layer = ?7, letter_order = ?8, corner_radius_mm = ?9 WHERE id = ?1",
+         rotation_deg = ?6, layer = ?7, letter_order = ?8, corner_radius_mm = ?9, \
+         border_width_mm = ?10, border_color = ?11 WHERE id = ?1",
         rusqlite::params![
             area.id,
             area.center_x_mm,
@@ -152,7 +158,9 @@ fn write_area(conn: &Connection, area: &DesignAreaRecord) -> Result<(), DbError>
             area.rotation_deg,
             area.layer,
             area.letter_order,
-            area.corner_radius_mm
+            area.corner_radius_mm,
+            area.border_width_mm,
+            area.border_color
         ],
     )
     .map_err(DbError::Sqlite)?;
@@ -296,6 +304,8 @@ mod tests {
             layer: 1,
             letter_order: letter,
             corner_radius_mm: 0.0,
+            border_width_mm: 0.0,
+            border_color: 0,
         }
     }
 
@@ -340,6 +350,8 @@ mod tests {
             layer: 7,
             letter_order: 2,
             corner_radius_mm: 4.5,
+            border_width_mm: 1.5,
+            border_color: 0xC0_10_20,
             ..original.clone()
         };
 
