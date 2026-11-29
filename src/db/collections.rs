@@ -95,6 +95,7 @@ pub fn update_collection(conn: &Connection, id: i64, name: &str, description: &s
 /// menu item.
 pub fn delete_collection(conn: &mut Connection, id: i64) -> Result<(), DbError> {
     let tx = conn.transaction().map_err(DbError::Sqlite)?;
+    super::designs::delete_for_albums(&tx, "collection_id = ?1", id)?;
     tx.execute("DELETE FROM album_settings WHERE collection_id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
     tx.execute("DELETE FROM collection_images WHERE collection_id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
     tx.execute("DELETE FROM collections WHERE id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;

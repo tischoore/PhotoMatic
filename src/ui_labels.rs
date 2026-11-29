@@ -168,6 +168,15 @@ pub const ALBUM_ADD_PAGES: &str = "+ Add Pa&ges";
 pub const ALBUM_PORTRAIT: &str = "Portrai&t";
 pub const ALBUM_LANDSCAPE: &str = "&Landscape";
 pub const ALBUM_DOUBLE_SIDED: &str = "&Double-sided";
+/// The toolbar's push-button toggle that arms drawing photo areas on the pages.
+pub const ALBUM_ADD_PHOTO_AREA: &str = "Add Photo A&rea";
+
+// ---- Album window: View menu and the merged Album menu's twin of the toggle ----
+pub const ALBUM_VIEW_ADD_PHOTO_AREA: &str = "Add Photo &Area";
+
+// ---- Album window: the Designs strip's context menu, and the photo-area popup ----
+pub const ALBUM_DESIGN_DELETE: &str = "&Delete Design";
+pub const ALBUM_POPUP_DELETE: &str = "&Delete";
 
 // ---- Image Viewer: toolbar and Properties pane controls ----
 // Not "&Prev": while docked, the viewer's controls share Alt+letters with the main window's
@@ -303,12 +312,20 @@ mod tests {
         assert!(duplicates(&items).is_empty(), "duplicate mnemonic in {items:?}");
     }
 
-    const ALBUM_CONTROLS: [&str; 7] =
-        [ALBUM_PREVIOUS, ALBUM_NEXT, ALBUM_ADD_PAGES, ALBUM_PORTRAIT, ALBUM_LANDSCAPE, ALBUM_DOUBLE_SIDED, ALBUM_MENU];
+    const ALBUM_CONTROLS: [&str; 8] = [
+        ALBUM_PREVIOUS,
+        ALBUM_NEXT,
+        ALBUM_ADD_PAGES,
+        ALBUM_PORTRAIT,
+        ALBUM_LANDSCAPE,
+        ALBUM_DOUBLE_SIDED,
+        ALBUM_ADD_PHOTO_AREA,
+        ALBUM_MENU,
+    ];
 
     #[test]
     fn floating_album_menu_bar_and_controls_have_unique_mnemonics() {
-        let labels = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &ALBUM_CONTROLS[..6]);
+        let labels = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &ALBUM_CONTROLS[..7]);
         assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
     }
 
@@ -324,9 +341,19 @@ mod tests {
     fn every_album_menu_has_unique_item_mnemonics() {
         for items in [
             &[ALBUM_FILE_CLOSE][..],
-            &[ALBUM_VIEW_PREVIOUS, ALBUM_VIEW_NEXT, ALBUM_VIEW_PROPERTIES_PANE, ALBUM_VIEW_DOCK][..],
+            &[ALBUM_VIEW_PREVIOUS, ALBUM_VIEW_NEXT, ALBUM_VIEW_ADD_PHOTO_AREA, ALBUM_VIEW_PROPERTIES_PANE, ALBUM_VIEW_DOCK][..],
             &[ALBUM_HELP_ABOUT][..],
-            &[ALBUM_VIEW_PREVIOUS, ALBUM_VIEW_NEXT, ALBUM_VIEW_PROPERTIES_PANE, ALBUM_POP_OUT, ALBUM_CLOSE][..],
+            &[
+                ALBUM_VIEW_PREVIOUS,
+                ALBUM_VIEW_NEXT,
+                ALBUM_VIEW_ADD_PHOTO_AREA,
+                ALBUM_VIEW_PROPERTIES_PANE,
+                ALBUM_POP_OUT,
+                ALBUM_CLOSE,
+            ][..],
+            &[ALBUM_DESIGN_DELETE][..],
+            // The photo-area popup is a window of its own: its Delete button is its only access key.
+            &[ALBUM_POPUP_DELETE][..],
         ] {
             assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");
         }

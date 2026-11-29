@@ -149,6 +149,34 @@ pub struct CollectionRecord {
     pub current_img: Option<String>,
 }
 
+/// A row in the `album_designs` table: one page or spread layout of an album, which any number
+/// of the album's pages/spreads may select. `kind` is `"page"` (one page) or `"spread"` (two
+/// facing pages), as `crate::album_designs::DesignKind` parses it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignRecord {
+    pub id: i64,
+    pub guid: String,
+    pub album_id: i64,
+    pub kind: String,
+}
+
+/// A row in the `album_design_areas` table: one photo area of a design, a rectangle in mm
+/// measured from the design's top-left (its centre, size and rotation about the centre).
+/// `layer` runs 1 (furthest back) to 100; `letter_order` is 0 for A, 1 for B, and so on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignAreaRecord {
+    pub id: i64,
+    pub guid: String,
+    pub design_id: i64,
+    pub center_x_mm: f64,
+    pub center_y_mm: f64,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub rotation_deg: f64,
+    pub layer: i64,
+    pub letter_order: i64,
+}
+
 /// A row in the `album_settings` table: one photo album laid out from a collection's photos.
 /// `guid` is a stable, globally unique id for the album, so later album features (page
 /// layouts, exports) can refer to it independently of the row id. Paper size and orientation

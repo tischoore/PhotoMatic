@@ -1,5 +1,6 @@
 mod albums;
 mod collections;
+mod designs;
 mod directories;
 mod events;
 mod images;
@@ -310,6 +311,66 @@ impl ProjectDb {
         albums::delete_album(&self.conn, id)
     }
 
+    /// Creates an empty design of `kind` (`"page"`/`"spread"`) in an album. Returns its id.
+    pub fn create_design(&self, album_id: i64, kind: &str) -> Result<i64, DbError> {
+        designs::create_design(&self.conn, album_id, kind)
+    }
+
+    /// Every design of an album — the Album window's Designs strip.
+    pub fn list_designs(&self, album_id: i64) -> Result<Vec<models::DesignRecord>, DbError> {
+        designs::list_designs(&self.conn, album_id)
+    }
+
+    /// Deletes a design with its areas and selections — the strip's Delete Design.
+    pub fn delete_design(&self, design_id: i64) -> Result<(), DbError> {
+        designs::delete_design(&self.conn, design_id)
+    }
+
+    /// Every photo area of a design.
+    pub fn list_design_areas(&self, design_id: i64) -> Result<Vec<models::DesignAreaRecord>, DbError> {
+        designs::list_design_areas(&self.conn, design_id)
+    }
+
+    /// Every photo area of every design of an album.
+    pub fn list_album_areas(&self, album_id: i64) -> Result<Vec<models::DesignAreaRecord>, DbError> {
+        designs::list_album_areas(&self.conn, album_id)
+    }
+
+    /// Adds a photo area (a new id and GUID are assigned). Returns its id.
+    pub fn create_area(&self, area: &models::DesignAreaRecord) -> Result<i64, DbError> {
+        designs::create_area(&self.conn, area)
+    }
+
+    /// Saves one photo area's geometry, layer and letter order.
+    pub fn update_area(&self, area: &models::DesignAreaRecord) -> Result<(), DbError> {
+        designs::update_area(&self.conn, area)
+    }
+
+    /// Saves several photo areas in one transaction.
+    pub fn update_areas(&self, areas: &[models::DesignAreaRecord]) -> Result<(), DbError> {
+        designs::update_areas(&self.conn, areas)
+    }
+
+    /// Deletes one photo area.
+    pub fn delete_area(&self, id: i64) -> Result<(), DbError> {
+        designs::delete_area(&self.conn, id)
+    }
+
+    /// Every page/spread selection of an album as `(first_page, design_id)`.
+    pub fn spread_designs(&self, album_id: i64) -> Result<Vec<(i64, i64)>, DbError> {
+        designs::spread_designs(&self.conn, album_id)
+    }
+
+    /// Makes the page/spread starting at `first_page` use `design_id`.
+    pub fn select_design(&self, album_id: i64, first_page: i64, design_id: i64) -> Result<(), DbError> {
+        designs::select_design(&self.conn, album_id, first_page, design_id)
+    }
+
+    /// Removes the selections of the pages/spreads starting at `first_pages`.
+    pub fn clear_selections(&self, album_id: i64, first_pages: &[i64]) -> Result<(), DbError> {
+        designs::clear_selections(&self.conn, album_id, first_pages)
+    }
+
     /// Every collection, ordered by id ascending — backs the Left Navigation tree's
     /// Collections node and the Image Viewer's per-collection toggle buttons.
     pub fn list_collections(&self) -> Result<Vec<models::CollectionRecord>, DbError> {
@@ -482,7 +543,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 16);
+        assert_eq!(db.schema_version().unwrap(), 17);
 
         std::fs::remove_file(&path).ok();
     }

@@ -110,10 +110,13 @@ pub fn update_album(conn: &Connection, album: &AlbumRecord) -> Result<(), DbErro
     Ok(())
 }
 
-/// Deletes one album — backs the Albums tree node's Delete context menu item.
+/// Deletes one album with its designs, their photo areas and its page/spread selections, in
+/// one transaction — backs the Albums tree node's Delete context menu item.
 pub fn delete_album(conn: &Connection, id: i64) -> Result<(), DbError> {
-    conn.execute("DELETE FROM album_settings WHERE id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
-    Ok(())
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    super::designs::delete_for_albums(&tx, "id = ?1", id)?;
+    tx.execute("DELETE FROM album_settings WHERE id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
+    tx.commit().map_err(DbError::Sqlite)
 }
 
 #[cfg(test)]

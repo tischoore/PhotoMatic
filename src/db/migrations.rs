@@ -22,7 +22,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0014_add_image_corrected_date_taken.sql")),
             M::up(include_str!("migrations/0015_add_image_color_blend.sql")),
             M::up(include_str!("migrations/0016_add_album_settings.sql")),
-            // M::up(include_str!("migrations/0017_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0017_add_album_designs.sql")),
+            // M::up(include_str!("migrations/0018_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -196,5 +197,35 @@ mod tests {
         let albums: i64 = conn.query_row("SELECT COUNT(*) FROM album_settings", [], |row| row.get(0)).unwrap();
         let collections: i64 = conn.query_row("SELECT COUNT(*) FROM collections", [], |row| row.get(0)).unwrap();
         assert_eq!((albums, collections), (0, 1));
+    }
+
+    /// A database at schema version 16 (albums, but no designs yet) gains the three empty
+    /// design tables, and its existing albums are untouched.
+    #[test]
+    fn upgrading_a_pre_design_database_adds_empty_design_tables() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations_through_0013().to_latest(&mut conn).unwrap();
+        for sql in [
+            include_str!("migrations/0014_add_image_corrected_date_taken.sql"),
+            include_str!("migrations/0015_add_image_color_blend.sql"),
+            include_str!("migrations/0016_add_album_settings.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 16).unwrap();
+        conn.execute("INSERT INTO collections (name, description, shortcut) VALUES ('Trip', '', 't')", []).unwrap();
+        conn.execute(
+            "INSERT INTO album_settings (guid, collection_id, name, created_at) VALUES ('g', 1, 'A', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        apply(&mut conn).unwrap();
+
+        let count = |table: &str| -> i64 { conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            (count("album_designs"), count("album_design_areas"), count("album_spread_designs"), count("album_settings")),
+            (0, 0, 0, 1)
+        );
     }
 }

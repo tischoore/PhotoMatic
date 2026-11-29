@@ -1,0 +1,391 @@
+//! An album's designs (`album_designs`), their photo areas (`album_design_areas`) and which
+//! design each page/spread selects (`album_spread_designs`). A design belongs to one album and
+//! is either a one-page or a two-page spread layout; any number of the album's pages/spreads
+//! may select the same design. Designs and areas carry a GUID, like albums, for later features.
+
+use rusqlite::Connection;
+
+use super::albums::new_guid;
+use super::models::{DesignAreaRecord, DesignRecord};
+use super::DbError;
+
+const AREA_COLUMNS: &str =
+    "id, guid, design_id, center_x_mm, center_y_mm, width_mm, height_mm, rotation_deg, layer, letter_order";
+
+fn map_area_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DesignAreaRecord> {
+    Ok(DesignAreaRecord {
+        id: row.get(0)?,
+        guid: row.get(1)?,
+        design_id: row.get(2)?,
+        center_x_mm: row.get(3)?,
+        center_y_mm: row.get(4)?,
+        width_mm: row.get(5)?,
+        height_mm: row.get(6)?,
+        rotation_deg: row.get(7)?,
+        layer: row.get(8)?,
+        letter_order: row.get(9)?,
+    })
+}
+
+/// Creates an empty design of `kind` (`"page"` or `"spread"`) in `album_id`. Returns its id.
+pub fn create_design(conn: &Connection, album_id: i64, kind: &str) -> Result<i64, DbError> {
+    conn.execute(
+        "INSERT INTO album_designs (guid, album_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![new_guid(), album_id, kind, chrono::Utc::now()],
+    )
+    .map_err(DbError::Sqlite)?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Every design of `album_id`, ordered by id ascending — the Album window's Designs strip.
+pub fn list_designs(conn: &Connection, album_id: i64) -> Result<Vec<DesignRecord>, DbError> {
+    let mut stmt = conn
+        .prepare("SELECT id, guid, album_id, kind FROM album_designs WHERE album_id = ?1 ORDER BY id ASC")
+        .map_err(DbError::Sqlite)?;
+    let rows = stmt
+        .query_map(rusqlite::params![album_id], |row| {
+            Ok(DesignRecord { id: row.get(0)?, guid: row.get(1)?, album_id: row.get(2)?, kind: row.get(3)? })
+        })
+        .map_err(DbError::Sqlite)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
+}
+
+/// Deletes a design, its areas and every page/spread selection of it, in one transaction.
+pub fn delete_design(conn: &Connection, design_id: i64) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    tx.execute("DELETE FROM album_spread_designs WHERE design_id = ?1", rusqlite::params![design_id]).map_err(DbError::Sqlite)?;
+    tx.execute("DELETE FROM album_design_areas WHERE design_id = ?1", rusqlite::params![design_id]).map_err(DbError::Sqlite)?;
+    tx.execute("DELETE FROM album_designs WHERE id = ?1", rusqlite::params![design_id]).map_err(DbError::Sqlite)?;
+    tx.commit().map_err(DbError::Sqlite)
+}
+
+/// Deletes every design, area and selection of the albums matched by `album_filter` (an SQL
+/// condition on `album_settings`, bound to `param`) — the cascade run by deleting an album or a
+/// collection, inside the caller's transaction.
+pub(crate) fn delete_for_albums(conn: &Connection, album_filter: &str, param: i64) -> Result<(), DbError> {
+    let albums = format!("SELECT id FROM album_settings WHERE {album_filter}");
+    let designs = format!("SELECT id FROM album_designs WHERE album_id IN ({albums})");
+    for sql in [
+        format!("DELETE FROM album_spread_designs WHERE album_id IN ({albums})"),
+        format!("DELETE FROM album_design_areas WHERE design_id IN ({designs})"),
+        format!("DELETE FROM album_designs WHERE album_id IN ({albums})"),
+    ] {
+        conn.execute(&sql, rusqlite::params![param]).map_err(DbError::Sqlite)?;
+    }
+    Ok(())
+}
+
+/// Every photo area of `design_id`, ordered by id ascending.
+pub fn list_design_areas(conn: &Connection, design_id: i64) -> Result<Vec<DesignAreaRecord>, DbError> {
+    let mut stmt = conn
+        .prepare(&format!("SELECT {AREA_COLUMNS} FROM album_design_areas WHERE design_id = ?1 ORDER BY id ASC"))
+        .map_err(DbError::Sqlite)?;
+    let rows = stmt.query_map(rusqlite::params![design_id], map_area_row).map_err(DbError::Sqlite)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
+}
+
+/// Every photo area of every design of `album_id` — rescaled together on a paper change.
+pub fn list_album_areas(conn: &Connection, album_id: i64) -> Result<Vec<DesignAreaRecord>, DbError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {AREA_COLUMNS} FROM album_design_areas \
+             WHERE design_id IN (SELECT id FROM album_designs WHERE album_id = ?1) ORDER BY id ASC"
+        ))
+        .map_err(DbError::Sqlite)?;
+    let rows = stmt.query_map(rusqlite::params![album_id], map_area_row).map_err(DbError::Sqlite)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
+}
+
+/// A single photo area by id (tests read back what was saved).
+#[cfg(test)]
+pub fn get_area(conn: &Connection, id: i64) -> Result<Option<DesignAreaRecord>, DbError> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(&format!("SELECT {AREA_COLUMNS} FROM album_design_areas WHERE id = ?1"), rusqlite::params![id], map_area_row)
+        .optional()
+        .map_err(DbError::Sqlite)
+}
+
+/// Inserts `area` (its `id` and `guid` are ignored: a new id and GUID are assigned) into its
+/// design. Returns the new id.
+pub fn create_area(conn: &Connection, area: &DesignAreaRecord) -> Result<i64, DbError> {
+    conn.execute(
+        "INSERT INTO album_design_areas (guid, design_id, center_x_mm, center_y_mm, width_mm, height_mm, \
+         rotation_deg, layer, letter_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        rusqlite::params![
+            new_guid(),
+            area.design_id,
+            area.center_x_mm,
+            area.center_y_mm,
+            area.width_mm,
+            area.height_mm,
+            area.rotation_deg,
+            area.layer,
+            area.letter_order,
+            chrono::Utc::now()
+        ],
+    )
+    .map_err(DbError::Sqlite)?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn write_area(conn: &Connection, area: &DesignAreaRecord) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE album_design_areas SET center_x_mm = ?2, center_y_mm = ?3, width_mm = ?4, height_mm = ?5, \
+         rotation_deg = ?6, layer = ?7, letter_order = ?8 WHERE id = ?1",
+        rusqlite::params![
+            area.id,
+            area.center_x_mm,
+            area.center_y_mm,
+            area.width_mm,
+            area.height_mm,
+            area.rotation_deg,
+            area.layer,
+            area.letter_order
+        ],
+    )
+    .map_err(DbError::Sqlite)?;
+    Ok(())
+}
+
+/// Saves an area's geometry, layer and letter order (never its GUID or design).
+pub fn update_area(conn: &Connection, area: &DesignAreaRecord) -> Result<(), DbError> {
+    write_area(conn, area)
+}
+
+/// Saves several areas in one transaction — letter swaps, renumbering and rescaling.
+pub fn update_areas(conn: &Connection, areas: &[DesignAreaRecord]) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    for area in areas {
+        write_area(&tx, area)?;
+    }
+    tx.commit().map_err(DbError::Sqlite)
+}
+
+/// Deletes one photo area.
+pub fn delete_area(conn: &Connection, id: i64) -> Result<(), DbError> {
+    conn.execute("DELETE FROM album_design_areas WHERE id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
+    Ok(())
+}
+
+/// Every page/spread selection of `album_id` as `(first_page, design_id)`, by page.
+pub fn spread_designs(conn: &Connection, album_id: i64) -> Result<Vec<(i64, i64)>, DbError> {
+    let mut stmt = conn
+        .prepare("SELECT first_page, design_id FROM album_spread_designs WHERE album_id = ?1 ORDER BY first_page ASC")
+        .map_err(DbError::Sqlite)?;
+    let rows = stmt.query_map(rusqlite::params![album_id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(DbError::Sqlite)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
+}
+
+/// Makes the page/spread starting at `first_page` use `design_id`, replacing any earlier
+/// selection — a page/spread selects exactly one design.
+pub fn select_design(conn: &Connection, album_id: i64, first_page: i64, design_id: i64) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO album_spread_designs (album_id, first_page, design_id) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(album_id, first_page) DO UPDATE SET design_id = excluded.design_id",
+        rusqlite::params![album_id, first_page, design_id],
+    )
+    .map_err(DbError::Sqlite)?;
+    Ok(())
+}
+
+/// Removes the selections of the pages/spreads starting at each of `first_pages` (the designs
+/// themselves are kept) — run when a Pages or Double-sided change makes them stale.
+pub fn clear_selections(conn: &Connection, album_id: i64, first_pages: &[i64]) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    for page in first_pages {
+        tx.execute("DELETE FROM album_spread_designs WHERE album_id = ?1 AND first_page = ?2", rusqlite::params![album_id, page])
+            .map_err(DbError::Sqlite)?;
+    }
+    tx.commit().map_err(DbError::Sqlite)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn album() -> (Connection, i64) {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::migrations::apply(&mut conn).unwrap();
+        let collection = crate::db::collections::create_collection(&conn, "Trip", "", "t").unwrap();
+        let album = crate::db::albums::create_album(&conn, collection, "Trip Album").unwrap();
+        (conn, album)
+    }
+
+    fn area(design_id: i64, letter: i64) -> DesignAreaRecord {
+        DesignAreaRecord {
+            id: 0,
+            guid: String::new(),
+            design_id,
+            center_x_mm: 50.0,
+            center_y_mm: 60.0,
+            width_mm: 40.0,
+            height_mm: 30.0,
+            rotation_deg: 0.0,
+            layer: 1,
+            letter_order: letter,
+        }
+    }
+
+    #[test]
+    fn a_design_gets_a_guid_and_its_kind() {
+        let (conn, album) = album();
+        let a = create_design(&conn, album, "spread").unwrap();
+        let b = create_design(&conn, album, "page").unwrap();
+
+        let designs = list_designs(&conn, album).unwrap();
+
+        assert_eq!(designs.iter().map(|d| (d.id, d.kind.as_str())).collect::<Vec<_>>(), vec![(a, "spread"), (b, "page")]);
+        assert_eq!(designs[0].guid.len(), 36);
+        assert_ne!(designs[0].guid, designs[1].guid);
+    }
+
+    #[test]
+    fn an_area_round_trips_with_a_new_guid() {
+        let (conn, album) = album();
+        let design = create_design(&conn, album, "spread").unwrap();
+        let id = create_area(&conn, &area(design, 0)).unwrap();
+
+        let stored = get_area(&conn, id).unwrap().unwrap();
+
+        assert_eq!(stored.guid.len(), 36);
+        assert_eq!(DesignAreaRecord { id: 0, guid: String::new(), ..stored }, area(design, 0));
+    }
+
+    #[test]
+    fn update_area_saves_geometry_but_never_the_guid() {
+        let (conn, album) = album();
+        let design = create_design(&conn, album, "spread").unwrap();
+        let id = create_area(&conn, &area(design, 0)).unwrap();
+        let original = get_area(&conn, id).unwrap().unwrap();
+        let changed = DesignAreaRecord {
+            guid: "x".into(),
+            center_x_mm: 1.0,
+            center_y_mm: 2.0,
+            width_mm: 3.0,
+            height_mm: 4.0,
+            rotation_deg: 45.0,
+            layer: 7,
+            letter_order: 2,
+            ..original.clone()
+        };
+
+        update_area(&conn, &changed).unwrap();
+
+        assert_eq!(get_area(&conn, id).unwrap().unwrap(), DesignAreaRecord { guid: original.guid, ..changed });
+    }
+
+    #[test]
+    fn update_areas_saves_a_batch() {
+        let (conn, album) = album();
+        let design = create_design(&conn, album, "spread").unwrap();
+        let a = create_area(&conn, &area(design, 0)).unwrap();
+        let b = create_area(&conn, &area(design, 1)).unwrap();
+        let mut areas = list_design_areas(&conn, design).unwrap();
+        areas[0].letter_order = 1;
+        areas[1].letter_order = 0;
+
+        update_areas(&conn, &areas).unwrap();
+
+        assert_eq!(get_area(&conn, a).unwrap().unwrap().letter_order, 1);
+        assert_eq!(get_area(&conn, b).unwrap().unwrap().letter_order, 0);
+    }
+
+    #[test]
+    fn delete_area_removes_only_that_area() {
+        let (conn, album) = album();
+        let design = create_design(&conn, album, "spread").unwrap();
+        let a = create_area(&conn, &area(design, 0)).unwrap();
+        let b = create_area(&conn, &area(design, 1)).unwrap();
+
+        delete_area(&conn, a).unwrap();
+
+        assert_eq!(list_design_areas(&conn, design).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), vec![b]);
+    }
+
+    #[test]
+    fn list_album_areas_spans_every_design_of_the_album_only() {
+        let (conn, album) = album();
+        let other_album = crate::db::albums::create_album(&conn, 1, "Other").unwrap();
+        let d1 = create_design(&conn, album, "spread").unwrap();
+        let d2 = create_design(&conn, album, "page").unwrap();
+        let d3 = create_design(&conn, other_album, "page").unwrap();
+        create_area(&conn, &area(d1, 0)).unwrap();
+        create_area(&conn, &area(d2, 0)).unwrap();
+        create_area(&conn, &area(d3, 0)).unwrap();
+
+        assert_eq!(list_album_areas(&conn, album).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_spread_selects_exactly_one_design() {
+        let (conn, album) = album();
+        let a = create_design(&conn, album, "spread").unwrap();
+        let b = create_design(&conn, album, "spread").unwrap();
+
+        select_design(&conn, album, 2, a).unwrap();
+        select_design(&conn, album, 4, a).unwrap();
+        select_design(&conn, album, 2, b).unwrap();
+
+        assert_eq!(spread_designs(&conn, album).unwrap(), vec![(2, b), (4, a)]);
+    }
+
+    #[test]
+    fn clear_selections_keeps_the_designs() {
+        let (conn, album) = album();
+        let a = create_design(&conn, album, "spread").unwrap();
+        select_design(&conn, album, 2, a).unwrap();
+        select_design(&conn, album, 4, a).unwrap();
+
+        clear_selections(&conn, album, &[4]).unwrap();
+
+        assert_eq!(spread_designs(&conn, album).unwrap(), vec![(2, a)]);
+        assert_eq!(list_designs(&conn, album).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_design_removes_its_areas_and_selections() {
+        let (conn, album) = album();
+        let a = create_design(&conn, album, "spread").unwrap();
+        let b = create_design(&conn, album, "spread").unwrap();
+        create_area(&conn, &area(a, 0)).unwrap();
+        create_area(&conn, &area(b, 0)).unwrap();
+        select_design(&conn, album, 2, a).unwrap();
+        select_design(&conn, album, 4, b).unwrap();
+
+        delete_design(&conn, a).unwrap();
+
+        assert_eq!(list_designs(&conn, album).unwrap().iter().map(|d| d.id).collect::<Vec<_>>(), vec![b]);
+        assert!(list_design_areas(&conn, a).unwrap().is_empty());
+        assert_eq!(spread_designs(&conn, album).unwrap(), vec![(4, b)]);
+    }
+
+    #[test]
+    fn deleting_an_album_deletes_its_designs_areas_and_selections() {
+        let (conn, album) = album();
+        let other = crate::db::albums::create_album(&conn, 1, "Other").unwrap();
+        let d = create_design(&conn, album, "spread").unwrap();
+        let kept = create_design(&conn, other, "spread").unwrap();
+        create_area(&conn, &area(d, 0)).unwrap();
+        select_design(&conn, album, 2, d).unwrap();
+
+        crate::db::albums::delete_album(&conn, album).unwrap();
+
+        assert!(list_designs(&conn, album).unwrap().is_empty());
+        assert!(list_design_areas(&conn, d).unwrap().is_empty());
+        assert!(spread_designs(&conn, album).unwrap().is_empty());
+        assert_eq!(list_designs(&conn, other).unwrap().iter().map(|d| d.id).collect::<Vec<_>>(), vec![kept]);
+    }
+
+    #[test]
+    fn deleting_a_collection_deletes_its_albums_designs() {
+        let (mut conn, album) = album();
+        let d = create_design(&conn, album, "page").unwrap();
+        create_area(&conn, &area(d, 0)).unwrap();
+        select_design(&conn, album, 1, d).unwrap();
+
+        crate::db::collections::delete_collection(&mut conn, 1).unwrap();
+
+        let count = |table: &str| -> i64 { conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap() };
+        assert_eq!((count("album_designs"), count("album_design_areas"), count("album_spread_designs")), (0, 0, 0));
+    }
+}

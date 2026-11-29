@@ -409,6 +409,46 @@ pub fn canvas_layout(client: (i32, i32), page_mm: (f64, f64), spread: Spread, do
     }
 }
 
+/// Which side of its page a page number is printed on, out in the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberSide {
+    /// Left of the page, the text ending `PAGE_NUMBER_GAP_PX` before its left edge.
+    Left,
+    /// Right of the page, the text starting `PAGE_NUMBER_GAP_PX` after its right edge.
+    Right,
+}
+
+/// A page number beside its page: the text, the side, and the point it is anchored to (on the
+/// page's outer edge, offset by the gap, level with the page's bottom edge, like a book's folio).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageNumberLabel {
+    pub text: String,
+    pub side: NumberSide,
+    pub x: i32,
+    pub bottom: i32,
+}
+
+/// The space between a page and its number, in pixels.
+pub const PAGE_NUMBER_GAP_PX: i32 = 4;
+
+/// The page numbers to print beside the pages shown: a double-sided spread's left page gets its
+/// number on the left, its right page on the right; a single page (single-sided) on the right.
+pub fn page_number_labels(layout: &CanvasLayout, double_sided: bool) -> Vec<PageNumberLabel> {
+    layout
+        .pages
+        .iter()
+        .map(|(number, page)| {
+            let left = double_sided && page.left == layout.spread.left && page.right < layout.spread.right;
+            let (side, x) = if left {
+                (NumberSide::Left, page.left - PAGE_NUMBER_GAP_PX)
+            } else {
+                (NumberSide::Right, page.right + PAGE_NUMBER_GAP_PX)
+            };
+            PageNumberLabel { text: number.to_string(), side, x, bottom: page.bottom }
+        })
+        .collect()
+}
+
 /// The safe area inside `page`: `margin_mm` in from every edge.
 pub fn margin_rect(page: PxRect, margin_mm: f64, scale: f64) -> PxRect {
     let inset = (margin_mm * scale).round() as i32;
@@ -681,6 +721,27 @@ mod tests {
     fn canvas_layout_survives_a_zero_sized_canvas() {
         let layout = canvas_layout((0, 0), (210.0, 297.0), Spread { left: None, right: Some(1) }, true);
         assert!(layout.scale > 0.0);
+    }
+
+    #[test]
+    fn page_numbers_sit_outside_the_left_and_right_pages() {
+        let layout = canvas_layout((1000, 600), (210.0, 297.0), Spread { left: Some(2), right: Some(3) }, true);
+        let labels = page_number_labels(&layout, true);
+        let (left, right) = (layout.pages[0].1, layout.pages[1].1);
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0], PageNumberLabel { text: "2".into(), side: NumberSide::Left, x: left.left - PAGE_NUMBER_GAP_PX, bottom: left.bottom });
+        assert_eq!(labels[1], PageNumberLabel { text: "3".into(), side: NumberSide::Right, x: right.right + PAGE_NUMBER_GAP_PX, bottom: right.bottom });
+    }
+
+    #[test]
+    fn a_lone_page_numbers_on_its_outer_side() {
+        let front = canvas_layout((1000, 600), (210.0, 297.0), Spread { left: None, right: Some(1) }, true);
+        assert_eq!(page_number_labels(&front, true)[0].side, NumberSide::Right);
+        let last = canvas_layout((1000, 600), (210.0, 297.0), Spread { left: Some(4), right: None }, true);
+        assert_eq!(page_number_labels(&last, true)[0].side, NumberSide::Left);
+        let single = canvas_layout((1000, 600), (210.0, 297.0), Spread { left: None, right: Some(2) }, false);
+        let label = &page_number_labels(&single, false)[0];
+        assert_eq!((label.text.as_str(), label.side), ("2", NumberSide::Right));
     }
 
     #[test]

@@ -614,6 +614,10 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::album_menu_next])]
     album_next: nwg::MenuItem,
 
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_ADD_PHOTO_AREA)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_add_area])]
+    album_add_area: nwg::MenuItem,
+
     #[nwg_control(parent: album_menu)]
     album_menu_sep_view: nwg::MenuSeparator,
 
@@ -3365,6 +3369,12 @@ impl App {
     fn album_menu_next(&self) {
         if let Some(album) = self.current_album() {
             album.next_pages();
+        }
+    }
+
+    fn album_menu_add_area(&self) {
+        if let Some(album) = self.current_album() {
+            album.toggle_add_area();
         }
     }
 

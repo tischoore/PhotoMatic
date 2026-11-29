@@ -10,6 +10,11 @@ pub enum AlbumAction {
     /// View > Next Pages (Page Down) — the forward page-flip control, so on the last spread of
     /// an album without a page limit it adds pages, as the "+" does.
     NextPages,
+    /// Esc: abandons a half-drawn area or an in-progress move/rotation, else switches Add Photo
+    /// Area off, else closes the photo-area popup.
+    Cancel,
+    /// Delete: deletes the photo area whose popup is open (the popup's Delete button's key).
+    DeleteArea,
 }
 
 /// Maps a virtual-key code and Ctrl state to the Album action it stands for. Page Up/Page Down
@@ -22,6 +27,8 @@ pub fn resolve(key: u32, ctrl: bool) -> Option<AlbumAction> {
         nwg::keys::_W if ctrl => Some(AlbumAction::Close),
         nwg::keys::PRIOR if !ctrl => Some(AlbumAction::PreviousPages),
         nwg::keys::NEXT if !ctrl => Some(AlbumAction::NextPages),
+        nwg::keys::ESCAPE if !ctrl => Some(AlbumAction::Cancel),
+        nwg::keys::DELETE if !ctrl => Some(AlbumAction::DeleteArea),
         _ => None,
     }
 }
@@ -54,6 +61,13 @@ mod tests {
     fn ctrl_page_keys_are_left_to_the_owner() {
         assert_eq!(resolve(nwg::keys::PRIOR, true), None);
         assert_eq!(resolve(nwg::keys::NEXT, true), None);
+    }
+
+    #[test]
+    fn escape_cancels_and_delete_deletes_the_area() {
+        assert_eq!(resolve(nwg::keys::ESCAPE, false), Some(AlbumAction::Cancel));
+        assert_eq!(resolve(nwg::keys::DELETE, false), Some(AlbumAction::DeleteArea));
+        assert_eq!(resolve(nwg::keys::DELETE, true), None);
     }
 
     #[test]

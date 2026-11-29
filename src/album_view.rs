@@ -16,10 +16,11 @@ use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 use nwg::NativeUi;
 use winapi::shared::windef::{HDC, HWND};
 
-use crate::album_layout::{self, Forward, Orientation, PxRect, TickKind};
+use crate::album_designs::{self, Context, DesignKind, Effect, Geom, Tool};
+use crate::album_layout::{self, CanvasLayout, Forward, Orientation, PxRect, Spread, TickKind};
 use crate::album_shortcuts::{self, AlbumAction};
 use crate::db;
-use crate::db::models::AlbumRecord;
+use crate::db::models::{AlbumRecord, DesignAreaRecord, DesignRecord};
 use crate::keyboard;
 use crate::panel_background;
 use crate::ui_labels;
@@ -33,6 +34,7 @@ const TOOLBAR_GROUP_GAP: f32 = 16.0;
 /// changes width when it turns into the "+".
 const FLIP_BUTTON_WIDTH: f32 = 100.0;
 const PAGE_LABEL_WIDTH: f32 = 160.0;
+const ADD_AREA_WIDTH: f32 = 120.0;
 const DOCK_BUTTON_WIDTH: f32 = 32.0;
 
 const PROPERTIES_WIDTH: f32 = 260.0;
@@ -43,9 +45,17 @@ const ROW_HEIGHT: f32 = 24.0;
 const ROW_GAP: f32 = 8.0;
 const SECTION_GAP: f32 = 14.0;
 const INFO_HEIGHT: f32 = 36.0;
+/// The Designs strip never shrinks below about one row of thumbnails.
+const DESIGNS_MIN_HEIGHT: f32 = 110.0;
+
+/// The Designs strip's thumbnail size in pixels.
+const THUMB_W: i32 = 100;
+const THUMB_H: i32 = 72;
 
 /// The safe-margin guides' colour: a thin red line, as layout programs draw margin guides.
 const MARGIN_COLOR: (u8, u8, u8) = (220, 0, 0);
+/// Photo areas' outline colour: a green frame line, like the red margin guides but distinct.
+const AREA_COLOR: (u8, u8, u8) = (0, 160, 0);
 /// Ruler tick lengths in pixels, by tick kind.
 const CM_TICK_PX: i32 = 10;
 const HALF_CM_TICK_PX: i32 = 7;
@@ -135,6 +145,27 @@ pub struct AlbumView {
     status_line: RefCell<String>,
     key_press_handler: RefCell<Option<nwg::EventHandler>>,
 
+    /// The album's designs and which page/spread selects which (`(first_page, design_id)`).
+    designs: RefCell<Vec<DesignRecord>>,
+    selections: RefCell<Vec<(i64, i64)>>,
+    /// Every photo area of every design of the album (for the thumbnails).
+    album_areas: RefCell<Vec<DesignAreaRecord>>,
+    /// The photo areas of the design the shown page/spread uses (empty without one).
+    areas: RefCell<Vec<DesignAreaRecord>>,
+    /// What the canvas's mouse is doing (`album_designs::Tool`).
+    tool: Cell<Tool>,
+    /// The photo area whose popup is open.
+    popup_area: Cell<Option<i64>>,
+    /// The Designs strip's items in order: a design's id, or `None` for New Design.
+    strip_items: RefCell<Vec<Option<i64>>>,
+    /// The strip's current image list (`HIMAGELIST`), replaced on every rebuild.
+    strip_images: Cell<usize>,
+    /// The design the strip's context menu was opened on.
+    strip_context: Cell<Option<i64>>,
+    /// Set while the canvas releases its own mouse capture, so `WM_CAPTURECHANGED` isn't taken
+    /// for a lost capture (which cancels the drag).
+    releasing_capture: Cell<bool>,
+
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
     header_font: nwg::Font,
 
@@ -165,6 +196,11 @@ pub struct AlbumView {
     #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_NEXT)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::next_pages])]
     view_next: nwg::MenuItem,
+
+    /// The menu twin of the toolbar's Add Photo Area toggle (mnemonic only: no standard key).
+    #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_ADD_PHOTO_AREA)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::toggle_add_area])]
+    view_add_area: nwg::MenuItem,
 
     #[nwg_control(parent: view_menu)]
     view_menu_sep: nwg::MenuSeparator,
@@ -204,6 +240,12 @@ pub struct AlbumView {
 
     #[nwg_control(parent: window, text: "", v_align: nwg::VTextAlign::Center)]
     page_label: nwg::Label,
+
+    /// Add Photo Area: a push-button-style toggle (like the viewer's Auto Correct) that stays
+    /// down while new photo areas are drawn, two clicks each.
+    #[nwg_control(parent: window, text: ui_labels::ALBUM_ADD_PHOTO_AREA, flags: "VISIBLE|TAB_STOP|PUSHLIKE", check_state: nwg::CheckBoxState::Unchecked)]
+    #[nwg_events(OnButtonClick: [AlbumView::add_area_clicked])]
+    add_area_button: nwg::CheckBox,
 
     #[nwg_control(parent: window, text: "")]
     toolbar_spacer: nwg::Label,
@@ -276,6 +318,63 @@ pub struct AlbumView {
     #[nwg_control(parent: properties_frame, text: "", v_align: nwg::VTextAlign::Top)]
     info_label: nwg::Label,
 
+    #[nwg_control(parent: properties_frame, text: "Designs:")]
+    designs_caption: nwg::Label,
+
+    /// The album's designs that fit the shown page/spread, as thumbnails, plus New Design; the
+    /// design the page/spread uses is the selected item. A click (or Enter) applies an item.
+    #[nwg_control(
+        parent: properties_frame,
+        list_style: nwg::ListViewStyle::Icon,
+        flags: "VISIBLE|TAB_STOP|SINGLE_SELECTION|ALWAYS_SHOW_SELECTION"
+    )]
+    #[nwg_events(
+        OnListViewClick: [AlbumView::designs_clicked(SELF, EVT_DATA)],
+        OnListViewItemActivated: [AlbumView::designs_activated],
+        OnListViewRightClick: [AlbumView::designs_right_clicked(SELF, EVT_DATA)]
+    )]
+    designs_list: nwg::ListView,
+
+    #[nwg_control(parent: window, popup: true)]
+    design_menu: nwg::Menu,
+
+    #[nwg_control(parent: design_menu, text: ui_labels::ALBUM_DESIGN_DELETE)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::delete_context_design])]
+    design_menu_delete: nwg::MenuItem,
+
+    // ---- The photo-area popup: a small tool window shown beside a clicked area ----
+    #[nwg_control(
+        parent: Some(&data.window),
+        size: (250, 180),
+        position: (0, 0),
+        title: "Photo Area",
+        flags: "WINDOW",
+        ex_flags: winapi::um::winuser::WS_EX_TOOLWINDOW
+    )]
+    #[nwg_events(OnWindowClose: [AlbumView::hide_popup])]
+    area_popup: nwg::Window,
+
+    #[nwg_control(parent: area_popup, text: "", position: (12, 10), size: (220, 22), font: Some(&data.header_font))]
+    popup_title: nwg::Label,
+
+    #[nwg_control(parent: area_popup, text: "Letter order:", position: (12, 44), size: (100, 22))]
+    popup_letter_caption: nwg::Label,
+
+    #[nwg_control(parent: area_popup, position: (116, 41), size: (110, 24))]
+    #[nwg_events(OnComboxBoxSelection: [AlbumView::popup_letter_changed])]
+    popup_letter_combo: nwg::ComboBox<String>,
+
+    #[nwg_control(parent: area_popup, text: "Layer (1\u{2013}100):", position: (12, 76), size: (100, 22))]
+    popup_layer_caption: nwg::Label,
+
+    /// Saved on Enter or when focus leaves it (`commit_layer`); an invalid layer reverts.
+    #[nwg_control(parent: area_popup, text: "", position: (116, 73), size: (110, 24))]
+    popup_layer_input: nwg::TextInput,
+
+    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_DELETE, position: (116, 108), size: (110, 28))]
+    #[nwg_events(OnButtonClick: [AlbumView::delete_popup_area])]
+    popup_delete_button: nwg::Button,
+
     /// Shown only while floating; docked, the main window's status bar shows `status_line`.
     #[nwg_control(parent: window)]
     status_bar: nwg::StatusBar,
@@ -300,6 +399,16 @@ impl AlbumView {
         album.bind_text_box_commit();
         album.bind_key_handler();
         album.bind_drag_handler();
+        album.bind_cancel_command();
+        album.bind_popup_handler();
+        album.designs_list.set_icon_spacing((THUMB_W + 20) as u16, (THUMB_H + 30) as u16);
+        // The Explorer look: a selection frame around the thumbnail instead of a tinted image.
+        if let Some(hwnd) = album.designs_list.handle.hwnd() {
+            let theme: Vec<u16> = "Explorer\0".encode_utf16().collect();
+            unsafe {
+                winapi::um::uxtheme::SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+            }
+        }
     }
 
     /// Shows `session`'s album, starting on the spread its `current_page` is on. Doesn't show
@@ -309,6 +418,8 @@ impl AlbumView {
         *self.collection_name.borrow_mut() = session.collection_name;
         *self.db_path.borrow_mut() = session.db_path;
         *self.album.borrow_mut() = Some(session.album);
+        self.tool.set(Tool::Idle);
+        self.hide_popup();
         self.refresh();
     }
 
@@ -345,6 +456,7 @@ impl AlbumView {
 
     /// Hides the album and tells the owner; the window itself is kept for the next album.
     pub fn close(&self) {
+        self.hide_popup();
         self.window.set_visible(false);
         self.emit(AlbumEvent::Closed);
     }
@@ -434,7 +546,7 @@ impl AlbumView {
             self.refresh();
             return;
         }
-        if let Err(err) = self.save(&updated) {
+        if let Err(err) = self.save(&updated).and_then(|()| self.adapt_designs(&current, &updated)) {
             nwg::simple_message("PhotoMatic", &format!("Failed to save the album: {err}"));
             self.refresh();
             return;
@@ -450,15 +562,494 @@ impl AlbumView {
 
     /// Saves through a fresh, short-lived connection, like the Image Viewer's edits.
     fn save(&self, album: &AlbumRecord) -> Result<(), db::DbError> {
-        let db = db::ProjectDb::open(&self.db_path.borrow())?;
-        db.update_album(album)
+        self.open_db()?.update_album(album)
+    }
+
+    fn open_db(&self) -> Result<db::ProjectDb, db::DbError> {
+        db::ProjectDb::open(&self.db_path.borrow())
+    }
+
+    /// Keeps the album's designs in step with a settings change from `before` to `after`: a new
+    /// page size scales every photo area with its page, and a Pages or Double-sided change drops
+    /// the selections that no longer fit a page/spread (the designs themselves are kept).
+    fn adapt_designs(&self, before: &AlbumRecord, after: &AlbumRecord) -> Result<(), db::DbError> {
+        let (old_mm, new_mm) = (album_layout::album_page_mm(before), album_layout::album_page_mm(after));
+        let db = self.open_db()?;
+        if old_mm != new_mm {
+            let designs = db.list_designs(after.id)?;
+            let kind_of = |id: i64| designs.iter().find(|d| d.id == id).map_or(DesignKind::Page, |d| DesignKind::from_key(&d.kind));
+            let scaled: Vec<DesignAreaRecord> = db
+                .list_album_areas(after.id)?
+                .iter()
+                .map(|a| album_designs::rescale(a, kind_of(a.design_id), old_mm, new_mm))
+                .collect();
+            db.update_areas(&scaled)?;
+        }
+        if before.page_count != after.page_count || before.double_sided != after.double_sided {
+            let stale = album_designs::stale_selections(
+                after.page_count,
+                after.double_sided,
+                &db.spread_designs(after.id)?,
+                &db.list_designs(after.id)?,
+            );
+            if !stale.is_empty() {
+                db.clear_selections(after.id, &stale)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Designs and photo areas ----
+
+    /// The shown page/spread: its album, spread, design kind, first page and page size, and the
+    /// design it uses (if any).
+    fn here(&self) -> Option<Here> {
+        let album = self.album.borrow().clone()?;
+        let index = album_layout::album_spread_index(&album);
+        let spread = album_layout::spread_at(index, album.page_count, album.double_sided);
+        let kind = album_designs::kind_for(spread, album.double_sided);
+        let first_page = album_layout::first_page(spread);
+        let design =
+            album_designs::selected_design(first_page, kind, &self.selections.borrow(), &self.designs.borrow()).cloned();
+        let page_mm = album_layout::album_page_mm(&album);
+        Some(Here { album, spread, kind, first_page, page_mm, design })
+    }
+
+    /// Re-reads the album's designs, selections and photo areas from the database.
+    fn reload_designs(&self) {
+        let Some(album) = self.album.borrow().clone() else { return };
+        let loaded = self.open_db().and_then(|db| Ok((db.list_designs(album.id)?, db.spread_designs(album.id)?, db.list_album_areas(album.id)?)));
+        let (designs, selections, all_areas) = match loaded {
+            Ok(v) => v,
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to read the album's designs: {err}"));
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        };
+        *self.designs.borrow_mut() = designs;
+        *self.selections.borrow_mut() = selections;
+        *self.album_areas.borrow_mut() = all_areas;
+        let design = self.here().and_then(|h| h.design).map(|d| d.id);
+        let areas = self.album_areas.borrow().iter().filter(|a| Some(a.design_id) == design).cloned().collect();
+        *self.areas.borrow_mut() = areas;
+        if let Some(id) = self.popup_area.get() {
+            if !self.areas.borrow().iter().any(|a| a.id == id) {
+                self.hide_popup();
+            }
+        }
+    }
+
+    /// Runs a database change, then re-reads the designs and redraws the canvas, the strip and
+    /// the status line; a failure is reported.
+    fn change_designs(&self, change: impl FnOnce(&db::ProjectDb, &Here) -> Result<(), db::DbError>) {
+        let Some(here) = self.here() else { return };
+        if let Err(err) = self.open_db().and_then(|db| change(&db, &here)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to save the album's design: {err}"));
+        }
+        self.reload_designs();
+        self.rebuild_strip();
+        self.refresh_toolbar();
+        self.invalidate_canvas();
+        if let Some(id) = self.popup_area.get() {
+            self.fill_popup(id);
+        }
+    }
+
+    /// Adds a photo area drawn on the canvas, on top of the design's others and lettered after
+    /// them. A page/spread without a design gets a new one of its kind first.
+    fn create_area(&self, g: Geom) {
+        self.change_designs(|db, here| {
+            let design_id = match &here.design {
+                Some(design) => design.id,
+                None => {
+                    let id = db.create_design(here.album.id, here.kind.key())?;
+                    db.select_design(here.album.id, here.first_page, id)?;
+                    id
+                }
+            };
+            let others = db.list_design_areas(design_id)?;
+            let blank = DesignAreaRecord {
+                id: 0,
+                guid: String::new(),
+                design_id,
+                center_x_mm: 0.0,
+                center_y_mm: 0.0,
+                width_mm: 0.0,
+                height_mm: 0.0,
+                rotation_deg: 0.0,
+                layer: album_designs::next_layer(&others),
+                letter_order: album_designs::next_letter(&others),
+            };
+            db.create_area(&album_designs::with_geom(&blank, g)).map(|_| ())
+        });
+    }
+
+    /// Saves a moved or rotated area's new geometry.
+    fn commit_area(&self, id: i64, g: Geom) {
+        let Some(area) = self.areas.borrow().iter().find(|a| a.id == id).cloned() else { return };
+        self.change_designs(|db, _| db.update_area(&album_designs::with_geom(&area, g)));
+    }
+
+    /// Carries out what the canvas's state machine asked for.
+    fn apply_effect(&self, effect: Effect) {
+        match effect {
+            Effect::None => return,
+            Effect::Preview | Effect::Cancel => self.invalidate_canvas(),
+            Effect::Create(g) => self.create_area(g),
+            Effect::Commit(id, g) => self.commit_area(id, g),
+            Effect::OpenPopup(id) => self.show_popup(id),
+            Effect::Disarm => self.invalidate_canvas(),
+        }
+        self.refresh_add_area();
+    }
+
+    /// The toolbar's Add Photo Area toggle was clicked.
+    fn add_area_clicked(&self) {
+        let on = self.add_area_button.check_state() == nwg::CheckBoxState::Checked;
+        self.set_add_area(on);
+    }
+
+    /// View > Add Photo Area and the merged Album menu's Add Photo Area: flips the toggle.
+    pub fn toggle_add_area(&self) {
+        self.set_add_area(!album_designs::is_armed(self.tool.get()));
+    }
+
+    fn set_add_area(&self, on: bool) {
+        self.tool.set(album_designs::set_armed(self.tool.get(), on));
+        self.refresh_add_area();
+        self.invalidate_canvas();
+    }
+
+    /// Keeps the toggle button and the status line in step with the tool.
+    fn refresh_add_area(&self) {
+        let armed = album_designs::is_armed(self.tool.get());
+        self.add_area_button.set_check_state(if armed { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked });
+        self.refresh_toolbar();
+    }
+
+    /// Esc anywhere in the window (the dialog manager's `IDCANCEL`, or the key itself): abandons
+    /// a draw/move/rotate, else switches Add Photo Area off, else closes the popup.
+    fn cancel(&self) {
+        let tool = self.tool.get();
+        if tool == Tool::Idle {
+            self.hide_popup();
+            return;
+        }
+        let (next, effect) = album_designs::escape(tool);
+        if album_designs::is_dragging(tool) {
+            self.release_capture();
+        }
+        self.tool.set(next);
+        self.apply_effect(effect);
+    }
+
+    fn release_capture(&self) {
+        self.releasing_capture.set(true);
+        unsafe {
+            winapi::um::winuser::ReleaseCapture();
+        }
+        self.releasing_capture.set(false);
+    }
+
+    // ---- Canvas mouse ----
+
+    /// The canvas's current layout and the shown page/spread.
+    fn canvas_geometry(&self) -> Option<(CanvasLayout, Here)> {
+        let here = self.here()?;
+        let hwnd = self.canvas_frame.handle.hwnd()?;
+        let mut client: winapi::shared::windef::RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            winapi::um::winuser::GetClientRect(hwnd, &mut client);
+        }
+        let layout = album_layout::canvas_layout((client.right, client.bottom), here.page_mm, here.spread, here.album.double_sided);
+        Some((layout, here))
+    }
+
+    /// Runs one state-machine step for the canvas pixel `(x, y)`.
+    fn canvas_step(&self, x: i32, y: i32, step: impl FnOnce(Tool, &Context, album_designs::Point) -> (Tool, Effect)) {
+        let Some((layout, here)) = self.canvas_geometry() else { return };
+        let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (x as f64, y as f64));
+        let areas = self.areas.borrow().clone();
+        let ctx = Context { kind: here.kind, page_mm: here.page_mm, margin_mm: here.album.margin_mm, areas: &areas };
+        let (tool, effect) = step(self.tool.get(), &ctx, p);
+        self.tool.set(tool);
+        self.apply_effect(effect);
+    }
+
+    fn canvas_mouse_down(&self, hwnd: HWND, x: i32, y: i32, ctrl: bool, shift: bool) {
+        unsafe {
+            winapi::um::winuser::SetFocus(hwnd);
+        }
+        self.canvas_step(x, y, |tool, ctx, p| album_designs::press(tool, ctx, p, ctrl, shift));
+        if album_designs::is_dragging(self.tool.get()) {
+            unsafe {
+                winapi::um::winuser::SetCapture(hwnd);
+            }
+        }
+    }
+
+    fn canvas_mouse_move(&self, x: i32, y: i32) {
+        if matches!(self.tool.get(), Tool::Drawing { .. } | Tool::Moving { .. } | Tool::Rotating { .. }) {
+            self.canvas_step(x, y, album_designs::drag);
+        }
+    }
+
+    fn canvas_mouse_up(&self) {
+        let tool = self.tool.get();
+        if album_designs::is_dragging(tool) {
+            self.release_capture();
+            let (next, effect) = album_designs::release(tool);
+            self.tool.set(next);
+            self.apply_effect(effect);
+        }
+    }
+
+    /// Another window took the mouse mid-drag: the drag is abandoned, as with Esc.
+    fn canvas_capture_lost(&self) {
+        if !self.releasing_capture.get() && album_designs::is_dragging(self.tool.get()) {
+            let (next, effect) = album_designs::escape(self.tool.get());
+            self.tool.set(next);
+            self.apply_effect(effect);
+        }
+    }
+
+    /// The canvas's cursor: a cross-hair while adding areas, the move cursor while moving or
+    /// rotating (or with Ctrl over an area), the arrow otherwise.
+    fn canvas_cursor(&self, hwnd: HWND) -> bool {
+        use winapi::um::winuser::{GetCursorPos, LoadCursorW, ScreenToClient, SetCursor, IDC_CROSS, IDC_SIZEALL};
+        let tool = self.tool.get();
+        let cursor = if album_designs::is_dragging(tool) {
+            Some(IDC_SIZEALL)
+        } else if album_designs::is_armed(tool) {
+            Some(IDC_CROSS)
+        } else if keyboard::key_down(winapi::um::winuser::VK_CONTROL) {
+            let mut pt = winapi::shared::windef::POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+            }
+            self.canvas_geometry().and_then(|(layout, _)| {
+                let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (pt.x as f64, pt.y as f64));
+                album_designs::hit_test(&self.areas.borrow(), p).map(|_| IDC_SIZEALL)
+            })
+        } else {
+            None
+        };
+        match cursor {
+            Some(id) => {
+                unsafe {
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), id));
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    // ---- The photo-area popup ----
+
+    /// Opens the popup for area `id` beside the mouse pointer.
+    fn show_popup(&self, id: i64) {
+        use winapi::um::winuser::{GetCursorPos, GetMonitorInfoW, MonitorFromPoint, SetWindowPos, MONITORINFO, MONITOR_DEFAULTTONEAREST, SWP_NOSIZE, SWP_NOZORDER};
+        self.popup_area.set(Some(id));
+        self.fill_popup(id);
+        let Some(popup) = self.area_popup.handle.hwnd() else { return };
+        let size = crate::docking::window_rect(popup);
+        let (w, h) = (size.right - size.left, size.bottom - size.top);
+        unsafe {
+            let mut pt = winapi::shared::windef::POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info);
+            let work = info.rcWork;
+            let x = (pt.x + 16).min(work.right - w).max(work.left);
+            let y = (pt.y + 16).min(work.bottom - h).max(work.top);
+            SetWindowPos(popup, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        }
+        self.area_popup.set_visible(true);
+        self.popup_letter_combo.set_focus();
+        self.invalidate_canvas();
+    }
+
+    /// Fills the popup's controls from area `id`.
+    fn fill_popup(&self, id: i64) {
+        let areas = self.areas.borrow().clone();
+        let Some(area) = areas.iter().find(|a| a.id == id) else { return };
+        self.filling.set(true);
+        let letter = album_designs::order_letter(area.letter_order);
+        self.popup_title.set_text(&format!("Photo area {letter}"));
+        self.popup_letter_combo.set_collection((0..areas.len() as i64).map(album_designs::order_letter).collect());
+        self.popup_letter_combo.set_selection(Some(area.letter_order as usize));
+        self.popup_layer_input.set_text(&area.layer.to_string());
+        self.filling.set(false);
+    }
+
+    /// Hides the popup (Esc, its close box, losing activation, or its area going away).
+    fn hide_popup(&self) {
+        if self.popup_area.take().is_some() {
+            self.invalidate_canvas();
+        }
+        self.area_popup.set_visible(false);
+    }
+
+    /// The popup's Letter order list: gives the area that letter, swapping with its holder.
+    fn popup_letter_changed(&self) {
+        let (Some(id), Some(letter)) = (self.popup_area.get(), self.popup_letter_combo.selection()) else { return };
+        if self.filling.get() {
+            return;
+        }
+        let changed = album_designs::swap_letter(&self.areas.borrow(), id, letter as i64);
+        if !changed.is_empty() {
+            self.change_designs(|db, _| db.update_areas(&changed));
+        }
+    }
+
+    /// Commits the popup's Layer box (Enter, or focus leaving it): 1–100 is saved, anything
+    /// else is put back.
+    fn commit_layer(&self) {
+        let Some(id) = self.popup_area.get() else { return };
+        if self.filling.get() {
+            return;
+        }
+        let Some(area) = self.areas.borrow().iter().find(|a| a.id == id).cloned() else { return };
+        match album_designs::parse_layer(&self.popup_layer_input.text()) {
+            Ok(layer) if layer != area.layer => self.change_designs(|db, _| db.update_area(&DesignAreaRecord { layer, ..area.clone() })),
+            _ => self.fill_popup(id),
+        }
+    }
+
+    /// The popup's Delete button (and the Delete key while the popup is open): deletes the area
+    /// and re-letters the design's others to close the gap.
+    fn delete_popup_area(&self) {
+        let Some(id) = self.popup_area.get() else { return };
+        self.hide_popup();
+        self.change_designs(|db, _| {
+            db.delete_area(id)?;
+            let rest: Vec<DesignAreaRecord> = self.areas.borrow().iter().filter(|a| a.id != id).cloned().collect();
+            db.update_areas(&album_designs::renumber_letters(&rest))
+        });
+    }
+
+    // ---- The Designs strip ----
+
+    /// Rebuilds the strip for the shown page/spread: a thumbnail per design of its kind, then
+    /// New Design, with the design it uses selected.
+    fn rebuild_strip(&self) {
+        use winapi::um::commctrl::{ImageList_Add, ImageList_Create, ImageList_Destroy, ILC_COLOR24, LVM_SETIMAGELIST, LVSIL_NORMAL};
+        let Some(here) = self.here() else { return };
+        let designs = self.designs.borrow().clone();
+        let offered: Vec<DesignRecord> = album_designs::offered_designs(here.kind, &designs).into_iter().cloned().collect();
+        let mut items: Vec<Option<i64>> = offered.iter().map(|d| Some(d.id)).collect();
+        items.push(None);
+
+        let all_areas = self.album_areas.borrow().clone();
+        let images = unsafe { ImageList_Create(THUMB_W, THUMB_H, ILC_COLOR24, items.len() as i32, 1) };
+        for item in &items {
+            let areas: Vec<DesignAreaRecord> = all_areas.iter().filter(|a| Some(a.design_id) == *item).cloned().collect();
+            let bitmap = render_thumbnail(here.kind, here.page_mm, here.album.margin_mm, &areas, item.is_none());
+            unsafe {
+                ImageList_Add(images, bitmap, std::ptr::null_mut());
+                winapi::um::wingdi::DeleteObject(bitmap as _);
+            }
+        }
+
+        let list = &self.designs_list;
+        list.set_redraw(false);
+        list.clear();
+        if let Some(hwnd) = list.handle.hwnd() {
+            unsafe {
+                let old = winapi::um::winuser::SendMessageW(hwnd, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, images as isize);
+                if old != 0 {
+                    ImageList_Destroy(old as _);
+                }
+            }
+            self.strip_images.set(images as usize);
+        }
+        for (index, item) in items.iter().enumerate() {
+            let text = match item {
+                Some(id) => design_label(&designs, *id),
+                None => "New Design".to_string(),
+            };
+            list.insert_item(nwg::InsertListViewItem {
+                index: Some(index as i32),
+                column_index: 0,
+                text: Some(text),
+                image: Some(index as i32),
+            });
+        }
+        if let Some(index) = here.design.and_then(|d| items.iter().position(|i| *i == Some(d.id))) {
+            list.select_item(index, true);
+        }
+        list.set_redraw(true);
+        *self.strip_items.borrow_mut() = items;
+    }
+
+    fn designs_clicked(&self, data: &nwg::EventData) {
+        let (row, _) = data.on_list_view_item_index();
+        self.apply_strip_item(row);
+    }
+
+    fn designs_activated(&self) {
+        if let Some(row) = self.designs_list.selected_item() {
+            self.apply_strip_item(row);
+        }
+    }
+
+    /// Makes the shown page/spread use strip item `row` (New Design: a new, empty design). A
+    /// click on empty space just restores the selection.
+    fn apply_strip_item(&self, row: usize) {
+        let item = self.strip_items.borrow().get(row).copied();
+        let current = self.here().and_then(|h| h.design).map(|d| d.id);
+        match item {
+            Some(Some(id)) if Some(id) != current => {
+                self.change_designs(|db, here| db.select_design(here.album.id, here.first_page, id));
+            }
+            Some(None) => self.change_designs(|db, here| {
+                let id = db.create_design(here.album.id, here.kind.key())?;
+                db.select_design(here.album.id, here.first_page, id)
+            }),
+            _ => self.rebuild_strip(),
+        }
+    }
+
+    fn designs_right_clicked(&self, data: &nwg::EventData) {
+        let (row, _) = data.on_list_view_item_index();
+        let item = self.strip_items.borrow().get(row).copied().flatten();
+        if let Some(id) = item {
+            self.strip_context.set(Some(id));
+            let (x, y) = nwg::GlobalCursor::position();
+            self.design_menu.popup(x, y);
+        }
+    }
+
+    /// The strip's Delete Design: after confirming (naming how many pages/spreads use it),
+    /// deletes the design with its areas; those pages/spreads are left without a design.
+    fn delete_context_design(&self) {
+        let Some(id) = self.strip_context.take() else { return };
+        let label = design_label(&self.designs.borrow(), id);
+        let uses = album_designs::usage_count(id, &self.selections.borrow());
+        let params = nwg::MessageParams {
+            title: "Delete Design",
+            content: &delete_design_prompt(&label, uses),
+            buttons: nwg::MessageButtons::YesNo,
+            icons: nwg::MessageIcons::Warning,
+        };
+        if nwg::modal_message(&self.window, &params) == nwg::MessageChoice::Yes {
+            self.change_designs(|db, _| db.delete_design(id));
+        }
     }
 
     // ---- Refreshing the controls ----
 
     fn refresh(&self) {
+        if matches!(self.tool.get(), Tool::Drawing { .. }) {
+            self.tool.set(Tool::AddArmed);
+        }
+        self.reload_designs();
         self.refresh_properties();
-        self.refresh_toolbar();
+        self.rebuild_strip();
+        self.refresh_add_area();
         self.invalidate_canvas();
     }
 
@@ -504,10 +1095,28 @@ impl AlbumView {
         let position = album_layout::spread_label(spread, album.page_count);
         self.page_label.set_text(&position);
         let paper = album_layout::paper_size(&album.paper_size);
-        let status = format!("{} \u{2014} {position} \u{2014} {} {}", album.name, paper.key, album.orientation);
+        let design = self.design_status();
+        let status = format!("{} \u{2014} {position} \u{2014} {} {} \u{2014} {design}", album.name, paper.key, album.orientation);
         self.status_bar.set_text(0, &status);
         *self.status_line.borrow_mut() = status;
         self.emit(AlbumEvent::StatusChanged);
+    }
+
+    /// The status line's design part: the drawing hint while adding areas, else the design the
+    /// page/spread uses, its areas and how many pages/spreads share it.
+    fn design_status(&self) -> String {
+        if album_designs::is_armed(self.tool.get()) {
+            return "Click two corners to add a photo area (Esc to stop)".to_string();
+        }
+        let Some(here) = self.here() else { return String::new() };
+        match here.design {
+            None => "No design".to_string(),
+            Some(design) => design_status_text(
+                &design_label(&self.designs.borrow(), design.id),
+                self.areas.borrow().len(),
+                album_designs::usage_count(design.id, &self.selections.borrow()),
+            ),
+        }
     }
 
     fn invalidate_canvas(&self) {
@@ -535,6 +1144,9 @@ impl AlbumView {
             .child_margin(after(TOOLBAR_GROUP_GAP))
             .child(&self.page_label)
             .child_size(button(PAGE_LABEL_WIDTH))
+            .child_margin(after(TOOLBAR_GROUP_GAP))
+            .child(&self.add_area_button)
+            .child_size(button(ADD_AREA_WIDTH))
             .child(&self.toolbar_spacer)
             .child_size(Size { width: D::Auto, height: D::Points(TOOLBAR_BUTTON_HEIGHT) })
             .child_flex_grow(1.0)
@@ -592,6 +1204,13 @@ impl AlbumView {
             .child_margin(below(SECTION_GAP))
             .child(&self.info_label)
             .child_size(full_row(INFO_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.designs_caption)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child(&self.designs_list)
+            .child_size(Size { width: D::Percent(1.0), height: D::Auto })
+            .child_min_size(Size { width: D::Auto, height: D::Points(DESIGNS_MIN_HEIGHT) })
+            .child_flex_grow(1.0)
             .build(&self.properties_layout)
             .expect("Failed to build the Album's Properties pane layout");
 
@@ -670,10 +1289,13 @@ impl AlbumView {
     /// Paints the canvas by hand on `WM_PAINT` (double-buffered, so resizing doesn't flicker),
     /// skips the background erase it would otherwise flash, and repaints on every resize.
     fn bind_canvas_painting(&self) {
-        use winapi::um::winuser::{WM_ERASEBKGND, WM_PAINT, WM_SIZE};
+        use winapi::um::winuser::{
+            HTCLIENT, MK_CONTROL, MK_SHIFT, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+        };
         const CANVAS_HANDLER_ID: usize = 0x5054_0011;
         let weak = self.self_weak.borrow().clone();
-        let _ = nwg::bind_raw_event_handler(&self.canvas_frame.handle, CANVAS_HANDLER_ID, move |hwnd, msg, _w, _l| match msg {
+        let _ = nwg::bind_raw_event_handler(&self.canvas_frame.handle, CANVAS_HANDLER_ID, move |hwnd, msg, w, l| match msg {
             WM_PAINT => {
                 if let Some(album) = weak.upgrade() {
                     album.paint_canvas(hwnd);
@@ -681,6 +1303,33 @@ impl AlbumView {
                 } else {
                     None
                 }
+            }
+            WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_SETCURSOR | WM_KEYDOWN => {
+                let album = weak.upgrade()?;
+                let (x, y) = ((l & 0xFFFF) as u16 as i16 as i32, ((l >> 16) & 0xFFFF) as u16 as i16 as i32);
+                match msg {
+                    WM_LBUTTONDOWN => album.canvas_mouse_down(hwnd, x, y, w & MK_CONTROL != 0, w & MK_SHIFT != 0),
+                    WM_MOUSEMOVE => album.canvas_mouse_move(x, y),
+                    WM_LBUTTONUP => album.canvas_mouse_up(),
+                    WM_CAPTURECHANGED => album.canvas_capture_lost(),
+                    WM_SETCURSOR => {
+                        return ((l & 0xFFFF) as isize == HTCLIENT && album.canvas_cursor(hwnd)).then_some(1);
+                    }
+                    _ => {
+                        // The canvas has focus after a click: the album's keys still apply.
+                        let ctrl = keyboard::key_down(winapi::um::winuser::VK_CONTROL);
+                        match album_shortcuts::resolve(w as u32, ctrl) {
+                            Some(AlbumAction::Close) => album.close(),
+                            Some(AlbumAction::PreviousPages) => album.previous_pages(),
+                            Some(AlbumAction::NextPages) => album.next_pages(),
+                            Some(AlbumAction::Cancel) => album.cancel(),
+                            Some(AlbumAction::DeleteArea) => album.delete_popup_area(),
+                            None if ctrl => album.emit(AlbumEvent::UnhandledKey(w as u32)),
+                            None => return None,
+                        }
+                    }
+                }
+                Some(0)
             }
             WM_ERASEBKGND => Some(1),
             WM_SIZE => {
@@ -737,9 +1386,56 @@ impl AlbumView {
             Some(AlbumAction::Close) => self.close(),
             Some(AlbumAction::PreviousPages) => self.previous_pages(),
             Some(AlbumAction::NextPages) => self.next_pages(),
+            Some(AlbumAction::Cancel) => self.cancel(),
+            // In a text box Delete edits the text; elsewhere it deletes the open popup's area.
+            Some(AlbumAction::DeleteArea) if text_box.is_none() => self.delete_popup_area(),
+            Some(AlbumAction::DeleteArea) => {}
             None if ctrl => self.emit(AlbumEvent::UnhandledKey(key)),
             None => {}
         }
+    }
+
+    /// Esc reaches the window as the dialog manager's `IDCANCEL` (`keyboard::run_message_loop`
+    /// runs `IsDialogMessageW` on the album) wherever focus is: it cancels (`cancel`).
+    fn bind_cancel_command(&self) {
+        use winapi::um::winuser::{IDCANCEL, WM_COMMAND};
+        const CANCEL_HANDLER_ID: usize = 0x5054_0014;
+        let weak = self.self_weak.borrow().clone();
+        let _ = nwg::bind_raw_event_handler(&self.window.handle, CANCEL_HANDLER_ID, move |_hwnd, msg, w, l| {
+            if msg == WM_COMMAND && l == 0 && (w & 0xFFFF) as i32 == IDCANCEL {
+                weak.upgrade()?.cancel();
+                return Some(0);
+            }
+            None
+        });
+    }
+
+    /// The popup: Esc (`IDCANCEL`) closes it, Enter (`IDOK`) and leaving the Layer box commit
+    /// the layer, and it closes (committing first) as soon as another window is activated —
+    /// a flyout, gone when you click elsewhere.
+    fn bind_popup_handler(&self) {
+        use winapi::shared::minwindef::{HIWORD, LOWORD};
+        use winapi::um::winuser::{EN_KILLFOCUS, IDCANCEL, IDOK, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND};
+        const POPUP_HANDLER_ID: usize = 0x5054_0015;
+        let weak = self.self_weak.borrow().clone();
+        let _ = nwg::bind_raw_event_handler(&self.area_popup.handle, POPUP_HANDLER_ID, move |_hwnd, msg, w, l| {
+            let album = weak.upgrade()?;
+            match msg {
+                WM_COMMAND if l == 0 && LOWORD(w as u32) as i32 == IDCANCEL => album.hide_popup(),
+                WM_COMMAND if l == 0 && LOWORD(w as u32) as i32 == IDOK => album.commit_layer(),
+                WM_COMMAND if HIWORD(w as u32) == EN_KILLFOCUS && album.popup_layer_input.handle.hwnd() == Some(l as HWND) => {
+                    album.commit_layer();
+                    return None;
+                }
+                WM_ACTIVATE if LOWORD(w as u32) == WA_INACTIVE => {
+                    album.commit_layer();
+                    album.hide_popup();
+                    return None;
+                }
+                _ => return None,
+            }
+            Some(0)
+        });
     }
 
     fn bind_drag_handler(&self) {
@@ -820,6 +1516,9 @@ impl AlbumView {
             });
         }
 
+        self.draw_areas(dc, &layout);
+        draw_page_numbers(dc, &layout, album.double_sided);
+
         // Rulers: a face-coloured band, with the stretch the spread covers in the window colour
         // (as Word marks the page on its rulers), measured in mm from the spread's top-left.
         let (bottom, left) = (layout.bottom_ruler, layout.left_ruler);
@@ -862,6 +1561,145 @@ impl AlbumView {
     }
 }
 
+impl AlbumView {
+    /// The design's photo areas as green outlines (furthest back first), each lettered inside
+    /// its top-left corner; the area being moved/rotated shows its live geometry, and it and
+    /// the popup's area are drawn thicker. While drawing, the rubber band; while rotating, the
+    /// centre and a dotted guide line to the cursor.
+    fn draw_areas(&self, dc: HDC, layout: &CanvasLayout) {
+        use winapi::um::wingdi::{PS_DOT, PS_SOLID, RGB};
+        let origin = album_designs::design_origin_px(layout);
+        let to_px = |p: album_designs::Point| {
+            let (x, y) = album_designs::mm_to_px(origin, layout.scale, p);
+            (x.round() as i32, y.round() as i32)
+        };
+        let tool = self.tool.get();
+        let live = match tool {
+            Tool::Moving { id, current, .. } | Tool::Rotating { id, current, .. } => Some((id, current)),
+            _ => None,
+        };
+        let font = unsafe { winapi::um::wingdi::GetStockObject(winapi::um::wingdi::DEFAULT_GUI_FONT as i32) };
+        unsafe {
+            winapi::um::wingdi::SelectObject(dc, font);
+            winapi::um::wingdi::SetBkMode(dc, winapi::um::wingdi::TRANSPARENT as i32);
+            winapi::um::wingdi::SetTextColor(dc, RGB(AREA_COLOR.0, AREA_COLOR.1, AREA_COLOR.2));
+        }
+        let areas = self.areas.borrow();
+        for area in album_designs::paint_order(&areas) {
+            let (g, editing) = match live {
+                Some((id, current)) if id == area.id => (current, true),
+                _ => (album_designs::geom(area), false),
+            };
+            let width = if editing || self.popup_area.get() == Some(area.id) { 2 } else { 1 };
+            let corners = g.corners().map(to_px);
+            with_pen_style(dc, AREA_COLOR, width, PS_SOLID as i32, || polygon(dc, &corners));
+            let (cx, cy) = to_px(g.center);
+            let (x0, y0) = corners[0];
+            let dist = (((cx - x0).pow(2) + (cy - y0).pow(2)) as f64).sqrt().max(1.0);
+            let t = (14.0 / dist).min(0.5);
+            let label = album_designs::order_letter(area.letter_order);
+            let at = (x0 as f64 + (cx - x0) as f64 * t, y0 as f64 + (cy - y0) as f64 * t);
+            text(dc, at.0.round() as i32 - 3, at.1.round() as i32 - 7, &label);
+        }
+        match tool {
+            Tool::Drawing { anchor, corner } => {
+                let (a, b) = (to_px(anchor), to_px(corner));
+                with_pen_style(dc, AREA_COLOR, 1, PS_DOT as i32, || polygon(dc, &[a, (b.0, a.1), b, (a.0, b.1)]));
+            }
+            Tool::Rotating { current, cursor, .. } => {
+                let (c, p) = (to_px(current.center), to_px(cursor));
+                with_pen_style(dc, AREA_COLOR, 1, PS_DOT as i32, || line(dc, c, p));
+                with_pen_style(dc, AREA_COLOR, 2, PS_SOLID as i32, || polygon(dc, &[(c.0 - 2, c.1 - 2), (c.0 + 2, c.1 - 2), (c.0 + 2, c.1 + 2), (c.0 - 2, c.1 + 2)]));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The shown page/spread, as `AlbumView::here` works it out.
+struct Here {
+    album: AlbumRecord,
+    spread: Spread,
+    kind: DesignKind,
+    first_page: i64,
+    page_mm: (f64, f64),
+    design: Option<DesignRecord>,
+}
+
+/// A design's name in the strip and the status line: "Design N", numbered in the order the
+/// album's designs were made (page and spread designs together), so the number never changes.
+pub fn design_label(designs: &[DesignRecord], id: i64) -> String {
+    let number = designs.iter().position(|d| d.id == id).map_or(0, |i| i + 1);
+    format!("Design {number}")
+}
+
+/// The status line's description of the design in use.
+pub fn design_status_text(label: &str, areas: usize, uses: usize) -> String {
+    let areas = if areas == 1 { "1 photo area".to_string() } else { format!("{areas} photo areas") };
+    let uses = if uses == 1 { "1 page/spread".to_string() } else { format!("{uses} pages/spreads") };
+    format!("{label}: {areas}, used by {uses}")
+}
+
+/// Delete Design's confirmation: a design shared by several pages/spreads is gone from all.
+pub fn delete_design_prompt(label: &str, uses: usize) -> String {
+    match uses {
+        0 => format!("Delete {label} and its photo areas? No page or spread uses it."),
+        1 => format!("Delete {label} and its photo areas? The page/spread that uses it will be left without a design."),
+        n => format!("Delete {label} and its photo areas? The {n} pages/spreads that use it will be left without a design."),
+    }
+}
+
+/// Draws a design's thumbnail for the Designs strip: its pages (white, red margin guides) on
+/// the workspace colour, with its photo areas as green outlines — or, for New Design, a "+".
+/// The caller owns (and deletes) the returned bitmap.
+fn render_thumbnail(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas: &[DesignAreaRecord], is_new: bool) -> winapi::shared::windef::HBITMAP {
+    use winapi::um::wingdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, SelectObject, PS_SOLID};
+    use winapi::um::winuser::{GetDC, ReleaseDC, COLOR_APPWORKSPACE, COLOR_BTNSHADOW, COLOR_WINDOW};
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, THUMB_W, THUMB_H);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        let old = SelectObject(mem, bitmap as _);
+        fill(mem, PxRect { left: 0, top: 0, right: THUMB_W, bottom: THUMB_H }, sys_brush(COLOR_APPWORKSPACE));
+        let (scale, pages) = album_designs::thumbnail_layout(kind, page_mm, (THUMB_W, THUMB_H));
+        for page in &pages {
+            fill(mem, *page, sys_brush(COLOR_WINDOW));
+            let safe = album_layout::margin_rect(*page, margin_mm, scale);
+            with_pen_style(mem, MARGIN_COLOR, 1, PS_SOLID as i32, || {
+                line(mem, (page.left, safe.top), (page.right, safe.top));
+                line(mem, (page.left, safe.bottom - 1), (page.right, safe.bottom - 1));
+                line(mem, (safe.left, page.top), (safe.left, page.bottom));
+                line(mem, (safe.right - 1, page.top), (safe.right - 1, page.bottom));
+            });
+            frame(mem, *page, sys_brush(COLOR_BTNSHADOW));
+        }
+        let origin = pages.first().map_or((0.0, 0.0), |p| (p.left as f64, p.top as f64));
+        if is_new {
+            let (cx, cy) = (THUMB_W / 2, THUMB_H / 2);
+            let text_color = winapi::um::winuser::GetSysColor(winapi::um::winuser::COLOR_BTNTEXT);
+            let rgb = ((text_color & 0xFF) as u8, ((text_color >> 8) & 0xFF) as u8, ((text_color >> 16) & 0xFF) as u8);
+            with_pen_style(mem, rgb, 2, PS_SOLID as i32, || {
+                line(mem, (cx - 10, cy), (cx + 11, cy));
+                line(mem, (cx, cy - 10), (cx, cy + 11));
+            });
+        } else {
+            with_pen_style(mem, AREA_COLOR, 1, PS_SOLID as i32, || {
+                for area in album_designs::paint_order(areas) {
+                    let corners = album_designs::geom(area).corners().map(|p| {
+                        let (x, y) = album_designs::mm_to_px(origin, scale, p);
+                        (x.round() as i32, y.round() as i32)
+                    });
+                    polygon(mem, &corners);
+                }
+            });
+        }
+        SelectObject(mem, old);
+        DeleteDC(mem);
+        bitmap
+    }
+}
+
 fn tick_length(kind: TickKind) -> i32 {
     match kind {
         TickKind::Centimetre => CM_TICK_PX,
@@ -893,9 +1731,14 @@ fn frame(dc: HDC, r: PxRect, brush: winapi::shared::windef::HBRUSH) {
 
 /// Runs `draw` with a 1-pixel solid pen of `color` selected, then restores and frees it.
 fn with_pen(dc: HDC, color: (u8, u8, u8), draw: impl FnOnce()) {
-    use winapi::um::wingdi::{CreatePen, DeleteObject, SelectObject, PS_SOLID, RGB};
+    with_pen_style(dc, color, 1, winapi::um::wingdi::PS_SOLID as i32, draw)
+}
+
+/// Like `with_pen`, with a given width and pen style (`PS_DOT` needs a width of 1).
+fn with_pen_style(dc: HDC, color: (u8, u8, u8), width: i32, style: i32, draw: impl FnOnce()) {
+    use winapi::um::wingdi::{CreatePen, DeleteObject, SelectObject, RGB};
     unsafe {
-        let pen = CreatePen(PS_SOLID as i32, 1, RGB(color.0, color.1, color.2));
+        let pen = CreatePen(style, width, RGB(color.0, color.1, color.2));
         let old = SelectObject(dc, pen as _);
         draw();
         SelectObject(dc, old);
@@ -907,6 +1750,33 @@ fn line(dc: HDC, from: (i32, i32), to: (i32, i32)) {
     unsafe {
         winapi::um::wingdi::MoveToEx(dc, from.0, from.1, std::ptr::null_mut());
         winapi::um::wingdi::LineTo(dc, to.0, to.1);
+    }
+}
+
+/// Each page's number in the workspace beside it (outside a left page, outside a right page),
+/// level with the page's bottom edge, in the window-text colour.
+fn draw_page_numbers(dc: HDC, layout: &CanvasLayout, double_sided: bool) {
+    use winapi::um::wingdi::{GetStockObject, SelectObject, SetBkMode, SetTextAlign, SetTextColor, DEFAULT_GUI_FONT, TA_BOTTOM, TA_LEFT, TA_RIGHT, TRANSPARENT};
+    unsafe {
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT as i32));
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, winapi::um::winuser::GetSysColor(winapi::um::winuser::COLOR_WINDOWTEXT));
+        for label in album_layout::page_number_labels(layout, double_sided) {
+            let horizontal = match label.side {
+                album_layout::NumberSide::Left => TA_RIGHT,
+                album_layout::NumberSide::Right => TA_LEFT,
+            };
+            let old = SetTextAlign(dc, horizontal | TA_BOTTOM);
+            text(dc, label.x, label.bottom, &label.text);
+            SetTextAlign(dc, old);
+        }
+    }
+}
+
+/// A closed outline through `points`.
+fn polygon(dc: HDC, points: &[(i32, i32)]) {
+    for (i, from) in points.iter().enumerate() {
+        line(dc, *from, points[(i + 1) % points.len()]);
     }
 }
 
@@ -927,9 +1797,34 @@ mod tests {
         assert_eq!(default_album_name(" Rome "), "Rome Album");
     }
 
+    fn design(id: i64, kind: &str) -> DesignRecord {
+        DesignRecord { id, guid: String::new(), album_id: 1, kind: kind.into() }
+    }
+
+    #[test]
+    fn designs_are_numbered_in_the_order_they_were_made() {
+        let designs = vec![design(4, "spread"), design(9, "page"), design(12, "spread")];
+        assert_eq!(design_label(&designs, 4), "Design 1");
+        assert_eq!(design_label(&designs, 12), "Design 3");
+    }
+
+    #[test]
+    fn the_design_status_counts_areas_and_uses() {
+        assert_eq!(design_status_text("Design 2", 1, 1), "Design 2: 1 photo area, used by 1 page/spread");
+        assert_eq!(design_status_text("Design 2", 3, 2), "Design 2: 3 photo areas, used by 2 pages/spreads");
+    }
+
+    #[test]
+    fn delete_design_says_how_many_pages_lose_it() {
+        assert!(delete_design_prompt("Design 1", 0).contains("No page or spread uses it"));
+        assert!(delete_design_prompt("Design 1", 1).contains("The page/spread that uses it"));
+        assert!(delete_design_prompt("Design 1", 3).contains("The 3 pages/spreads"));
+    }
+
     #[test]
     fn every_ruler_tick_kind_has_a_distinct_length() {
         assert!(tick_length(TickKind::Centimetre) > tick_length(TickKind::HalfCentimetre));
         assert!(tick_length(TickKind::HalfCentimetre) > tick_length(TickKind::Millimetre));
     }
 }
+

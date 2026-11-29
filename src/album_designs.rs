@@ -1,0 +1,1098 @@
+//! The rules of an album's designs and their photo areas, kept free of NWG and SQLite so they
+//! are unit-tested on their own: design kinds and where a design sits on the canvas, the
+//! geometry of rotated photo areas (hit-testing, staying on the pages), snapping, letter order
+//! and layers, rescaling on a paper change, which designs a page/spread can select, and the
+//! Album canvas's mouse interaction as a small state machine.
+//!
+//! Every coordinate here is in mm, in **design coordinates**: measured from the design's
+//! top-left corner, which is the top-left of its (left) page.
+
+use crate::album_layout::{self, CanvasLayout, PxRect, Spread};
+use crate::db::models::{DesignAreaRecord, DesignRecord};
+
+/// A point in mm (or, for the pixel helpers, in canvas pixels).
+pub type Point = (f64, f64);
+
+// ---- Design kinds and placement ----
+
+/// Whether a design lays out one page or two facing pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesignKind {
+    Page,
+    Spread,
+}
+
+impl DesignKind {
+    /// The `album_designs.kind` text.
+    pub fn key(self) -> &'static str {
+        match self {
+            DesignKind::Page => "page",
+            DesignKind::Spread => "spread",
+        }
+    }
+
+    /// Parses `album_designs.kind`; anything unknown is a page design.
+    pub fn from_key(key: &str) -> DesignKind {
+        if key == "spread" {
+            DesignKind::Spread
+        } else {
+            DesignKind::Page
+        }
+    }
+}
+
+/// The kind of design a spread takes: a spread design only where two facing pages are shown
+/// (so never on the front page, a lone last page, or in a single-sided album).
+pub fn kind_for(spread: Spread, double_sided: bool) -> DesignKind {
+    if double_sided && spread.left.is_some() && spread.right.is_some() {
+        DesignKind::Spread
+    } else {
+        DesignKind::Page
+    }
+}
+
+/// A design's width and height in mm.
+pub fn design_extent(kind: DesignKind, page_mm: (f64, f64)) -> (f64, f64) {
+    match kind {
+        DesignKind::Page => page_mm,
+        DesignKind::Spread => (page_mm.0 * 2.0, page_mm.1),
+    }
+}
+
+/// The canvas pixel where the design's top-left corner sits: the top-left of the spread's first
+/// shown page (the right slot for the front page, the left slot for a lone last page).
+pub fn design_origin_px(layout: &CanvasLayout) -> Point {
+    let page = layout.pages.first().map(|(_, r)| *r).unwrap_or(layout.spread);
+    (page.left as f64, page.top as f64)
+}
+
+/// A design point in mm to canvas pixels.
+pub fn mm_to_px(origin: Point, scale: f64, p: Point) -> Point {
+    (origin.0 + p.0 * scale, origin.1 + p.1 * scale)
+}
+
+/// A canvas pixel to a design point in mm.
+pub fn px_to_mm(origin: Point, scale: f64, p: Point) -> Point {
+    let scale = scale.max(1e-9);
+    ((p.0 - origin.0) / scale, (p.1 - origin.1) / scale)
+}
+
+// ---- Geometry ----
+
+/// A photo area's geometry: centre and size in mm, and its rotation about the centre in
+/// degrees (clockwise on screen, 0 ≤ rotation < 360).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Geom {
+    pub center: Point,
+    pub size: (f64, f64),
+    pub rotation_deg: f64,
+}
+
+/// The geometry stored in an area row.
+pub fn geom(area: &DesignAreaRecord) -> Geom {
+    Geom { center: (area.center_x_mm, area.center_y_mm), size: (area.width_mm, area.height_mm), rotation_deg: area.rotation_deg }
+}
+
+/// `area` with its geometry replaced by `g`.
+pub fn with_geom(area: &DesignAreaRecord, g: Geom) -> DesignAreaRecord {
+    DesignAreaRecord {
+        center_x_mm: g.center.0,
+        center_y_mm: g.center.1,
+        width_mm: g.size.0,
+        height_mm: g.size.1,
+        rotation_deg: g.rotation_deg,
+        ..area.clone()
+    }
+}
+
+/// An axis-aligned rectangle in mm.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MmRect {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl Geom {
+    /// The four corners, in order top-left, top-right, bottom-right, bottom-left (before
+    /// rotation), so the first is where the area's letter goes.
+    pub fn corners(&self) -> [Point; 4] {
+        let (hw, hh) = (self.size.0 / 2.0, self.size.1 / 2.0);
+        let (sin, cos) = self.rotation_deg.to_radians().sin_cos();
+        [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+            .map(|(x, y)| (self.center.0 + x * cos - y * sin, self.center.1 + x * sin + y * cos))
+    }
+
+    /// The axis-aligned box around the (rotated) area.
+    pub fn bounding_box(&self) -> MmRect {
+        let c = self.corners();
+        let xs = c.map(|p| p.0);
+        let ys = c.map(|p| p.1);
+        MmRect {
+            left: xs.iter().cloned().fold(f64::INFINITY, f64::min),
+            top: ys.iter().cloned().fold(f64::INFINITY, f64::min),
+            right: xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            bottom: ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        }
+    }
+
+    /// Whether `p` lies inside the (rotated) area.
+    pub fn contains_point(&self, p: Point) -> bool {
+        let (sin, cos) = self.rotation_deg.to_radians().sin_cos();
+        let (dx, dy) = (p.0 - self.center.0, p.1 - self.center.1);
+        let (x, y) = (dx * cos + dy * sin, -dx * sin + dy * cos);
+        x.abs() <= self.size.0 / 2.0 && y.abs() <= self.size.1 / 2.0
+    }
+
+    fn translated(&self, dx: f64, dy: f64) -> Geom {
+        Geom { center: (self.center.0 + dx, self.center.1 + dy), ..*self }
+    }
+}
+
+/// The areas in paint order: furthest back first (by layer, then creation order).
+pub fn paint_order(areas: &[DesignAreaRecord]) -> Vec<&DesignAreaRecord> {
+    let mut sorted: Vec<&DesignAreaRecord> = areas.iter().collect();
+    sorted.sort_by_key(|a| (a.layer, a.id));
+    sorted
+}
+
+/// The topmost area under `p` (highest layer, then the newest), if any.
+pub fn hit_test(areas: &[DesignAreaRecord], p: Point) -> Option<i64> {
+    paint_order(areas).into_iter().rev().find(|a| geom(a).contains_point(p)).map(|a| a.id)
+}
+
+// ---- Staying on the pages ----
+
+const EPSILON: f64 = 1e-6;
+
+/// Whether every corner of `g` lies on the design's pages (`extent`, from the top-left). A
+/// spread design's two pages are adjacent, so an area may cross the gutter.
+pub fn fits(g: &Geom, extent: (f64, f64)) -> bool {
+    let b = g.bounding_box();
+    b.left >= -EPSILON && b.top >= -EPSILON && b.right <= extent.0 + EPSILON && b.bottom <= extent.1 + EPSILON
+}
+
+/// `g` shifted back onto the pages, if it sticks out (its size and rotation unchanged).
+pub fn clamp_translation(g: &Geom, extent: (f64, f64)) -> Geom {
+    let b = g.bounding_box();
+    let shift = |low: f64, high: f64, max: f64| {
+        if high - low > max {
+            max / 2.0 - (low + high) / 2.0
+        } else if low < 0.0 {
+            -low
+        } else if high > max {
+            max - high
+        } else {
+            0.0
+        }
+    };
+    g.translated(shift(b.left, b.right, extent.0), shift(b.top, b.bottom, extent.1))
+}
+
+/// `g` made to fit the pages: shrunk (keeping its proportions) if its box is larger than them,
+/// then shifted back on. Used after rescaling.
+pub fn fit_into(g: &Geom, extent: (f64, f64)) -> Geom {
+    let b = g.bounding_box();
+    let (bw, bh) = ((b.right - b.left).max(EPSILON), (b.bottom - b.top).max(EPSILON));
+    let shrink = (extent.0 / bw).min(extent.1 / bh).min(1.0);
+    let sized = Geom { size: (g.size.0 * shrink, g.size.1 * shrink), ..*g };
+    clamp_translation(&sized, extent)
+}
+
+/// `p` moved onto the pages.
+pub fn clamp_point(p: Point, extent: (f64, f64)) -> Point {
+    (p.0.clamp(0.0, extent.0), p.1.clamp(0.0, extent.1))
+}
+
+/// Whether `p` is on the design's pages.
+pub fn on_pages(p: Point, extent: (f64, f64)) -> bool {
+    (0.0..=extent.0).contains(&p.0) && (0.0..=extent.1).contains(&p.1)
+}
+
+// ---- Snapping ----
+
+/// The lines an area snaps to: vertical lines (x positions) and horizontal lines (y positions).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SnapTargets {
+    pub xs: Vec<f64>,
+    pub ys: Vec<f64>,
+}
+
+/// How close (mm) an edge must come to a line to snap: a tenth of the safe margin (1 mm at the
+/// default 10 mm); no snapping when the margin is 0.
+pub fn snap_threshold(margin_mm: f64) -> f64 {
+    (margin_mm / 10.0).max(0.0)
+}
+
+/// Every line a design's areas snap to: each page's edges (the gutter included), each page's
+/// safe-margin lines, and the bounding-box edges of the design's other areas (all but
+/// `except`, the area being moved).
+pub fn snap_targets(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas: &[DesignAreaRecord], except: Option<i64>) -> SnapTargets {
+    let pages = match kind {
+        DesignKind::Page => 1,
+        DesignKind::Spread => 2,
+    };
+    let mut t = SnapTargets::default();
+    for i in 0..pages {
+        let left = page_mm.0 * i as f64;
+        t.xs.extend([left, left + page_mm.0, left + margin_mm, left + page_mm.0 - margin_mm]);
+    }
+    t.ys.extend([0.0, page_mm.1, margin_mm, page_mm.1 - margin_mm]);
+    for area in areas.iter().filter(|a| Some(a.id) != except) {
+        let b = geom(area).bounding_box();
+        t.xs.extend([b.left, b.right]);
+        t.ys.extend([b.top, b.bottom]);
+    }
+    t
+}
+
+/// The nearest line to `v` within `threshold`, if any.
+fn nearest(v: f64, lines: &[f64], threshold: f64) -> Option<f64> {
+    if threshold <= 0.0 {
+        return None;
+    }
+    lines
+        .iter()
+        .copied()
+        .filter(|l| (l - v).abs() <= threshold + EPSILON)
+        .min_by(|a, b| (a - v).abs().partial_cmp(&(b - v).abs()).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// `p` with each coordinate snapped to the nearest line within `threshold` — a drawn corner.
+pub fn snap_point(p: Point, t: &SnapTargets, threshold: f64) -> Point {
+    (nearest(p.0, &t.xs, threshold).unwrap_or(p.0), nearest(p.1, &t.ys, threshold).unwrap_or(p.1))
+}
+
+/// The shift that snaps a moving box's nearest edge to a line, per axis (0 where nothing is in
+/// reach).
+pub fn snap_box(b: MmRect, t: &SnapTargets, threshold: f64) -> (f64, f64) {
+    let axis = |low: f64, high: f64, lines: &[f64]| {
+        [low, high]
+            .iter()
+            .filter_map(|&edge| nearest(edge, lines, threshold).map(|l| l - edge))
+            .min_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0.0)
+    };
+    (axis(b.left, b.right, &t.xs), axis(b.top, b.bottom, &t.ys))
+}
+
+// ---- Drawing and rotating ----
+
+/// The smallest side (mm) a drawn area may have; anything smaller is treated as a stray click.
+pub const MIN_AREA_MM: f64 = 1.0;
+
+/// The unrotated area spanned by two opposite corners, or `None` if it is too small.
+pub fn rect_from_corners(a: Point, b: Point) -> Option<Geom> {
+    let (w, h) = ((a.0 - b.0).abs(), (a.1 - b.1).abs());
+    (w >= MIN_AREA_MM && h >= MIN_AREA_MM).then(|| Geom { center: ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), size: (w, h), rotation_deg: 0.0 })
+}
+
+/// Normalises an angle to 0 ≤ deg < 360.
+pub fn normalize_deg(deg: f64) -> f64 {
+    let d = deg % 360.0;
+    if d < 0.0 {
+        d + 360.0
+    } else {
+        d
+    }
+}
+
+/// How close (degrees) a rotation must come to a right angle to snap straight.
+pub const ANGLE_SNAP_DEG: f64 = 2.0;
+
+/// `deg` snapped to the nearest multiple of 90° when within `ANGLE_SNAP_DEG` of it.
+pub fn snap_angle(deg: f64) -> f64 {
+    let right = (deg / 90.0).round() * 90.0;
+    normalize_deg(if (deg - right).abs() <= ANGLE_SNAP_DEG { right } else { deg })
+}
+
+/// The rotation after dragging the cursor from `start` to `cursor` around `center`, starting at
+/// `base_deg`: the base plus the angle the cursor swept.
+pub fn rotation_from_drag(center: Point, start: Point, cursor: Point, base_deg: f64) -> f64 {
+    let angle = |p: Point| (p.1 - center.1).atan2(p.0 - center.0).to_degrees();
+    snap_angle(base_deg + angle(cursor) - angle(start))
+}
+
+// ---- Letter order and layers ----
+
+/// The highest layer; 1 is furthest back.
+pub const MAX_LAYER: i64 = 100;
+
+/// A letter-order index as letters: 0 → "A", 25 → "Z", 26 → "AA", 27 → "AB", …
+pub fn order_letter(index: i64) -> String {
+    let mut n = index.max(0) + 1;
+    let mut letters = Vec::new();
+    while n > 0 {
+        n -= 1;
+        letters.push((b'A' + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    letters.iter().rev().collect()
+}
+
+/// The layer a new area gets: on top of the design's others (capped at `MAX_LAYER`, where the
+/// newer area still paints on top).
+pub fn next_layer(areas: &[DesignAreaRecord]) -> i64 {
+    areas.iter().map(|a| a.layer).max().map_or(1, |m| (m + 1).min(MAX_LAYER))
+}
+
+/// The letter-order index a new area gets: after the design's others.
+pub fn next_letter(areas: &[DesignAreaRecord]) -> i64 {
+    areas.iter().map(|a| a.letter_order + 1).max().unwrap_or(0)
+}
+
+/// Gives area `id` letter `letter`, swapping with the area that had it, so letters stay
+/// unique. Returns the changed areas (none if `id` already had it or isn't in `areas`).
+pub fn swap_letter(areas: &[DesignAreaRecord], id: i64, letter: i64) -> Vec<DesignAreaRecord> {
+    let Some(area) = areas.iter().find(|a| a.id == id) else { return Vec::new() };
+    if area.letter_order == letter {
+        return Vec::new();
+    }
+    let mut changed = vec![DesignAreaRecord { letter_order: letter, ..area.clone() }];
+    if let Some(holder) = areas.iter().find(|a| a.letter_order == letter && a.id != id) {
+        changed.push(DesignAreaRecord { letter_order: area.letter_order, ..holder.clone() });
+    }
+    changed
+}
+
+/// Re-letters the areas A, B, C… in their current order, closing gaps (after a delete).
+/// Returns the changed areas.
+pub fn renumber_letters(areas: &[DesignAreaRecord]) -> Vec<DesignAreaRecord> {
+    let mut sorted: Vec<&DesignAreaRecord> = areas.iter().collect();
+    sorted.sort_by_key(|a| (a.letter_order, a.id));
+    sorted
+        .into_iter()
+        .enumerate()
+        .filter(|(i, a)| a.letter_order != *i as i64)
+        .map(|(i, a)| DesignAreaRecord { letter_order: i as i64, ..a.clone() })
+        .collect()
+}
+
+/// Parses the popup's Layer box: a whole number from 1 to `MAX_LAYER`.
+pub fn parse_layer(text: &str) -> Result<i64, ()> {
+    match text.trim().parse::<i64>() {
+        Ok(n) if (1..=MAX_LAYER).contains(&n) => Ok(n),
+        _ => Err(()),
+    }
+}
+
+// ---- Paper changes ----
+
+/// `area` scaled with its page from `old_page_mm` to `new_page_mm` (each axis on its own), then
+/// kept on the pages of a `kind` design.
+pub fn rescale(area: &DesignAreaRecord, kind: DesignKind, old_page_mm: (f64, f64), new_page_mm: (f64, f64)) -> DesignAreaRecord {
+    let (sx, sy) = (new_page_mm.0 / old_page_mm.0.max(EPSILON), new_page_mm.1 / old_page_mm.1.max(EPSILON));
+    let g = geom(area);
+    let scaled = Geom { center: (g.center.0 * sx, g.center.1 * sy), size: (g.size.0 * sx, g.size.1 * sy), ..g };
+    with_geom(area, fit_into(&scaled, design_extent(kind, new_page_mm)))
+}
+
+// ---- Which design a page/spread uses ----
+
+/// The design selected for the page/spread starting at `first_page`, if any and if its kind
+/// still fits `kind`.
+pub fn selected_design<'a>(first_page: i64, kind: DesignKind, selections: &[(i64, i64)], designs: &'a [DesignRecord]) -> Option<&'a DesignRecord> {
+    let (_, id) = selections.iter().find(|(page, _)| *page == first_page)?;
+    designs.iter().find(|d| d.id == *id && DesignKind::from_key(&d.kind) == kind)
+}
+
+/// The designs a `kind` page/spread can select — the Designs strip's items.
+pub fn offered_designs(kind: DesignKind, designs: &[DesignRecord]) -> Vec<&DesignRecord> {
+    designs.iter().filter(|d| DesignKind::from_key(&d.kind) == kind).collect()
+}
+
+/// How many pages/spreads select design `id`.
+pub fn usage_count(id: i64, selections: &[(i64, i64)]) -> usize {
+    selections.iter().filter(|(_, d)| *d == id).count()
+}
+
+/// The selections (by first page) that no longer apply to the album: their page no longer
+/// starts a page/spread, or their design is gone or no longer of the right kind — e.g. after a
+/// Pages or Double-sided change. Removing them leaves the designs themselves intact.
+pub fn stale_selections(page_count: i64, double_sided: bool, selections: &[(i64, i64)], designs: &[DesignRecord]) -> Vec<i64> {
+    selections
+        .iter()
+        .filter(|(page, id)| {
+            let index = album_layout::spread_index_for_page(*page, page_count, double_sided);
+            let spread = album_layout::spread_at(index, page_count, double_sided);
+            let kind = kind_for(spread, double_sided);
+            *page > page_count
+                || album_layout::first_page(spread) != *page
+                || !designs.iter().any(|d| d.id == *id && DesignKind::from_key(&d.kind) == kind)
+        })
+        .map(|(page, _)| *page)
+        .collect()
+}
+
+// ---- Thumbnails ----
+
+/// Where a `kind` design's pages go in a `cell` (width, height) pixel thumbnail, centred with
+/// a small border: the scale (px per mm) and the page rectangles.
+pub fn thumbnail_layout(kind: DesignKind, page_mm: (f64, f64), cell: (i32, i32)) -> (f64, Vec<PxRect>) {
+    const BORDER: f64 = 4.0;
+    let extent = design_extent(kind, page_mm);
+    let scale = ((cell.0 as f64 - 2.0 * BORDER) / extent.0).min((cell.1 as f64 - 2.0 * BORDER) / extent.1).max(0.01);
+    let (w, h) = ((extent.0 * scale).round() as i32, (extent.1 * scale).round() as i32);
+    let (left, top) = ((cell.0 - w) / 2, (cell.1 - h) / 2);
+    let page_w = (page_mm.0 * scale).round() as i32;
+    let pages = match kind {
+        DesignKind::Page => 1,
+        DesignKind::Spread => 2,
+    };
+    let rects = (0..pages)
+        .map(|i| PxRect { left: left + i * page_w, top, right: if i == pages - 1 { left + w } else { left + (i + 1) * page_w }, bottom: top + h })
+        .collect();
+    (scale, rects)
+}
+
+// ---- Canvas interaction ----
+
+/// What the Album canvas's mouse is doing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tool {
+    /// Nothing: a click on an area opens its popup.
+    Idle,
+    /// Add Photo Area is on: the next click starts a new area.
+    AddArmed,
+    /// The first corner is placed; `corner` follows the (snapped) cursor until the second click.
+    Drawing { anchor: Point, corner: Point },
+    /// Ctrl+drag: area `id` follows the cursor, keeping the grab offset.
+    Moving { id: i64, grab: Point, current: Geom, armed: bool },
+    /// Shift+drag: area `id` turns about its centre as the cursor sweeps from `start`.
+    Rotating { id: i64, start: Point, cursor: Point, base_deg: f64, current: Geom, armed: bool },
+}
+
+impl Default for Tool {
+    fn default() -> Tool {
+        Tool::Idle
+    }
+}
+
+/// Whether Add Photo Area is on in `tool` (armed, or drawing with it).
+pub fn is_armed(tool: Tool) -> bool {
+    match tool {
+        Tool::Idle => false,
+        Tool::AddArmed | Tool::Drawing { .. } => true,
+        Tool::Moving { armed, .. } | Tool::Rotating { armed, .. } => armed,
+    }
+}
+
+/// `tool` with Add Photo Area switched on or off (an in-progress move or rotation keeps going,
+/// and returns to the new state when released; a half-drawn area is dropped when switching off).
+pub fn set_armed(tool: Tool, on: bool) -> Tool {
+    match tool {
+        Tool::Moving { id, grab, current, .. } => Tool::Moving { id, grab, current, armed: on },
+        Tool::Rotating { id, start, cursor, base_deg, current, .. } => Tool::Rotating { id, start, cursor, base_deg, current, armed: on },
+        Tool::Drawing { .. } if on => tool,
+        _ if on => Tool::AddArmed,
+        _ => Tool::Idle,
+    }
+}
+
+/// What the Album window does after a mouse/key input.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Effect {
+    None,
+    /// Repaint with the tool's live geometry.
+    Preview,
+    /// Add an area with this geometry.
+    Create(Geom),
+    /// Save area `id`'s new geometry.
+    Commit(i64, Geom),
+    /// Show area `id`'s popup.
+    OpenPopup(i64),
+    /// An in-progress draw/move/rotate was abandoned; repaint from the saved areas.
+    Cancel,
+    /// Add Photo Area was switched off.
+    Disarm,
+}
+
+/// What the canvas's design looks like right now, for the state machine.
+pub struct Context<'a> {
+    pub kind: DesignKind,
+    pub page_mm: (f64, f64),
+    pub margin_mm: f64,
+    /// The design's areas (empty when the page/spread has no design yet).
+    pub areas: &'a [DesignAreaRecord],
+}
+
+impl Context<'_> {
+    fn extent(&self) -> (f64, f64) {
+        design_extent(self.kind, self.page_mm)
+    }
+
+    fn targets(&self, except: Option<i64>) -> SnapTargets {
+        snap_targets(self.kind, self.page_mm, self.margin_mm, self.areas, except)
+    }
+
+    fn threshold(&self) -> f64 {
+        snap_threshold(self.margin_mm)
+    }
+
+    fn corner(&self, p: Point) -> Point {
+        clamp_point(snap_point(p, &self.targets(None), self.threshold()), self.extent())
+    }
+}
+
+/// Whether `tool` is a press-drag-release operation (the canvas captures the mouse for it).
+pub fn is_dragging(tool: Tool) -> bool {
+    matches!(tool, Tool::Moving { .. } | Tool::Rotating { .. })
+}
+
+/// The mouse button went down at `p` (mm), with Ctrl/Shift as given.
+pub fn press(tool: Tool, ctx: &Context, p: Point, ctrl: bool, shift: bool) -> (Tool, Effect) {
+    let armed = !matches!(tool, Tool::Idle);
+    match tool {
+        Tool::Drawing { anchor, .. } => match rect_from_corners(anchor, ctx.corner(p)) {
+            Some(g) => (Tool::AddArmed, Effect::Create(g)),
+            None => (Tool::AddArmed, Effect::Cancel),
+        },
+        Tool::Moving { .. } | Tool::Rotating { .. } => (tool, Effect::None),
+        Tool::Idle | Tool::AddArmed => {
+            let hit = hit_test(ctx.areas, p).and_then(|id| ctx.areas.iter().find(|a| a.id == id));
+            match hit {
+                Some(area) if ctrl => {
+                    let g = geom(area);
+                    (Tool::Moving { id: area.id, grab: (g.center.0 - p.0, g.center.1 - p.1), current: g, armed }, Effect::Preview)
+                }
+                Some(area) if shift => {
+                    let g = geom(area);
+                    (Tool::Rotating { id: area.id, start: p, cursor: p, base_deg: g.rotation_deg, current: g, armed }, Effect::Preview)
+                }
+                _ if armed && on_pages(p, ctx.extent()) => {
+                    let anchor = ctx.corner(p);
+                    (Tool::Drawing { anchor, corner: anchor }, Effect::Preview)
+                }
+                Some(area) if !armed => (tool, Effect::OpenPopup(area.id)),
+                _ => (tool, Effect::None),
+            }
+        }
+    }
+}
+
+/// The mouse moved to `p` (mm).
+pub fn drag(tool: Tool, ctx: &Context, p: Point) -> (Tool, Effect) {
+    match tool {
+        Tool::Drawing { anchor, .. } => (Tool::Drawing { anchor, corner: ctx.corner(p) }, Effect::Preview),
+        Tool::Moving { id, grab, current, armed } => {
+            let moved = Geom { center: (p.0 + grab.0, p.1 + grab.1), ..current };
+            let (dx, dy) = snap_box(moved.bounding_box(), &ctx.targets(Some(id)), ctx.threshold());
+            let placed = clamp_translation(&moved.translated(dx, dy), ctx.extent());
+            (Tool::Moving { id, grab, current: placed, armed }, Effect::Preview)
+        }
+        Tool::Rotating { id, start, base_deg, current, armed, .. } => {
+            let turned = Geom { rotation_deg: rotation_from_drag(current.center, start, p, base_deg), ..current };
+            let current = if fits(&turned, ctx.extent()) { turned } else { current };
+            (Tool::Rotating { id, start, cursor: p, base_deg, current, armed }, Effect::Preview)
+        }
+        Tool::Idle | Tool::AddArmed => (tool, Effect::None),
+    }
+}
+
+/// The mouse button came up: a move or rotation is saved (drawing is click, click instead).
+pub fn release(tool: Tool) -> (Tool, Effect) {
+    match tool {
+        Tool::Moving { id, current, armed, .. } | Tool::Rotating { id, current, armed, .. } => {
+            (if armed { Tool::AddArmed } else { Tool::Idle }, Effect::Commit(id, current))
+        }
+        _ => (tool, Effect::None),
+    }
+}
+
+/// Esc (or the canvas losing the mouse capture): abandons a draw/move/rotate, or else switches
+/// Add Photo Area off.
+pub fn escape(tool: Tool) -> (Tool, Effect) {
+    match tool {
+        Tool::Drawing { .. } => (Tool::AddArmed, Effect::Cancel),
+        Tool::Moving { armed, .. } | Tool::Rotating { armed, .. } => (if armed { Tool::AddArmed } else { Tool::Idle }, Effect::Cancel),
+        Tool::AddArmed => (Tool::Idle, Effect::Disarm),
+        Tool::Idle => (Tool::Idle, Effect::None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A4: (f64, f64) = (210.0, 297.0);
+
+    fn area(id: i64, center: Point, size: (f64, f64), layer: i64, letter: i64) -> DesignAreaRecord {
+        DesignAreaRecord {
+            id,
+            guid: String::new(),
+            design_id: 1,
+            center_x_mm: center.0,
+            center_y_mm: center.1,
+            width_mm: size.0,
+            height_mm: size.1,
+            rotation_deg: 0.0,
+            layer,
+            letter_order: letter,
+        }
+    }
+
+    fn design(id: i64, kind: &str) -> DesignRecord {
+        DesignRecord { id, guid: String::new(), album_id: 1, kind: kind.into() }
+    }
+
+    fn close(a: Point, b: Point) -> bool {
+        (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+    }
+
+    // ---- kinds and placement ----
+
+    #[test]
+    fn only_two_facing_pages_take_a_spread_design() {
+        assert_eq!(kind_for(Spread { left: None, right: Some(1) }, true), DesignKind::Page);
+        assert_eq!(kind_for(Spread { left: Some(2), right: Some(3) }, true), DesignKind::Spread);
+        assert_eq!(kind_for(Spread { left: Some(4), right: None }, true), DesignKind::Page);
+        assert_eq!(kind_for(Spread { left: None, right: Some(3) }, false), DesignKind::Page);
+    }
+
+    #[test]
+    fn kind_keys_round_trip() {
+        for kind in [DesignKind::Page, DesignKind::Spread] {
+            assert_eq!(DesignKind::from_key(kind.key()), kind);
+        }
+        assert_eq!(DesignKind::from_key("?"), DesignKind::Page);
+    }
+
+    #[test]
+    fn a_spread_design_is_two_pages_wide() {
+        assert_eq!(design_extent(DesignKind::Page, A4), A4);
+        assert_eq!(design_extent(DesignKind::Spread, A4), (420.0, 297.0));
+    }
+
+    #[test]
+    fn the_front_page_design_starts_at_the_right_slot() {
+        let layout = album_layout::canvas_layout((1000, 600), A4, Spread { left: None, right: Some(1) }, true);
+        let right = layout.pages[0].1;
+        assert_eq!(design_origin_px(&layout), (right.left as f64, right.top as f64));
+        assert!(right.left > layout.spread.left);
+    }
+
+    #[test]
+    fn a_spread_design_starts_at_the_spread() {
+        let layout = album_layout::canvas_layout((1000, 600), A4, Spread { left: Some(2), right: Some(3) }, true);
+        assert_eq!(design_origin_px(&layout), (layout.spread.left as f64, layout.spread.top as f64));
+    }
+
+    #[test]
+    fn pixel_and_mm_conversions_are_inverse() {
+        let origin = (30.0, 40.0);
+        let p = (12.5, 7.25);
+        assert!(close(px_to_mm(origin, 2.0, mm_to_px(origin, 2.0, p)), p));
+        assert!(close(mm_to_px(origin, 2.0, (10.0, 5.0)), (50.0, 50.0)));
+    }
+
+    // ---- geometry ----
+
+    #[test]
+    fn an_unrotated_area_has_its_corners_around_the_centre() {
+        let g = Geom { center: (50.0, 40.0), size: (20.0, 10.0), rotation_deg: 0.0 };
+        assert_eq!(g.corners(), [(40.0, 35.0), (60.0, 35.0), (60.0, 45.0), (40.0, 45.0)]);
+        assert_eq!(g.bounding_box(), MmRect { left: 40.0, top: 35.0, right: 60.0, bottom: 45.0 });
+    }
+
+    #[test]
+    fn a_quarter_turn_swaps_the_bounding_box_sides() {
+        let g = Geom { center: (50.0, 40.0), size: (20.0, 10.0), rotation_deg: 90.0 };
+        let b = g.bounding_box();
+        assert!((b.right - b.left - 10.0).abs() < 1e-9 && (b.bottom - b.top - 20.0).abs() < 1e-9);
+        // Clockwise on screen: the top-left corner turns to the top-right.
+        assert!(close(g.corners()[0], (55.0, 30.0)));
+    }
+
+    #[test]
+    fn contains_point_follows_the_rotation() {
+        let g = Geom { center: (50.0, 50.0), size: (40.0, 4.0), rotation_deg: 45.0 };
+        assert!(g.contains_point((60.0, 60.0)));
+        assert!(!g.contains_point((60.0, 40.0)));
+        assert!(!g.contains_point((70.0, 50.0)));
+    }
+
+    #[test]
+    fn hit_test_picks_the_topmost_area() {
+        let areas = vec![area(1, (50.0, 50.0), (40.0, 40.0), 5, 0), area(2, (55.0, 55.0), (40.0, 40.0), 3, 1)];
+        assert_eq!(hit_test(&areas, (55.0, 55.0)), Some(1));
+        assert_eq!(hit_test(&areas, (72.0, 72.0)), Some(2));
+        assert_eq!(hit_test(&areas, (150.0, 150.0)), None);
+    }
+
+    #[test]
+    fn equal_layers_put_the_newer_area_on_top() {
+        let areas = vec![area(1, (50.0, 50.0), (40.0, 40.0), 100, 0), area(2, (50.0, 50.0), (40.0, 40.0), 100, 1)];
+        assert_eq!(hit_test(&areas, (50.0, 50.0)), Some(2));
+        assert_eq!(paint_order(&areas).iter().map(|a| a.id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    // ---- staying on the pages ----
+
+    #[test]
+    fn a_spread_design_area_may_cross_the_gutter() {
+        let g = Geom { center: (210.0, 100.0), size: (60.0, 40.0), rotation_deg: 0.0 };
+        assert!(fits(&g, design_extent(DesignKind::Spread, A4)));
+        assert!(!fits(&g, design_extent(DesignKind::Page, A4)));
+    }
+
+    #[test]
+    fn a_rotated_corner_off_the_page_does_not_fit() {
+        let straight = Geom { center: (15.0, 100.0), size: (30.0, 30.0), rotation_deg: 0.0 };
+        assert!(fits(&straight, A4));
+        assert!(!fits(&Geom { rotation_deg: 45.0, ..straight }, A4));
+    }
+
+    #[test]
+    fn clamp_translation_shifts_an_area_back_onto_the_page() {
+        let g = Geom { center: (5.0, 290.0), size: (20.0, 20.0), rotation_deg: 0.0 };
+        assert_eq!(clamp_translation(&g, A4).center, (10.0, 287.0));
+    }
+
+    #[test]
+    fn fit_into_shrinks_an_area_larger_than_the_page() {
+        let g = Geom { center: (105.0, 150.0), size: (420.0, 100.0), rotation_deg: 0.0 };
+        let fitted = fit_into(&g, A4);
+        assert!(fits(&fitted, A4));
+        assert!((fitted.size.0 - 210.0).abs() < 1e-9 && (fitted.size.1 - 50.0).abs() < 1e-9);
+    }
+
+    // ---- snapping ----
+
+    #[test]
+    fn the_snap_distance_is_a_tenth_of_the_margin() {
+        assert_eq!(snap_threshold(10.0), 1.0);
+        assert_eq!(snap_threshold(25.0), 2.5);
+        assert_eq!(snap_threshold(0.0), 0.0);
+    }
+
+    #[test]
+    fn snap_targets_include_page_edges_gutter_margins_and_other_areas() {
+        let areas = vec![area(1, (100.0, 100.0), (40.0, 20.0), 1, 0), area(2, (300.0, 200.0), (10.0, 10.0), 1, 1)];
+        let t = snap_targets(DesignKind::Spread, A4, 10.0, &areas, Some(2));
+        for x in [0.0, 10.0, 200.0, 210.0, 220.0, 410.0, 420.0, 80.0, 120.0] {
+            assert!(t.xs.contains(&x), "missing x {x}");
+        }
+        for y in [0.0, 10.0, 287.0, 297.0, 90.0, 110.0] {
+            assert!(t.ys.contains(&y), "missing y {y}");
+        }
+        assert!(!t.xs.contains(&295.0), "the moving area itself is not a target");
+    }
+
+    #[test]
+    fn a_corner_snaps_to_a_margin_line_within_the_distance() {
+        let t = snap_targets(DesignKind::Page, A4, 10.0, &[], None);
+        assert_eq!(snap_point((10.8, 50.0), &t, 1.0), (10.0, 50.0));
+        assert_eq!(snap_point((11.2, 50.0), &t, 1.0), (11.2, 50.0));
+    }
+
+    #[test]
+    fn a_corner_snaps_to_another_areas_edge_and_the_page_edge() {
+        let areas = vec![area(1, (100.0, 100.0), (40.0, 20.0), 1, 0)];
+        let t = snap_targets(DesignKind::Page, A4, 10.0, &areas, None);
+        assert_eq!(snap_point((120.6, 109.5), &t, 1.0), (120.0, 110.0));
+        assert_eq!(snap_point((209.4, 296.5), &t, 1.0), (210.0, 297.0));
+    }
+
+    #[test]
+    fn the_nearest_line_wins() {
+        let t = SnapTargets { xs: vec![10.0, 10.8], ys: vec![] };
+        assert_eq!(snap_point((10.6, 0.0), &t, 1.0).0, 10.8);
+    }
+
+    #[test]
+    fn no_snapping_with_a_zero_margin() {
+        let t = snap_targets(DesignKind::Page, A4, 0.0, &[], None);
+        assert_eq!(snap_point((0.3, 0.3), &t, snap_threshold(0.0)), (0.3, 0.3));
+    }
+
+    #[test]
+    fn a_moving_box_snaps_its_nearest_edge_to_the_gutter() {
+        let t = snap_targets(DesignKind::Spread, A4, 10.0, &[], None);
+        let b = MmRect { left: 150.0, top: 50.0, right: 209.4, bottom: 80.0 };
+        let (dx, dy) = snap_box(b, &t, 1.0);
+        assert!((dx - 0.6).abs() < 1e-9);
+        assert_eq!(dy, 0.0);
+    }
+
+    // ---- drawing and rotating ----
+
+    #[test]
+    fn rect_from_corners_works_in_any_direction() {
+        let g = rect_from_corners((60.0, 80.0), (20.0, 40.0)).unwrap();
+        assert_eq!((g.center, g.size, g.rotation_deg), ((40.0, 60.0), (40.0, 40.0), 0.0));
+    }
+
+    #[test]
+    fn a_tiny_rect_is_a_stray_click() {
+        assert_eq!(rect_from_corners((10.0, 10.0), (10.5, 40.0)), None);
+    }
+
+    #[test]
+    fn angles_near_a_right_angle_snap_straight() {
+        assert_eq!(snap_angle(88.5), 90.0);
+        assert_eq!(snap_angle(-1.0), 0.0);
+        assert_eq!(snap_angle(359.0), 0.0);
+        assert_eq!(snap_angle(30.0), 30.0);
+    }
+
+    #[test]
+    fn rotation_follows_the_swept_angle() {
+        let deg = rotation_from_drag((0.0, 0.0), (10.0, 0.0), (10.0, 10.0), 0.0);
+        assert!((deg - 45.0).abs() < 1e-9);
+        let back = rotation_from_drag((0.0, 0.0), (10.0, 0.0), (10.0, -10.0), 0.0);
+        assert!((back - 315.0).abs() < 1e-9);
+    }
+
+    // ---- letters and layers ----
+
+    #[test]
+    fn letters_run_past_z() {
+        assert_eq!(order_letter(0), "A");
+        assert_eq!(order_letter(4), "E");
+        assert_eq!(order_letter(25), "Z");
+        assert_eq!(order_letter(26), "AA");
+        assert_eq!(order_letter(27), "AB");
+    }
+
+    #[test]
+    fn a_new_area_goes_on_top_capped_at_100() {
+        assert_eq!(next_layer(&[]), 1);
+        assert_eq!(next_layer(&[area(1, (0.0, 0.0), (1.0, 1.0), 7, 0)]), 8);
+        assert_eq!(next_layer(&[area(1, (0.0, 0.0), (1.0, 1.0), 100, 0)]), 100);
+    }
+
+    #[test]
+    fn a_new_area_takes_the_next_letter() {
+        assert_eq!(next_letter(&[]), 0);
+        assert_eq!(next_letter(&[area(1, (0.0, 0.0), (1.0, 1.0), 1, 0), area(2, (0.0, 0.0), (1.0, 1.0), 1, 1)]), 2);
+    }
+
+    #[test]
+    fn choosing_a_letter_swaps_it_with_its_holder() {
+        let areas = vec![area(1, (0.0, 0.0), (1.0, 1.0), 1, 0), area(2, (0.0, 0.0), (1.0, 1.0), 1, 1), area(3, (0.0, 0.0), (1.0, 1.0), 1, 2)];
+        let changed = swap_letter(&areas, 3, 0);
+        assert_eq!(changed.iter().map(|a| (a.id, a.letter_order)).collect::<Vec<_>>(), vec![(3, 0), (1, 2)]);
+        assert!(swap_letter(&areas, 2, 1).is_empty());
+    }
+
+    #[test]
+    fn renumbering_closes_gaps_in_order() {
+        let areas = vec![area(1, (0.0, 0.0), (1.0, 1.0), 1, 0), area(3, (0.0, 0.0), (1.0, 1.0), 1, 2), area(4, (0.0, 0.0), (1.0, 1.0), 1, 3)];
+        let changed = renumber_letters(&areas);
+        assert_eq!(changed.iter().map(|a| (a.id, a.letter_order)).collect::<Vec<_>>(), vec![(3, 1), (4, 2)]);
+    }
+
+    #[test]
+    fn layer_text_must_be_1_to_100() {
+        assert_eq!(parse_layer(" 42 "), Ok(42));
+        assert_eq!(parse_layer("1"), Ok(1));
+        assert_eq!(parse_layer("100"), Ok(100));
+        assert!(parse_layer("0").is_err());
+        assert!(parse_layer("101").is_err());
+        assert!(parse_layer("x").is_err());
+    }
+
+    // ---- paper changes ----
+
+    #[test]
+    fn areas_scale_with_the_page() {
+        let a = area(1, (105.0, 148.5), (100.0, 50.0), 1, 0);
+        let scaled = rescale(&a, DesignKind::Page, A4, (297.0, 420.0));
+        let g = geom(&scaled);
+        assert!(close(g.center, (148.5, 210.0)));
+        assert!(close(g.size, (100.0 * 297.0 / 210.0, 50.0 * 420.0 / 297.0)));
+    }
+
+    #[test]
+    fn a_rotated_area_stays_on_the_page_after_rescaling() {
+        let a = DesignAreaRecord { rotation_deg: 30.0, ..area(1, (105.0, 60.0), (150.0, 100.0), 1, 0) };
+        let scaled = rescale(&a, DesignKind::Page, A4, (297.0, 210.0));
+        assert!(fits(&geom(&scaled), (297.0, 210.0)));
+    }
+
+    // ---- selections ----
+
+    #[test]
+    fn a_selection_of_the_wrong_kind_is_ignored() {
+        let designs = vec![design(1, "spread"), design(2, "page")];
+        let selections = vec![(2, 1), (1, 2), (4, 2)];
+        assert_eq!(selected_design(2, DesignKind::Spread, &selections, &designs).map(|d| d.id), Some(1));
+        assert_eq!(selected_design(1, DesignKind::Page, &selections, &designs).map(|d| d.id), Some(2));
+        assert_eq!(selected_design(4, DesignKind::Spread, &selections, &designs), None);
+        assert_eq!(selected_design(6, DesignKind::Spread, &selections, &designs), None);
+    }
+
+    #[test]
+    fn only_designs_of_the_spreads_kind_are_offered() {
+        let designs = vec![design(1, "spread"), design(2, "page"), design(3, "spread")];
+        assert_eq!(offered_designs(DesignKind::Spread, &designs).iter().map(|d| d.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(usage_count(1, &[(2, 1), (4, 1), (6, 3)]), 2);
+    }
+
+    #[test]
+    fn fewer_pages_make_selections_past_the_end_stale() {
+        let designs = vec![design(1, "spread"), design(2, "page")];
+        let selections = vec![(1, 2), (2, 1), (4, 1), (6, 1)];
+        assert_eq!(stale_selections(5, true, &selections, &designs), vec![6]);
+        // At 4 pages, 4 is a lone last page: a spread design no longer fits it.
+        assert_eq!(stale_selections(4, true, &selections, &designs), vec![4, 6]);
+    }
+
+    #[test]
+    fn going_single_sided_makes_spread_selections_stale() {
+        let designs = vec![design(1, "spread"), design(2, "page")];
+        let selections = vec![(1, 2), (2, 1), (3, 2)];
+        assert_eq!(stale_selections(5, false, &selections, &designs), vec![2]);
+    }
+
+    #[test]
+    fn a_selection_of_a_missing_design_is_stale() {
+        assert_eq!(stale_selections(3, true, &[(2, 9)], &[]), vec![2]);
+    }
+
+    // ---- thumbnails ----
+
+    #[test]
+    fn a_thumbnail_centres_the_designs_pages() {
+        let (scale, pages) = thumbnail_layout(DesignKind::Spread, A4, (100, 80));
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].left >= 4 && pages[1].right <= 96);
+        assert_eq!(pages[0].right, pages[1].left);
+        assert!((pages[1].right - pages[0].left) as f64 - 420.0 * scale <= 1.0);
+        let (_, single) = thumbnail_layout(DesignKind::Page, A4, (100, 80));
+        assert_eq!(single.len(), 1);
+        assert!(single[0].top >= 4 && single[0].bottom <= 76);
+    }
+
+    // ---- interaction ----
+
+    fn ctx(areas: &[DesignAreaRecord]) -> Context<'_> {
+        Context { kind: DesignKind::Spread, page_mm: A4, margin_mm: 10.0, areas }
+    }
+
+    #[test]
+    fn two_clicks_while_armed_create_an_area() {
+        let c = ctx(&[]);
+        let (tool, effect) = press(Tool::AddArmed, &c, (50.0, 50.0), false, false);
+        assert_eq!(effect, Effect::Preview);
+        let (tool, _) = drag(tool, &c, (100.0, 120.0));
+        let (tool, effect) = press(tool, &c, (100.0, 120.0), false, false);
+        assert_eq!(tool, Tool::AddArmed, "stays armed for the next area");
+        let Effect::Create(g) = effect else { panic!("expected Create, got {effect:?}") };
+        assert_eq!((g.center, g.size), ((75.0, 85.0), (50.0, 70.0)));
+    }
+
+    #[test]
+    fn the_second_corner_is_snapped_and_kept_on_the_pages() {
+        let c = ctx(&[]);
+        let (tool, _) = press(Tool::AddArmed, &c, (50.0, 50.0), false, false);
+        let (_, effect) = press(tool, &c, (500.0, 286.6), false, false);
+        let Effect::Create(g) = effect else { panic!() };
+        let b = g.bounding_box();
+        assert_eq!((b.right, b.bottom), (420.0, 287.0));
+    }
+
+    #[test]
+    fn an_armed_click_off_the_pages_does_nothing() {
+        assert_eq!(press(Tool::AddArmed, &ctx(&[]), (-5.0, 50.0), false, false), (Tool::AddArmed, Effect::None));
+    }
+
+    #[test]
+    fn drawing_may_start_on_top_of_another_area() {
+        let areas = vec![area(1, (100.0, 100.0), (60.0, 60.0), 1, 0)];
+        let (tool, _) = press(Tool::AddArmed, &ctx(&areas), (100.0, 100.0), false, false);
+        assert!(matches!(tool, Tool::Drawing { .. }));
+    }
+
+    #[test]
+    fn a_plain_click_on_an_area_opens_its_popup() {
+        let areas = vec![area(7, (100.0, 100.0), (60.0, 60.0), 1, 0)];
+        assert_eq!(press(Tool::Idle, &ctx(&areas), (100.0, 100.0), false, false), (Tool::Idle, Effect::OpenPopup(7)));
+        assert_eq!(press(Tool::Idle, &ctx(&areas), (300.0, 100.0), false, false), (Tool::Idle, Effect::None));
+    }
+
+    #[test]
+    fn ctrl_drag_moves_an_area_and_release_saves_it() {
+        let areas = vec![area(7, (100.0, 100.0), (60.0, 60.0), 1, 0)];
+        let c = ctx(&areas);
+        let (tool, _) = press(Tool::Idle, &c, (110.0, 100.0), true, false);
+        assert!(is_dragging(tool));
+        let (tool, _) = drag(tool, &c, (160.5, 150.5));
+        let (tool, effect) = release(tool);
+        assert_eq!(tool, Tool::Idle);
+        let Effect::Commit(7, g) = effect else { panic!("{effect:?}") };
+        assert!(close(g.center, (150.5, 150.5)));
+    }
+
+    #[test]
+    fn a_moved_area_snaps_and_stays_on_the_pages() {
+        let areas = vec![area(7, (100.0, 100.0), (60.0, 60.0), 1, 0)];
+        let c = ctx(&areas);
+        let (tool, _) = press(Tool::Idle, &c, (100.0, 100.0), true, false);
+        let (tool, _) = drag(tool, &c, (40.6, 100.0));
+        let Tool::Moving { current, .. } = tool else { panic!() };
+        assert!(close(current.center, (40.0, 100.0)), "left edge snapped to the 10 mm margin line");
+        let (tool, _) = drag(tool, &c, (-50.0, 100.0));
+        let Tool::Moving { current, .. } = tool else { panic!() };
+        assert!(close(current.center, (30.0, 100.0)), "kept on the page");
+    }
+
+    #[test]
+    fn shift_drag_rotates_about_the_centre() {
+        let areas = vec![area(7, (200.0, 150.0), (40.0, 20.0), 1, 0)];
+        let c = ctx(&areas);
+        let (tool, _) = press(Tool::AddArmed, &c, (210.0, 150.0), false, true);
+        let (tool, _) = drag(tool, &c, (210.0, 160.0));
+        let Tool::Rotating { current, cursor, .. } = tool else { panic!() };
+        assert!((current.rotation_deg - 45.0).abs() < 1e-9);
+        assert_eq!(cursor, (210.0, 160.0));
+        let (tool, effect) = release(tool);
+        assert_eq!(tool, Tool::AddArmed, "returns to the armed tool it came from");
+        assert!(matches!(effect, Effect::Commit(7, _)));
+    }
+
+    #[test]
+    fn a_rotation_that_leaves_the_page_keeps_the_last_fitting_angle() {
+        // A wide, flat area 1 mm below the page's top: any real tilt pokes a corner off it.
+        let areas = vec![area(7, (100.0, 6.0), (48.0, 10.0), 1, 0)];
+        let c = Context { kind: DesignKind::Page, ..ctx(&areas) };
+        let (tool, _) = press(Tool::Idle, &c, (110.0, 6.0), false, true);
+        let (tool, _) = drag(tool, &c, (110.0, 16.0));
+        let Tool::Rotating { current, cursor, .. } = tool else { panic!() };
+        assert_eq!(current.rotation_deg, 0.0);
+        assert_eq!(cursor, (110.0, 16.0), "the guide line still follows the cursor");
+    }
+
+    #[test]
+    fn switching_add_photo_area_on_and_off() {
+        assert_eq!(set_armed(Tool::Idle, true), Tool::AddArmed);
+        assert_eq!(set_armed(Tool::AddArmed, false), Tool::Idle);
+        let drawing = Tool::Drawing { anchor: (1.0, 1.0), corner: (2.0, 2.0) };
+        assert_eq!(set_armed(drawing, true), drawing);
+        assert_eq!(set_armed(drawing, false), Tool::Idle);
+        assert!(is_armed(drawing) && is_armed(Tool::AddArmed) && !is_armed(Tool::Idle));
+        let g = Geom { center: (0.0, 0.0), size: (1.0, 1.0), rotation_deg: 0.0 };
+        let moving = Tool::Moving { id: 1, grab: (0.0, 0.0), current: g, armed: false };
+        assert!(is_armed(set_armed(moving, true)));
+        assert_eq!(Tool::default(), Tool::Idle);
+    }
+
+    #[test]
+    fn escape_cancels_then_disarms() {
+        let c = ctx(&[]);
+        let (tool, _) = press(Tool::AddArmed, &c, (50.0, 50.0), false, false);
+        assert_eq!(escape(tool), (Tool::AddArmed, Effect::Cancel));
+        assert_eq!(escape(Tool::AddArmed), (Tool::Idle, Effect::Disarm));
+        assert_eq!(escape(Tool::Idle), (Tool::Idle, Effect::None));
+    }
+
+    #[test]
+    fn escape_during_a_move_restores_the_area() {
+        let areas = vec![area(7, (100.0, 100.0), (60.0, 60.0), 1, 0)];
+        let c = ctx(&areas);
+        let (tool, _) = press(Tool::Idle, &c, (100.0, 100.0), true, false);
+        let (tool, _) = drag(tool, &c, (150.0, 150.0));
+        assert_eq!(escape(tool), (Tool::Idle, Effect::Cancel));
+    }
+}
