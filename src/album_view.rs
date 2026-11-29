@@ -885,10 +885,21 @@ impl AlbumView {
         self.filling.set(false);
     }
 
-    /// Hides the popup (Esc, its close box, losing activation, or its area going away).
+    /// Hides the popup (Esc, its close box, losing activation, or its area going away). While
+    /// the popup is the active window, activation is first handed back to the album's top-level
+    /// window — hiding an active window otherwise leaves Windows to pick one, which can be
+    /// another application's.
     fn hide_popup(&self) {
+        use winapi::um::winuser::{GetActiveWindow, GetAncestor, SetActiveWindow, GA_ROOT};
         if self.popup_area.take().is_some() {
             self.invalidate_canvas();
+        }
+        if let (Some(popup), Some(album)) = (self.area_popup.handle.hwnd(), self.window.handle.hwnd()) {
+            unsafe {
+                if GetActiveWindow() == popup {
+                    SetActiveWindow(GetAncestor(album, GA_ROOT));
+                }
+            }
         }
         self.area_popup.set_visible(false);
     }
@@ -1417,6 +1428,7 @@ impl AlbumView {
         use winapi::shared::minwindef::{HIWORD, LOWORD};
         use winapi::um::winuser::{EN_KILLFOCUS, IDCANCEL, IDOK, WA_INACTIVE, WM_ACTIVATE, WM_COMMAND};
         const POPUP_HANDLER_ID: usize = 0x5054_0015;
+        const WM_HIDE_POPUP: u32 = winapi::um::winuser::WM_APP + 0x15;
         let weak = self.self_weak.borrow().clone();
         let _ = nwg::bind_raw_event_handler(&self.area_popup.handle, POPUP_HANDLER_ID, move |_hwnd, msg, w, l| {
             let album = weak.upgrade()?;
@@ -1427,10 +1439,25 @@ impl AlbumView {
                     album.commit_layer();
                     return None;
                 }
+                // Losing activation (a click elsewhere) closes the popup, but not from inside
+                // WM_ACTIVATE: hiding the window that is still active mid-switch cancels the
+                // switch and leaves no window of the app active, sending it behind the others.
+                // The hide is posted, and skipped if the popup is active again by then (the
+                // click reopened it on another area).
                 WM_ACTIVATE if LOWORD(w as u32) == WA_INACTIVE => {
                     album.commit_layer();
-                    album.hide_popup();
+                    if let Some(popup) = album.area_popup.handle.hwnd() {
+                        unsafe {
+                            winapi::um::winuser::PostMessageW(popup, WM_HIDE_POPUP, 0, 0);
+                        }
+                    }
                     return None;
+                }
+                WM_HIDE_POPUP => {
+                    let active = unsafe { winapi::um::winuser::GetActiveWindow() };
+                    if album.area_popup.handle.hwnd() != Some(active) {
+                        album.hide_popup();
+                    }
                 }
                 _ => return None,
             }
@@ -1827,4 +1854,3 @@ mod tests {
         assert!(tick_length(TickKind::HalfCentimetre) > tick_length(TickKind::Millimetre));
     }
 }
-
