@@ -7,8 +7,8 @@ use std::thread;
 
 use native_windows_derive::NwgUi;
 use native_windows_gui as nwg;
-use nwg::stretch::geometry::Size;
-use nwg::stretch::style::{Dimension as D, FlexDirection};
+use nwg::stretch::geometry::{Rect, Size};
+use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 use nwg::NativeUi;
 
 use crate::color_correction;
@@ -19,6 +19,9 @@ use crate::explorer;
 use crate::image_cache::ImageCache;
 use crate::image_viewer_shortcuts::{self, ViewerAction};
 use crate::keyboard;
+use crate::panel_background;
+use crate::ui_labels;
+use crate::ui_layout::{after, below, set_multiline_text, status_bar_height, system_face_color, uniform};
 
 /// How many decoded/fitted bitmaps the Image Viewer keeps around at once: the current photo
 /// plus every photo `prefetch_targets` looks ahead/behind to. Sized to exactly fit that set (see
@@ -26,38 +29,37 @@ use crate::keyboard;
 /// land on.
 const IMAGE_CACHE_CAPACITY: usize = 5;
 
-/// Height of the top row (status label, Prev/Next buttons) and the collection buttons row.
-const TOP_ROW_HEIGHT: f32 = 28.0;
+/// Height of the toolbar row along the top, and of the buttons inside it.
+const TOOLBAR_HEIGHT: f32 = 36.0;
+const TOOLBAR_BUTTON_HEIGHT: f32 = 26.0;
+/// Gap between two toolbar controls, and the wider gap separating groups of them.
+const TOOLBAR_GAP: f32 = 4.0;
+const TOOLBAR_GROUP_GAP: f32 = 16.0;
 /// Width of the Prev/Next buttons.
-const NAV_BUTTON_WIDTH: f32 = 60.0;
+const NAV_BUTTON_WIDTH: f32 = 70.0;
 /// Width of the Toggle RAW button, wider than Prev/Next since its label is longer.
-const TOGGLE_RAW_BUTTON_WIDTH: f32 = 90.0;
-/// Width of the Delete button, similar to Toggle RAW.
-const DELETE_BUTTON_WIDTH: f32 = 70.0;
-/// Width of the Rotate button, similar to Delete.
-const ROTATE_BUTTON_WIDTH: f32 = 70.0;
-/// Width of the Auto Correct button, wider than Rotate since its label is longer.
-const AUTO_CORRECT_BUTTON_WIDTH: f32 = 100.0;
-/// Estimated width, in points, of one character at this window's default UI font — used to size
-/// each collection button from its own label length, since (unlike every other button in this
-/// window) collection names are arbitrary user text rather than a fixed compile-time string.
-const COLLECTION_BUTTON_CHAR_WIDTH: f32 = 7.0;
-/// Fixed padding added to every collection button (checkbox box, mnemonic parenthesis, margins),
-/// on top of its per-character width.
-const COLLECTION_BUTTON_PADDING: f32 = 30.0;
-/// Floor under `collection_button_width`, so a very short name/shortcut still gets a comfortably
-/// clickable button.
-const COLLECTION_BUTTON_MIN_WIDTH: f32 = 60.0;
+const TOGGLE_RAW_BUTTON_WIDTH: f32 = 100.0;
+/// Width of the Rotate and Delete buttons.
+const COMMAND_BUTTON_WIDTH: f32 = 80.0;
 /// Width of the "Image Nr:" label, next to Prev/Next.
-const IMAGE_NR_LABEL_WIDTH: f32 = 60.0;
+const IMAGE_NR_LABEL_WIDTH: f32 = 80.0;
 /// Width of the Image Nr input box — just enough digits for a large project's photo count.
-const IMAGE_NR_INPUT_WIDTH: f32 = 50.0;
-/// Width of the "Blend:" label, next to Auto Correct.
+const IMAGE_NR_INPUT_WIDTH: f32 = 56.0;
+
+/// Fixed width of the right-hand Properties pane, and its inner padding.
+const PROPERTIES_WIDTH: f32 = 260.0;
+const PANE_PADDING: f32 = 8.0;
+/// Height of a section header ("PHOTO"/"ADJUST"/"COLLECTIONS"), of one control row, the gap
+/// between rows, and the larger gap separating two sections.
+const HEADER_HEIGHT: f32 = 22.0;
+const ROW_HEIGHT: f32 = 26.0;
+const ROW_GAP: f32 = 4.0;
+const SECTION_GAP: f32 = 14.0;
+/// Height of the PHOTO section's multi-line details label (`photo_summary`'s lines).
+const PHOTO_INFO_HEIGHT: f32 = 140.0;
+/// Width of the "Blend:" label and of the percentage readout after the trackbar.
 const BLEND_LABEL_WIDTH: f32 = 42.0;
-/// Width of the Blend trackbar itself.
-const BLEND_TRACKBAR_WIDTH: f32 = 120.0;
-/// Width of the blend percentage readout (e.g. "100%"), next to the trackbar.
-const BLEND_VALUE_LABEL_WIDTH: f32 = 36.0;
+const BLEND_VALUE_LABEL_WIDTH: f32 = 40.0;
 
 /// Opens the Image Viewer on its own thread for one event's or collection's photos, starting
 /// at `start_index`. The window's title is a snapshot of `title` at open time — unlike an
@@ -217,6 +219,9 @@ pub struct ImageViewer {
     #[nwg_resource]
     decoder: nwg::ImageDecoder,
 
+    #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
+    header_font: nwg::Font,
+
     #[nwg_control(size: (1000, 750), position: (250, 120), title: "", flags: "MAIN_WINDOW")]
     #[nwg_events(
         OnInit: [ImageViewer::setup(RC_SELF)],
@@ -243,50 +248,89 @@ pub struct ImageViewer {
     #[nwg_events(OnNotice: [ImageViewer::apply_auto_correct_results])]
     auto_correct_notice: nwg::Notice,
 
-    #[nwg_control(parent: window, text: "&File")]
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_FILE_MENU)]
     file_menu: nwg::Menu,
 
-    #[nwg_control(parent: file_menu, text: "&Close\tCtrl+W")]
+    #[nwg_control(parent: file_menu, text: ui_labels::VIEWER_FILE_CLOSE)]
     #[nwg_events(OnMenuItemSelected: [ImageViewer::close])]
     file_close: nwg::MenuItem,
 
-    #[nwg_control(parent: window, text: "&Edit")]
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_EDIT_MENU)]
     edit_menu: nwg::Menu,
 
-    #[nwg_control(parent: edit_menu, text: "&Meta Data...")]
+    #[nwg_control(parent: edit_menu, text: ui_labels::VIEWER_EDIT_METADATA)]
     #[nwg_events(OnMenuItemSelected: [ImageViewer::show_metadata])]
     edit_metadata: nwg::MenuItem,
 
     /// Resets the displayed photo's `corrected_date_taken` back to `date_taken`, undoing any
     /// per-directory shift a Set Time Correction run applied to it (`clear_time_correction`).
     /// No accelerator per `CLAUDE.md`: no Windows-standard key combination exists for this
-    /// action, so mnemonic only — `C` is free, since this menu's only other item uses `M`.
-    #[nwg_control(parent: edit_menu, text: "&Clear Time Correction")]
+    /// action, so mnemonic only.
+    #[nwg_control(parent: edit_menu, text: ui_labels::VIEWER_EDIT_CLEAR_TIME_CORRECTION)]
     #[nwg_events(OnMenuItemSelected: [ImageViewer::clear_time_correction])]
     edit_clear_time_correction: nwg::MenuItem,
 
-    #[nwg_control(parent: window, text: "&Help")]
+    #[nwg_control(parent: edit_menu)]
+    edit_menu_sep: nwg::MenuSeparator,
+
+    /// Menu twin of the toolbar's Rotate button. Mnemonic only — no Windows-standard
+    /// accelerator exists for rotating.
+    #[nwg_control(parent: edit_menu, text: ui_labels::VIEWER_EDIT_ROTATE)]
+    #[nwg_events(OnMenuItemSelected: [ImageViewer::rotate_current_image])]
+    edit_rotate: nwg::MenuItem,
+
+    /// Menu twin of the toolbar's Delete button; the Delete key (the Windows-standard key for
+    /// deleting the selection) already triggers it via `image_viewer_shortcuts::resolve`.
+    #[nwg_control(parent: edit_menu, text: ui_labels::VIEWER_EDIT_DELETE)]
+    #[nwg_events(OnMenuItemSelected: [ImageViewer::delete_current_image])]
+    edit_delete: nwg::MenuItem,
+
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_VIEW_MENU)]
+    view_menu: nwg::Menu,
+
+    /// Menu twins of Prev/Next; Left/Right already navigate (`image_viewer_shortcuts::resolve`).
+    #[nwg_control(parent: view_menu, text: ui_labels::VIEWER_VIEW_PREVIOUS)]
+    #[nwg_events(OnMenuItemSelected: [ImageViewer::prev])]
+    view_previous: nwg::MenuItem,
+
+    #[nwg_control(parent: view_menu, text: ui_labels::VIEWER_VIEW_NEXT)]
+    #[nwg_events(OnMenuItemSelected: [ImageViewer::next])]
+    view_next: nwg::MenuItem,
+
+    /// Focuses the Image Nr box with its text selected, ready to type a photo number — Ctrl+G
+    /// is the Windows-standard "Go To" accelerator (e.g. Notepad's Edit > Go To).
+    #[nwg_control(parent: view_menu, text: ui_labels::VIEWER_VIEW_GO_TO)]
+    #[nwg_events(OnMenuItemSelected: [ImageViewer::go_to_image])]
+    view_go_to: nwg::MenuItem,
+
+    #[nwg_control(parent: view_menu)]
+    view_menu_sep: nwg::MenuSeparator,
+
+    /// Shows/hides the right-hand Properties pane, giving the photo the full window width.
+    /// Mnemonic only — Windows has no standard accelerator for an application's own panes.
+    #[nwg_control(parent: view_menu, text: ui_labels::VIEWER_VIEW_PROPERTIES_PANE, check: true)]
+    #[nwg_events(OnMenuItemSelected: [ImageViewer::toggle_properties_pane])]
+    view_properties_pane: nwg::MenuItem,
+
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_HELP_MENU)]
     help_menu: nwg::Menu,
 
-    #[nwg_control(parent: help_menu, text: "&About")]
+    #[nwg_control(parent: help_menu, text: ui_labels::VIEWER_HELP_ABOUT)]
     #[nwg_events(OnMenuItemSelected: [ImageViewer::show_about])]
     help_about: nwg::MenuItem,
 
-    #[nwg_control(parent: window, text: "")]
-    status_label: nwg::Label,
-
-    #[nwg_control(parent: window, text: "&Prev")]
+    // ---- Toolbar row: navigation and the per-photo commands ----
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_PREV)]
     #[nwg_events(OnButtonClick: [ImageViewer::prev])]
     prev_button: nwg::Button,
 
-    #[nwg_control(parent: window, text: "Ne&xt")]
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_NEXT)]
     #[nwg_events(OnButtonClick: [ImageViewer::next])]
     next_button: nwg::Button,
 
-    /// Plain descriptive text, no mnemonic — matches every other label paired with a numeric
-    /// input elsewhere in the app (e.g. `app.rs`'s "Event Gaps:"). Win32 mnemonics only apply to
-    /// buttons/menu items/checkboxes, not text fields, so there's no accelerator to give this
-    /// pairing beyond the input's own Tab-order reachability.
+    /// Plain descriptive text, no mnemonic — Win32 mnemonics only apply to buttons/menu
+    /// items/checkboxes, not text fields; the box itself is reachable with Ctrl+G (View > Go To
+    /// Image) and by Tab.
     #[nwg_control(parent: window, text: "Image Nr:")]
     image_nr_label: nwg::Label,
 
@@ -295,8 +339,7 @@ pub struct ImageViewer {
     /// wired via `handle`-checked `OnKeyPress` in `setup` so Left/Right/Delete/collection-letter
     /// shortcuts don't fire while typing here); kept in sync with the current photo by
     /// `show_current_image` on every navigation, so an invalid or abandoned entry snaps back
-    /// rather than sitting there unresolved. No accelerator per `CLAUDE.md`: a text field's
-    /// Enter-to-commit is inherent control behavior, not an invented key binding.
+    /// rather than sitting there unresolved.
     #[nwg_control(parent: window)]
     image_nr_input: nwg::TextInput,
 
@@ -305,49 +348,64 @@ pub struct ImageViewer {
     /// needs to change on toggle. No accelerator per `CLAUDE.md`: there's no Windows-standard
     /// key combination for this action, so none is invented — mnemonic only. Mnemonic is `W`
     /// (`Toggle RA&W`), not `R` — `R` is reserved for the Rotate button's Alt+R below.
-    #[nwg_control(parent: window, text: "Toggle RA&W")]
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_TOGGLE_RAW)]
     #[nwg_events(OnButtonClick: [ImageViewer::toggle_raw_compressed])]
     toggle_raw_button: nwg::Button,
+
+    /// Rotates the current photo 90° clockwise, wrapping past 270° back to 0°, and persists
+    /// the new value to the database (`rotate_current_image`). Mnemonic only (Alt+R) — no
+    /// Windows-standard accelerator exists for rotating.
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_ROTATE)]
+    #[nwg_events(OnButtonClick: [ImageViewer::rotate_current_image])]
+    rotate_button: nwg::Button,
 
     /// Removes the current photo (and its linked RAW/compressed counterpart, if any) from
     /// every collection and event via `delete_current_image` — the underlying `images` row
     /// and file on disk are untouched. Mnemonic is `L` (`De&lete`), not `D` — `&Delete` would
     /// collide with the default collection's fixed `"d"` shortcut, which every project's
-    /// collection row renders as its own `&d`-style mnemonic. Also reachable via the Delete
-    /// key (see `on_key_press`/`image_viewer_shortcuts::ViewerAction::Delete`).
-    #[nwg_control(parent: window, text: "De&lete")]
+    /// collection checkbox renders as its own `&d`-style mnemonic. Also reachable via the
+    /// Delete key (see `on_key_press`/`image_viewer_shortcuts::ViewerAction::Delete`).
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_DELETE)]
     #[nwg_events(OnButtonClick: [ImageViewer::delete_current_image])]
     delete_button: nwg::Button,
 
-    /// Rotates the current photo 90° clockwise, wrapping past 270° back to 0°, and persists
-    /// the new value to the database (`rotate_current_image`). No accelerator per `CLAUDE.md`
-    /// beyond the mnemonic itself — Alt+R has no Windows-standard meaning, so this is exactly
-    /// the same "native mnemonic, no custom key handling" mechanism every other button here
-    /// uses, not a custom-wired shortcut.
-    #[nwg_control(parent: window, text: "&Rotate")]
-    #[nwg_events(OnButtonClick: [ImageViewer::rotate_current_image])]
-    rotate_button: nwg::Button,
+    // ---- Body: photo | Properties pane ----
+    #[nwg_control(parent: window, flags: "VISIBLE")]
+    body_frame: nwg::Frame,
 
-    /// A push-button-style toggle (`BS_PUSHLIKE`, so it visually stays depressed while checked,
-    /// rather than the plain-checkbox look the collection buttons below use) for the current
-    /// photo's Simplest Color Balance brightness/contrast correction. Checking it computes and
-    /// persists a correction non-destructively, the same way Rotate persists rotation — except on
-    /// a background thread, since accurate clip points need a full-resolution decode, which
-    /// `decode_and_fit`'s own doc comment measured at up to several seconds for a real photo.
-    /// Unchecking it deletes the stored correction immediately (`toggle_auto_correct`,
-    /// `clear_auto_correct`). No accelerator per `CLAUDE.md`: no Windows-standard key combination
-    /// exists for this action, so mnemonic only, matching every other control in this row.
-    /// Mnemonic is `C` (`Auto &Correct`) — free: this row's other mnemonics are P/X/W/L/R.
-    #[nwg_control(parent: window, text: "Auto &Correct", flags: "VISIBLE|TAB_STOP|PUSHLIKE", check_state: nwg::CheckBoxState::Unchecked)]
+    #[nwg_control(parent: body_frame, flags: "VISIBLE", background_color: Some([0, 0, 0]))]
+    image_frame: nwg::ImageFrame,
+
+    #[nwg_control(parent: body_frame, flags: "VISIBLE")]
+    properties_frame: nwg::Frame,
+
+    #[nwg_control(parent: properties_frame, text: "PHOTO", font: Some(&data.header_font))]
+    photo_header: nwg::Label,
+
+    /// The current photo's file name, dates, dimensions, exposure and location
+    /// (`photo_summary`) — the everyday subset of the Meta Data dialog's full field list.
+    #[nwg_control(parent: properties_frame, text: "", v_align: nwg::VTextAlign::Top)]
+    photo_info: nwg::Label,
+
+    #[nwg_control(parent: properties_frame, text: "ADJUST", font: Some(&data.header_font))]
+    adjust_header: nwg::Label,
+
+    /// A push-button-style toggle (`BS_PUSHLIKE`, so it visually stays depressed while checked)
+    /// for the current photo's Simplest Color Balance brightness/contrast correction. Checking it
+    /// computes and persists a correction non-destructively, the same way Rotate persists
+    /// rotation — except on a background thread, since accurate clip points need a
+    /// full-resolution decode, which `decode_and_fit`'s own doc comment measured at up to several
+    /// seconds for a real photo. Unchecking it deletes the stored correction immediately
+    /// (`toggle_auto_correct`, `clear_auto_correct`). No accelerator per `CLAUDE.md`: no
+    /// Windows-standard key combination exists for this action, so mnemonic only (Alt+C).
+    #[nwg_control(parent: properties_frame, text: ui_labels::VIEWER_AUTO_CORRECT, flags: "VISIBLE|TAB_STOP|PUSHLIKE", check_state: nwg::CheckBoxState::Unchecked)]
     #[nwg_events(OnButtonClick: [ImageViewer::toggle_auto_correct])]
     auto_correct_button: nwg::CheckBox,
 
-    /// Plain descriptive text, no mnemonic — matches `image_nr_label`'s precedent: Win32
-    /// mnemonics only apply to buttons/menu items/checkboxes, not text fields or trackbars, and
-    /// no Windows-standard accelerator exists for a blend slider either, so per `CLAUDE.md`
-    /// there's no accelerator to give this pairing beyond the trackbar's own Tab-order
-    /// reachability.
-    #[nwg_control(parent: window, text: "Blend:")]
+    /// Plain descriptive text, no mnemonic — Win32 mnemonics don't apply to trackbars, and no
+    /// Windows-standard accelerator exists for a blend slider, so per `CLAUDE.md` the trackbar
+    /// is reached by Tab.
+    #[nwg_control(parent: properties_frame, text: "Blend:")]
     blend_label: nwg::Label,
 
     /// Scales the current photo's Auto Correct strength from 0% (original pixels) to 100% (the
@@ -357,20 +415,26 @@ pub struct ImageViewer {
     /// is cheap and synchronous (`on_blend_changed`): unlike computing the correction itself, no
     /// decode/histogram pass is needed, just a re-blend of the already-known clip points. See
     /// `refresh_blend_slider`.
-    #[nwg_control(parent: window, flags: "VISIBLE|HORIZONTAL|TAB_STOP", range: Some(0..100), pos: Some(50))]
+    #[nwg_control(parent: properties_frame, flags: "VISIBLE|HORIZONTAL|TAB_STOP", range: Some(0..100), pos: Some(50))]
     #[nwg_events(OnHorizontalScroll: [ImageViewer::on_blend_changed])]
     blend_trackbar: nwg::TrackBar,
 
     /// The current blend as a percentage (e.g. "50%"), kept in sync with `blend_trackbar` by
     /// `refresh_blend_slider` and `on_blend_changed`.
-    #[nwg_control(parent: window, text: "50%")]
+    #[nwg_control(parent: properties_frame, text: "50%")]
     blend_value_label: nwg::Label,
 
-    #[nwg_control(parent: window, flags: "VISIBLE", background_color: Some([0, 0, 0]))]
-    image_frame: nwg::ImageFrame,
+    #[nwg_control(parent: properties_frame, text: "COLLECTIONS", font: Some(&data.header_font))]
+    collections_header: nwg::Label,
 
-    top_row_layout: nwg::FlexboxLayout,
-    collection_row_layout: nwg::FlexboxLayout,
+    /// Position and path of the current photo (`status_text`), along the window's bottom edge.
+    #[nwg_control(parent: window)]
+    status_bar: nwg::StatusBar,
+
+    toolbar_layout: nwg::FlexboxLayout,
+    blend_row_layout: nwg::FlexboxLayout,
+    properties_layout: nwg::FlexboxLayout,
+    body_layout: nwg::FlexboxLayout,
     root_layout: nwg::FlexboxLayout,
 }
 
@@ -394,8 +458,11 @@ impl ImageViewer {
     /// fires regardless of which of those controls is focused. Needs `&Rc<Self>` (via
     /// `RC_SELF`) for the closure to stay `'static`.
     fn setup(app: &Rc<ImageViewer>) {
+        crate::dark_mode::apply_title_bar(&app.window, crate::dark_mode::apps_use_dark_theme());
+        crate::ui_layout::fix_text_input_frames(&app.window.handle);
         app.build_collection_buttons();
         app.build_layout();
+        panel_background::paint(&app.properties_frame, system_face_color());
 
         let (tx, rx) = mpsc::channel();
         *app.prefetch_tx.borrow_mut() = Some(tx);
@@ -432,92 +499,157 @@ impl ImageViewer {
         app.window.set_visible(true);
     }
 
-    /// Builds one `nwg::CheckBox` per collection, labeled with its name and shortcut (e.g.
-    /// "Landscape (L)") — a `CheckBox`'s real checked/unchecked visual is reused as the
-    /// "pressed" look for collection membership, the same idiom `app.rs` already uses for the
-    /// File Types checkboxes, rather than inventing a new control style. The label's `&`
+    /// Builds one `nwg::CheckBox` per collection in the Properties pane's COLLECTIONS section,
+    /// labeled with its name and shortcut (e.g. "Landscape (L)") — a checkbox's real
+    /// checked/unchecked visual shows collection membership, the same idiom `app.rs` uses for
+    /// the File Types checkboxes, rather than inventing a new control style. The label's `&`
     /// mnemonic is on the collection's own shortcut letter, so Alt+<shortcut> toggles it too —
-    /// since these buttons are built at runtime (unknown at compile time) rather than declared
+    /// since these checkboxes are built at runtime (unknown at compile time) rather than declared
     /// with a `\t`-suffixed accelerator label, this is the natural per-`CLAUDE.md` way to give
-    /// each one a keyboard shortcut without inventing an unrelated binding; collisions can't
-    /// happen since shortcuts are enforced unique when a collection is created/edited.
+    /// each one a keyboard shortcut without inventing an unrelated binding; collisions between
+    /// collections can't happen since shortcuts are enforced unique when a collection is
+    /// created/edited. Stacked vertically by `build_layout`, one full-width row each.
     fn build_collection_buttons(&self) {
         let mut buttons = Vec::new();
-        let mut labels = Vec::new();
         for collection in self.collections.borrow().iter() {
             let label = collection_button_label(&collection.name, &collection.shortcut);
             let mut checkbox = nwg::CheckBox::default();
             nwg::CheckBox::builder()
-                .parent(&self.window)
+                .parent(&self.properties_frame)
                 .text(&label)
                 .build(&mut checkbox)
-                .expect("Failed to build a collection toggle button");
+                .expect("Failed to build a collection checkbox");
             buttons.push((checkbox, collection.id));
-            labels.push(label);
         }
-
-        let mut builder = nwg::FlexboxLayout::builder().parent(&self.window).flex_direction(FlexDirection::Row);
-        for ((checkbox, _), label) in buttons.iter().zip(&labels) {
-            builder = builder.child(checkbox).child_size(Size {
-                width: D::Points(collection_button_width(label)),
-                height: D::Points(TOP_ROW_HEIGHT),
-            });
-        }
-        builder.build_partial(&self.collection_row_layout).expect("Failed to build the Image Viewer's collection row layout");
-
         *self.collection_buttons.borrow_mut() = buttons;
     }
 
-    /// Lays out the top row (status label flex-growing to the left, Prev/Next pinned right),
-    /// the collection toggle buttons row (built by `build_collection_buttons`, called before
-    /// this), and the image area filling the rest — the same "partial row layout nested into
-    /// an outer column via `child_layout`" technique `app.rs`'s `build_event_tab_entry` uses
-    /// for its Title row, which avoids needing an extra `Frame` just to group each row's
-    /// controls.
+    /// Lays out the window: a toolbar row along the top (Prev/Next, Image Nr, then the
+    /// per-photo Toggle RAW/Rotate/Delete commands), and below it the photo filling the space
+    /// left of a fixed-width Properties pane (PHOTO details, ADJUST controls, and one checkbox
+    /// per collection). The status bar positions itself along the bottom edge, so its height is
+    /// reserved as bottom padding. Only `root_layout` (on `window`), `body_layout` (on
+    /// `body_frame`) and `properties_layout` (on `properties_frame`) use `.build()` — each on
+    /// its own parent — while the two rows nested into them use `.build_partial()`.
     fn build_layout(&self) {
+        let button = |width: f32| Size { width: D::Points(width), height: D::Points(TOOLBAR_BUTTON_HEIGHT) };
         nwg::FlexboxLayout::builder()
             .parent(&self.window)
             .flex_direction(FlexDirection::Row)
-            .child(&self.status_label)
-            .child_size(Size { width: D::Auto, height: D::Points(TOP_ROW_HEIGHT) })
-            .child_flex_grow(1.0)
+            .align_items(AlignItems::Center)
+            .padding(Rect { start: D::Points(6.0), end: D::Points(6.0), top: D::Points(0.0), bottom: D::Points(0.0) })
             .child(&self.prev_button)
-            .child_size(Size { width: D::Points(NAV_BUTTON_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
+            .child_size(button(NAV_BUTTON_WIDTH))
+            .child_margin(after(TOOLBAR_GAP))
             .child(&self.next_button)
-            .child_size(Size { width: D::Points(NAV_BUTTON_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
+            .child_size(button(NAV_BUTTON_WIDTH))
+            .child_margin(after(TOOLBAR_GROUP_GAP))
             .child(&self.image_nr_label)
-            .child_size(Size { width: D::Points(IMAGE_NR_LABEL_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
+            .child_size(button(IMAGE_NR_LABEL_WIDTH))
             .child(&self.image_nr_input)
-            .child_size(Size { width: D::Points(IMAGE_NR_INPUT_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
+            .child_size(button(IMAGE_NR_INPUT_WIDTH))
+            .child_margin(after(TOOLBAR_GROUP_GAP))
             .child(&self.toggle_raw_button)
-            .child_size(Size { width: D::Points(TOGGLE_RAW_BUTTON_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
-            .child(&self.delete_button)
-            .child_size(Size { width: D::Points(DELETE_BUTTON_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
+            .child_size(button(TOGGLE_RAW_BUTTON_WIDTH))
+            .child_margin(after(TOOLBAR_GAP))
             .child(&self.rotate_button)
-            .child_size(Size { width: D::Points(ROTATE_BUTTON_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
-            .child(&self.auto_correct_button)
-            .child_size(Size { width: D::Points(AUTO_CORRECT_BUTTON_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
-            .child(&self.blend_label)
-            .child_size(Size { width: D::Points(BLEND_LABEL_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
-            .child(&self.blend_trackbar)
-            .child_size(Size { width: D::Points(BLEND_TRACKBAR_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
-            .child(&self.blend_value_label)
-            .child_size(Size { width: D::Points(BLEND_VALUE_LABEL_WIDTH), height: D::Points(TOP_ROW_HEIGHT) })
-            .build_partial(&self.top_row_layout)
-            .expect("Failed to build the Image Viewer's top row layout");
+            .child_size(button(COMMAND_BUTTON_WIDTH))
+            .child_margin(after(TOOLBAR_GAP))
+            .child(&self.delete_button)
+            .child_size(button(COMMAND_BUTTON_WIDTH))
+            .build_partial(&self.toolbar_layout)
+            .expect("Failed to build the Image Viewer's toolbar layout");
 
+        nwg::FlexboxLayout::builder()
+            .parent(&self.properties_frame)
+            .flex_direction(FlexDirection::Row)
+            .align_items(AlignItems::Center)
+            .padding(uniform(0.0))
+            .child(&self.blend_label)
+            .child_size(Size { width: D::Points(BLEND_LABEL_WIDTH), height: D::Points(ROW_HEIGHT) })
+            .child(&self.blend_trackbar)
+            .child_size(Size { width: D::Auto, height: D::Points(ROW_HEIGHT) })
+            .child_flex_grow(1.0)
+            .child(&self.blend_value_label)
+            .child_size(Size { width: D::Points(BLEND_VALUE_LABEL_WIDTH), height: D::Points(ROW_HEIGHT) })
+            .build_partial(&self.blend_row_layout)
+            .expect("Failed to build the Image Viewer's Blend row layout");
+
+        let full_row = |height: f32| Size { width: D::Percent(1.0), height: D::Points(height) };
+        let mut builder = nwg::FlexboxLayout::builder()
+            .parent(&self.properties_frame)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(PANE_PADDING))
+            .child(&self.photo_header)
+            .child_size(full_row(HEADER_HEIGHT))
+            .child(&self.photo_info)
+            .child_size(full_row(PHOTO_INFO_HEIGHT))
+            .child_margin(below(SECTION_GAP))
+            .child(&self.adjust_header)
+            .child_size(full_row(HEADER_HEIGHT))
+            .child(&self.auto_correct_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child_layout(&self.blend_row_layout)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(SECTION_GAP))
+            .child(&self.collections_header)
+            .child_size(full_row(HEADER_HEIGHT));
+        for (checkbox, _) in self.collection_buttons.borrow().iter() {
+            builder = builder.child(checkbox).child_size(full_row(ROW_HEIGHT));
+        }
+        builder.build(&self.properties_layout).expect("Failed to build the Image Viewer's Properties pane layout");
+
+        self.rebuild_body_layout();
+
+        let status_height = status_bar_height(&self.status_bar);
         nwg::FlexboxLayout::builder()
             .parent(&self.window)
             .flex_direction(FlexDirection::Column)
-            .child_layout(&self.top_row_layout)
-            .child_size(Size { width: D::Percent(1.0), height: D::Points(TOP_ROW_HEIGHT) })
-            .child_layout(&self.collection_row_layout)
-            .child_size(Size { width: D::Percent(1.0), height: D::Points(TOP_ROW_HEIGHT) })
-            .child(&self.image_frame)
+            .padding(Rect { start: D::Points(0.0), end: D::Points(0.0), top: D::Points(0.0), bottom: D::Points(status_height) })
+            .child_layout(&self.toolbar_layout)
+            .child_size(Size { width: D::Percent(1.0), height: D::Points(TOOLBAR_HEIGHT) })
+            .child(&self.body_frame)
             .child_size(Size { width: D::Percent(1.0), height: D::Auto })
             .child_flex_grow(1.0)
             .build(&self.root_layout)
             .expect("Failed to build the Image Viewer's root layout");
+    }
+
+    /// The photo, flex-growing, beside the fixed-width Properties pane — or the photo alone
+    /// while View > Properties Pane is unchecked.
+    fn rebuild_body_layout(&self) {
+        let show_properties = self.view_properties_pane.checked();
+        self.properties_frame.set_visible(show_properties);
+
+        let mut builder = nwg::FlexboxLayout::builder()
+            .parent(&self.body_frame)
+            .flex_direction(FlexDirection::Row)
+            .padding(uniform(0.0))
+            .child(&self.image_frame)
+            .child_size(Size { width: D::Auto, height: D::Auto })
+            .child_flex_grow(1.0);
+        if show_properties {
+            builder = builder
+                .child(&self.properties_frame)
+                .child_size(Size { width: D::Points(PROPERTIES_WIDTH), height: D::Auto })
+                .child_flex_shrink(0.0);
+        }
+        builder.build(&self.body_layout).expect("Failed to build the Image Viewer's body layout");
+    }
+
+    /// View > Properties Pane: shows/hides the pane, then refits the photo to its new area.
+    fn toggle_properties_pane(&self) {
+        self.view_properties_pane.set_checked(!self.view_properties_pane.checked());
+        self.rebuild_body_layout();
+        self.on_resize();
+    }
+
+    /// View > Go To Image... (Ctrl+G): focuses the Image Nr box with its text selected, so a
+    /// photo number can be typed straight away and committed with Enter.
+    fn go_to_image(&self) {
+        self.image_nr_input.set_focus();
+        self.image_nr_input.set_selection(0..self.image_nr_input.len());
     }
 
     fn close(&self) {
@@ -558,6 +690,7 @@ impl ImageViewer {
             Some(ViewerAction::Prev) => return self.prev(),
             Some(ViewerAction::Next) => return self.next(),
             Some(ViewerAction::Delete) => return self.delete_current_image(),
+            Some(ViewerAction::GoTo) => return self.go_to_image(),
             None => {}
         }
 
@@ -632,7 +765,7 @@ impl ImageViewer {
     ///
     /// WIC (the decoder backing `nwg::ImageDecoder`) has no built-in RAW codec, so a `.CR2` (or
     /// other RAW) file fails to decode — rather than treat that as fatal, this just leaves
-    /// `image_frame` blank and appends "preview unavailable" to the status label, so browsing
+    /// `image_frame` blank and appends "preview unavailable" to the status bar, so browsing
     /// and the Meta Data dialog keep working for it.
     fn show_current_image(&self) {
         let images = self.images.borrow();
@@ -658,8 +791,8 @@ impl ImageViewer {
         }
         let bitmap = cache.get(cache_key);
 
-        let suffix = if bitmap.is_some() { "" } else { " \u{2014} preview unavailable" };
-        self.status_label.set_text(&format!("{} ({} of {}){}", record.path, index + 1, images.len(), suffix));
+        self.status_bar.set_text(0, &status_text(&record.path, index, images.len(), bitmap.is_some()));
+        set_multiline_text(&self.photo_info, &photo_summary(record));
         self.image_nr_input.set_text(&(index + 1).to_string());
         self.image_frame.set_bitmap(bitmap);
         drop(cache);
@@ -1577,21 +1710,61 @@ fn format_metadata(record: &ImageRecord) -> String {
     )
 }
 
+/// The status bar text for the photo at `index` of `count`: its position, its path, and — when
+/// Windows' built-in codecs couldn't decode it (e.g. a `.CR2`) — "preview unavailable".
+fn status_text(path: &str, index: usize, count: usize, decoded: bool) -> String {
+    let suffix = if decoded { "" } else { " \u{2014} preview unavailable" };
+    format!("{} of {} \u{b7} {}{}", index + 1, count, path, suffix)
+}
+
+/// The Properties pane's PHOTO section: file name, folder, date taken (the corrected value
+/// everything else orders by, plus the original when a time correction shifted it), pixel
+/// size, exposure settings, and location — one line each, omitting lines whose data is
+/// missing (e.g. before Generate MetaData has run). Reuses `context_tabs`'s exposure/GPS
+/// formatting so a photo reads the same here as in the photo table.
+fn photo_summary(record: &ImageRecord) -> String {
+    let format_date = |d: chrono::NaiveDateTime| d.format("%Y-%m-%d %H:%M:%S").to_string();
+    let file_name = record.path.rsplit(['/', '\\']).next().unwrap_or(&record.path);
+    let mut lines = vec![file_name.to_string()];
+    if let Some(dir) = &record.toplevel_dir {
+        lines.push(format!("Folder: {dir}"));
+    }
+    match record.corrected_date_taken {
+        Some(taken) => {
+            lines.push(format!("Taken: {}", format_date(taken)));
+            if let Some(original) = record.date_taken.filter(|original| *original != taken) {
+                lines.push(format!("Original: {}", format_date(original)));
+            }
+        }
+        None => lines.push("Taken: unknown".to_string()),
+    }
+    if let (Some(width), Some(height)) = (record.width, record.height) {
+        lines.push(format!("{width} \u{d7} {height}"));
+    }
+    let exposure: Vec<String> = [
+        record.focal_length.map(|f| format!("{f:.1}mm")),
+        Some(context_tabs::format_exposure_time(record.exposure_time)).filter(|t| !t.is_empty()),
+        record.iso.map(|iso| format!("ISO {iso}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !exposure.is_empty() {
+        lines.push(exposure.join(" \u{b7} "));
+    }
+    let location = context_tabs::format_gps_coordinates(record.gps_latitude, record.gps_longitude);
+    if !location.is_empty() {
+        let altitude = context_tabs::format_gps_altitude(record.gps_altitude);
+        lines.push(if altitude.is_empty() { location } else { format!("{location} ({altitude})") });
+    }
+    lines.join("\r\n")
+}
+
 /// Formats a collection toggle button's label: the collection's name, then its shortcut letter
 /// in parentheses with the `&` mnemonic on the letter itself (e.g. "Landscape (&L)"), so Alt+L
 /// still toggles it exactly as before, now with the name visible instead of just the letter.
 fn collection_button_label(name: &str, shortcut: &str) -> String {
     format!("{} (&{})", name, shortcut)
-}
-
-/// Width, in points, a collection toggle button needs for `label` — grown from a per-character
-/// estimate rather than a single fixed constant, since (unlike every other button in this
-/// window) collection labels are arbitrary user-typed names rather than a fixed compile-time
-/// string, and floored at `COLLECTION_BUTTON_MIN_WIDTH` so a very short label still gets a
-/// comfortably clickable button.
-fn collection_button_width(label: &str) -> f32 {
-    (label.chars().count() as f32 * COLLECTION_BUTTON_CHAR_WIDTH + COLLECTION_BUTTON_PADDING)
-        .max(COLLECTION_BUTTON_MIN_WIDTH)
 }
 
 /// The `ImageRecord` `show_current_image`/`show_metadata` should render for `index`: the
@@ -1680,21 +1853,49 @@ mod tests {
     }
 
     #[test]
+    fn status_text_shows_position_and_path() {
+        assert_eq!(status_text("50D/a.jpg", 2, 12, true), "3 of 12 \u{b7} 50D/a.jpg");
+    }
+
+    #[test]
+    fn status_text_flags_an_undecodable_photo() {
+        assert_eq!(status_text("50D/a.CR2", 0, 1, false), "1 of 1 \u{b7} 50D/a.CR2 \u{2014} preview unavailable");
+    }
+
+    #[test]
+    fn photo_summary_lists_every_present_field() {
+        let taken = chrono::NaiveDate::from_ymd_opt(2026, 7, 14).unwrap().and_hms_opt(17, 20, 16).unwrap();
+        let record = ImageRecord {
+            path: "Pixel 7/PXL_1.jpg".to_string(),
+            toplevel_dir: Some("Pixel 7".to_string()),
+            date_taken: Some(taken + chrono::Duration::minutes(24)),
+            corrected_date_taken: Some(taken),
+            width: Some(4080),
+            height: Some(3072),
+            focal_length: Some(6.8),
+            exposure_time: Some(1.0 / 125.0),
+            iso: Some(50),
+            gps_latitude: Some(0.03571),
+            gps_longitude: Some(36.92957),
+            gps_altitude: Some(1620.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            photo_summary(&record),
+            "PXL_1.jpg\r\nFolder: Pixel 7\r\nTaken: 2026-07-14 17:20:16\r\nOriginal: 2026-07-14 17:44:16\r\n\
+             4080 \u{d7} 3072\r\n6.8mm \u{b7} 1/125s \u{b7} ISO 50\r\n0.03571, 36.92957 (1620m)"
+        );
+    }
+
+    #[test]
+    fn photo_summary_omits_missing_metadata() {
+        let record = ImageRecord { path: "a.CR2".to_string(), ..Default::default() };
+        assert_eq!(photo_summary(&record), "a.CR2\r\nTaken: unknown");
+    }
+
+    #[test]
     fn collection_button_label_wraps_shortcut_in_parens_with_mnemonic() {
         assert_eq!(collection_button_label("Landscape", "l"), "Landscape (&l)");
-    }
-
-    #[test]
-    fn collection_button_width_floors_short_labels_at_the_minimum() {
-        assert_eq!(collection_button_width(""), COLLECTION_BUTTON_MIN_WIDTH);
-    }
-
-    #[test]
-    fn collection_button_width_grows_with_longer_labels() {
-        let short = collection_button_width(&collection_button_label("A", "a"));
-        let long = collection_button_width(&collection_button_label("A Very Long Collection Name", "a"));
-
-        assert!(long > short);
     }
 
     #[test]

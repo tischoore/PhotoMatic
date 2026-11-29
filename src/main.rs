@@ -6,6 +6,7 @@ mod collection_modal;
 mod collection_tree;
 mod color_correction;
 mod context_tabs;
+mod dark_mode;
 mod db;
 mod event_tree;
 mod events;
@@ -18,9 +19,12 @@ mod image_cache;
 mod image_viewer;
 mod image_viewer_shortcuts;
 mod keyboard;
+#[cfg(test)]
+mod mnemonics;
 mod nav_tree;
 mod panel_background;
 mod project;
+mod properties_pane;
 mod raw_linking;
 mod scan;
 mod settings;
@@ -28,6 +32,9 @@ mod settings_modal;
 mod shortcuts;
 mod time_correction;
 mod time_correction_modal;
+mod tree_icons;
+mod ui_labels;
+mod ui_layout;
 mod window_mode;
 
 use native_windows_gui as nwg;
@@ -45,7 +52,8 @@ fn main() {
     }
 
     nwg::init().expect("Failed to init Native Windows GUI");
-    nwg::Font::set_global_family("Segoe UI").expect("Failed to set default font");
+    // The system dialog font (normally Segoe UI 9pt), as every stock Windows dialog uses.
+    ui_layout::set_system_message_font();
 
     let config = settings::load();
     let app = app::App::build_ui(Default::default()).expect("Failed to build UI");

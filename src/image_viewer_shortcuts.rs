@@ -7,10 +7,12 @@ pub enum ViewerAction {
     Prev,
     Next,
     Delete,
+    /// View > Go To Image... — focus the Image Nr box (Ctrl+G, the Windows-standard "Go To").
+    GoTo,
 }
 
 /// Maps a virtual-key code and Ctrl state to the Image Viewer action it represents (Left/Right
-/// arrows to navigate, Ctrl+W to close, Delete to remove the current photo from every
+/// arrows to navigate, Ctrl+W to close, Ctrl+G to go to a photo number, Delete to remove the current photo from every
 /// collection/event, mirroring the Context Window tab convention). Kept independent of NWG's
 /// event system so it can be unit-tested without a window or message loop, the same way
 /// `crate::shortcuts::resolve` is for the main window. Delete is explicitly gated on `!ctrl`
@@ -21,6 +23,7 @@ pub fn resolve(key: u32, ctrl: bool) -> Option<ViewerAction> {
         nwg::keys::LEFT => Some(ViewerAction::Prev),
         nwg::keys::RIGHT => Some(ViewerAction::Next),
         nwg::keys::_W if ctrl => Some(ViewerAction::Close),
+        nwg::keys::_G if ctrl => Some(ViewerAction::GoTo),
         nwg::keys::DELETE if !ctrl => Some(ViewerAction::Delete),
         _ => None,
     }
@@ -71,6 +74,16 @@ mod tests {
     fn right_arrow_is_next_regardless_of_ctrl() {
         assert_eq!(resolve(nwg::keys::RIGHT, false), Some(ViewerAction::Next));
         assert_eq!(resolve(nwg::keys::RIGHT, true), Some(ViewerAction::Next));
+    }
+
+    #[test]
+    fn ctrl_g_is_go_to() {
+        assert_eq!(resolve(nwg::keys::_G, true), Some(ViewerAction::GoTo));
+    }
+
+    #[test]
+    fn plain_g_is_not_go_to() {
+        assert_eq!(resolve(nwg::keys::_G, false), None);
     }
 
     #[test]

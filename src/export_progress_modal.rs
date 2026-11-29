@@ -26,6 +26,7 @@ pub fn open(
 ) -> thread::JoinHandle<ExportOutcome> {
     thread::spawn(move || {
         let dialog = ExportingDialog::build_ui(Default::default()).expect("Failed to build the Exporting dialog");
+        crate::dark_mode::apply_title_bar(&dialog.window, crate::dark_mode::apps_use_dark_theme());
 
         let abort_flag = dialog.abort_flag.clone();
         let work_done_sender = dialog.work_done_notice.sender();

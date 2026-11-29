@@ -91,6 +91,9 @@ pub fn open(
 
         let dialog =
             TimeCorrectionDialog::build_ui(Default::default()).expect("Failed to build the Set Time Correction dialog");
+        let dark = crate::dark_mode::apps_use_dark_theme();
+        crate::dark_mode::apply_title_bar(&dialog.window, dark);
+        crate::dark_mode::apply_title_bar(&dialog.progress_window, dark);
         *dialog.images.borrow_mut() = images;
         *dialog.source_dir.borrow_mut() = source_dir;
 

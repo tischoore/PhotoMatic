@@ -16,6 +16,7 @@ pub fn open(initial_fullscreen: bool, sender: nwg::NoticeSender) -> thread::Join
     thread::spawn(move || {
         let dialog = SettingsDialog::build_ui(Default::default())
             .expect("Failed to build the Settings dialog");
+        crate::dark_mode::apply_title_bar(&dialog.window, crate::dark_mode::apps_use_dark_theme());
 
         let (windowed_state, fullscreen_state) = if initial_fullscreen {
             (nwg::RadioButtonState::Unchecked, nwg::RadioButtonState::Checked)

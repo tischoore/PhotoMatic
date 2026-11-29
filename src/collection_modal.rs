@@ -23,6 +23,8 @@ pub fn open(
     thread::spawn(move || {
         let dialog =
             CollectionDialog::build_ui(Default::default()).expect("Failed to build the Collection dialog");
+        crate::dark_mode::apply_title_bar(&dialog.window, crate::dark_mode::apps_use_dark_theme());
+        crate::ui_layout::fix_text_input_frames(&dialog.window.handle);
 
         dialog.window.set_text(if existing.is_some() { "Edit Collection" } else { "Add Collection" });
         if let Some(record) = &existing {

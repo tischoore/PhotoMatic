@@ -1,3 +1,4 @@
+use crate::collection_tree::TreeNodeKind;
 use crate::db::models::DirectoryRecord;
 use crate::project::FileExtensions;
 
@@ -50,6 +51,97 @@ pub fn build(
 /// the inverse of the `format!("{ext} ({count})")` used to build that label in `refresh_nav_tree`.
 pub fn parse_type_label(label: &str) -> Option<&str> {
     label.split_once(" (").map(|(ext, _)| ext)
+}
+
+/// The Project root node's label: the project file's name, or "Untitled project" before the
+/// project has been saved for the first time.
+pub fn project_label(project_name: Option<&str>) -> String {
+    project_name.filter(|name| !name.is_empty()).unwrap_or("Untitled project").to_string()
+}
+
+/// A directory node's label: its name followed by its total photo count across every enabled
+/// File Type (e.g. `"50D (412)"`), the same `name (n)` convention File Type and event-type nodes
+/// already use.
+pub fn directory_label(node: &NavDirNode) -> String {
+    let total: i64 = node.type_counts.iter().map(|(_, count)| count).sum();
+    format!("{} ({total})", node.dir_name)
+}
+
+/// Recovers a directory's name from its node label — the inverse of `directory_label`. Splits
+/// on the *last* `" ("`, since the count suffix is always last but a directory name may itself
+/// contain `" ("`. A label with no count suffix is returned unchanged.
+pub fn directory_name_from_label(label: &str) -> &str {
+    label.rsplit_once(" (").map(|(name, _)| name).unwrap_or(label)
+}
+
+/// A collection node's label: its name, photo count, and shortcut key (e.g.
+/// `"Landscape (37) \u{b7} L"`), so a collection's size and the key that toggles it in the
+/// Image Viewer are visible without opening it. The shortcut is shown upper-case, the way
+/// Windows displays key names.
+pub fn collection_label(name: &str, photo_count: i64, shortcut: &str) -> String {
+    format!("{name} ({photo_count}) \u{b7} {}", shortcut.to_uppercase())
+}
+
+/// Which stock shell icon a tree node shows. Purely a display choice — kept as its own enum
+/// (rather than mapping `TreeNodeKind` straight to a Win32 constant) so the mapping is testable
+/// without any Win32 call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeIcon {
+    Camera,
+    Folder,
+    Document,
+    Stack,
+    Files,
+    StuffedFolder,
+    Pictures,
+}
+
+impl NodeIcon {
+    /// Every variant, in image-list order — `tree_icons::install` adds one icon per entry, so a
+    /// variant's position here is its image-list index (`index`).
+    pub const ALL: [NodeIcon; 7] = [
+        NodeIcon::Camera,
+        NodeIcon::Folder,
+        NodeIcon::Document,
+        NodeIcon::Stack,
+        NodeIcon::Files,
+        NodeIcon::StuffedFolder,
+        NodeIcon::Pictures,
+    ];
+
+    /// This icon's index in the tree's image list (its position in `ALL`).
+    pub fn index(self) -> i32 {
+        Self::ALL.iter().position(|icon| *icon == self).unwrap_or(0) as i32
+    }
+
+    /// The `SHSTOCKICONID` (`SHGetStockIconInfo`) this icon is loaded from — Windows' own stock
+    /// shell icons, so the tree matches Explorer and nothing needs bundling.
+    pub fn stock_icon_id(self) -> u32 {
+        match self {
+            NodeIcon::Camera => 100,       // SIID_DEVICECAMERA
+            NodeIcon::Folder => 3,         // SIID_FOLDER
+            NodeIcon::Document => 1,       // SIID_DOCASSOC
+            NodeIcon::Stack => 55,         // SIID_STACK
+            NodeIcon::Files => 74,         // SIID_MIXEDFILES
+            NodeIcon::StuffedFolder => 57, // SIID_STUFFEDFOLDER
+            NodeIcon::Pictures => 72,      // SIID_IMAGEFILES
+        }
+    }
+}
+
+/// The icon each kind of tree node shows: a camera for the project, folders for directories, a
+/// document for a File Type leaf, stacks for the event grouping nodes, a mixed-files icon for one
+/// event, and picture icons for collections (albums).
+pub fn node_icon(kind: TreeNodeKind) -> NodeIcon {
+    match kind {
+        TreeNodeKind::Project => NodeIcon::Camera,
+        TreeNodeKind::Directory => NodeIcon::Folder,
+        TreeNodeKind::FileType => NodeIcon::Document,
+        TreeNodeKind::EventsRoot | TreeNodeKind::EventType => NodeIcon::Stack,
+        TreeNodeKind::Event(_) => NodeIcon::Files,
+        TreeNodeKind::CollectionsRoot => NodeIcon::StuffedFolder,
+        TreeNodeKind::Collection(_) => NodeIcon::Pictures,
+    }
 }
 
 #[cfg(test)]
@@ -114,5 +206,49 @@ mod tests {
     #[test]
     fn parse_type_label_returns_none_for_a_bare_string() {
         assert_eq!(parse_type_label("50D"), None);
+    }
+
+    #[test]
+    fn project_label_falls_back_to_untitled() {
+        assert_eq!(project_label(Some("Holiday")), "Holiday");
+        assert_eq!(project_label(None), "Untitled project");
+        assert_eq!(project_label(Some("")), "Untitled project");
+    }
+
+    #[test]
+    fn directory_label_sums_the_enabled_type_counts() {
+        let node = NavDirNode { dir_name: "50D".to_string(), type_counts: vec![("jpg", 400), ("cr2", 12)] };
+        assert_eq!(directory_label(&node), "50D (412)");
+    }
+
+    #[test]
+    fn directory_name_from_label_inverts_directory_label_even_with_parentheses_in_the_name() {
+        let node = NavDirNode { dir_name: "Trip (day 1)".to_string(), type_counts: vec![("jpg", 3)] };
+        assert_eq!(directory_name_from_label(&directory_label(&node)), "Trip (day 1)");
+        assert_eq!(directory_name_from_label("bare"), "bare");
+    }
+
+    #[test]
+    fn collection_label_shows_count_and_upper_case_shortcut() {
+        assert_eq!(collection_label("Landscape", 37, "l"), "Landscape (37) \u{b7} L");
+    }
+
+    #[test]
+    fn node_icon_maps_every_kind() {
+        assert_eq!(node_icon(TreeNodeKind::Project), NodeIcon::Camera);
+        assert_eq!(node_icon(TreeNodeKind::Directory), NodeIcon::Folder);
+        assert_eq!(node_icon(TreeNodeKind::FileType), NodeIcon::Document);
+        assert_eq!(node_icon(TreeNodeKind::EventsRoot), NodeIcon::Stack);
+        assert_eq!(node_icon(TreeNodeKind::EventType), NodeIcon::Stack);
+        assert_eq!(node_icon(TreeNodeKind::Event(4)), NodeIcon::Files);
+        assert_eq!(node_icon(TreeNodeKind::CollectionsRoot), NodeIcon::StuffedFolder);
+        assert_eq!(node_icon(TreeNodeKind::Collection(2)), NodeIcon::Pictures);
+    }
+
+    #[test]
+    fn node_icon_indices_are_distinct_positions_in_all() {
+        for (position, icon) in NodeIcon::ALL.iter().enumerate() {
+            assert_eq!(icon.index(), position as i32);
+        }
     }
 }

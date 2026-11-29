@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -8,11 +8,12 @@ use std::thread;
 use native_windows_derive::NwgUi;
 use native_windows_gui as nwg;
 use nwg::stretch::geometry::{Rect, Size};
-use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection, JustifyContent};
+use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 
 use crate::collection_modal;
 use crate::collection_tree::{self, TreeNodeKind};
 use crate::context_tabs;
+use crate::dark_mode;
 use crate::db;
 use crate::event_tree;
 use crate::exif;
@@ -25,100 +26,86 @@ use crate::keyboard;
 use crate::nav_tree;
 use crate::panel_background;
 use crate::project::{self, EventThresholds, FileExtensions, ProjectFile};
+use crate::properties_pane::{self, PropertiesPage};
 use crate::scan;
 use crate::settings::{self, AppConfig};
 use crate::settings_modal;
 use crate::shortcuts::{self, ShortcutAction};
 use crate::time_correction_modal;
+use crate::tree_icons;
+use crate::ui_layout::{after, below, fixed, full_row, set_multiline_text, set_status_bar_visible, status_bar_height, system_face_color, uniform};
+use crate::ui_labels;
 use crate::window_mode;
 
 const PROJECT_FILTER: &str = "PhotoMatic Project(*.json)";
 
-/// Height of the Project Information strip, in points (`FlexboxLayout` units).
-const PROJECT_INFO_HEIGHT: f32 = 218.0;
-/// Width of the Left Navigation panel, as a fraction of the space below Project Information.
+/// Width of the Library pane (left), as a fraction of the window width.
 const NAV_WIDTH_PERCENT: f32 = 0.2;
-/// Width of the Context Window, as a fraction of the space below Project Information.
-const CONTEXT_WIDTH_PERCENT: f32 = 0.8;
+/// Fixed width of the Properties pane (right), in points. A Win32 property inspector is
+/// conventionally a fixed-width column rather than a proportional one, so the content area
+/// (which flex-grows between the two panes) gets every extra pixel a wider window provides.
+const PROPERTIES_WIDTH: f32 = 300.0;
 
-/// Background color shared by Project Information and Left Navigation.
-const DARK_PANEL_COLOR: [u8; 3] = [214, 214, 214];
-/// Background color of the Context Window.
+/// Background color of the Context Window (the content area between the two panes).
 const LIGHT_PANEL_COLOR: [u8; 3] = [245, 245, 245];
 
-/// Sizes for the Source Directory row's controls. `stretch` (the flex engine `FlexboxLayout`
-/// is built on) has no way to measure a Win32 control's natural size, so every leaf control in
-/// a flex layout needs an explicit width *and* height — a `Dimension::Auto` on a control with
-/// no children and no measure function resolves to zero, not to its natural/content size.
-const SOURCE_DIR_ROW_HEIGHT: f32 = 28.0;
-const SOURCE_DIR_INPUT_WIDTH: f32 = 500.0;
-const SOURCE_DIR_BROWSE_WIDTH: f32 = 90.0;
+/// Height of the toolbar strip below the menu bar, and of the buttons inside it.
+const TOOLBAR_HEIGHT: f32 = 36.0;
+const TOOLBAR_BUTTON_HEIGHT: f32 = 26.0;
+/// Toolbar button widths: the file commands are short words, the project commands longer.
+const TOOLBAR_SMALL_BUTTON_WIDTH: f32 = 64.0;
+const TOOLBAR_LARGE_BUTTON_WIDTH: f32 = 150.0;
+/// Gap between two toolbar buttons, and the wider gap separating the File and Project groups.
+const TOOLBAR_BUTTON_GAP: f32 = 4.0;
+const TOOLBAR_GROUP_GAP: f32 = 16.0;
+/// Size of each marquee progress bar at the toolbar's right end (shown only while running).
+const TOOLBAR_PROGRESS_WIDTH: f32 = 120.0;
+const TOOLBAR_PROGRESS_HEIGHT: f32 = 14.0;
 
-/// Sizes for the File Types row's controls, directly below the Source Directory row.
-const FILE_TYPES_ROW_HEIGHT: f32 = 28.0;
-/// Shared width of the Source Directory and File Types label columns, so their
-/// controls line up in a grid. Wide enough to fit "Source Directory:" (the longer
-/// of the two label strings) without clipping.
-const PROJECT_INFO_LABEL_WIDTH: f32 = 130.0;
-const FILE_TYPE_CHECKBOX_WIDTH: f32 = 80.0;
-/// Width of the "Link RAW+JPG" checkbox, wider than a File Type checkbox since its label is
-/// longer.
-const LINK_RAW_CHECKBOX_WIDTH: f32 = 150.0;
-/// Vertical gap between the Source Directory and File Types rows.
-const PROJECT_INFO_ROW_GAP: f32 = 8.0;
-/// Height of `top_block_frame` (Source Directory + File Types). Same reasoning as the
-/// leaf-control note above — `top_block_frame` is itself a leaf as far as `project_info_layout`
-/// is concerned, so its `Dimension::Auto` would resolve to 0 rather than its content height.
-/// Height of the Event Gaps row, directly below File Types. Also shared by the Event Distance
-/// row directly below it — both are single-line label/input/unit rows of the same height.
-const EVENT_THRESHOLDS_ROW_HEIGHT: f32 = 28.0;
-/// Width of each Event Gaps/Event Distance numeric input (Burst/Session/Multi-hour, Session/Multi-hour km).
+/// Height of a pane's small upper-case header ("LIBRARY"/"PROPERTIES") and of the
+/// Properties pane's bold title line below it.
+const PANE_HEADER_HEIGHT: f32 = 22.0;
+const PANE_TITLE_HEIGHT: f32 = 26.0;
+/// Inner padding of the Library and Properties panes.
+const PANE_PADDING: f32 = 8.0;
+
+/// Standard row height for one-line controls (labels, inputs, buttons) in the Properties pane,
+/// and the vertical gap between rows.
+const ROW_HEIGHT: f32 = 26.0;
+const ROW_GAP: f32 = 6.0;
+/// A small caption row (e.g. "Source Directory:") directly above the control it describes.
+const CAPTION_HEIGHT: f32 = 18.0;
+/// Width of the Browse... button.
+const BROWSE_BUTTON_WIDTH: f32 = 90.0;
+/// Width of each File Types checkbox.
+const FILE_TYPE_CHECKBOX_WIDTH: f32 = 72.0;
+/// Width of each Event Gaps/Event Distance numeric input and of the unit label after it.
 const EVENT_THRESHOLD_INPUT_WIDTH: f32 = 45.0;
-/// Width of each Event Gaps/Event Distance unit label ("sec"/"min"/"hr"/"km") following its input.
-const EVENT_THRESHOLD_UNIT_LABEL_WIDTH: f32 = 34.0;
-const TOP_BLOCK_HEIGHT: f32 = SOURCE_DIR_ROW_HEIGHT
-    + PROJECT_INFO_ROW_GAP
-    + FILE_TYPES_ROW_HEIGHT
-    + PROJECT_INFO_ROW_GAP
-    + EVENT_THRESHOLDS_ROW_HEIGHT
-    + PROJECT_INFO_ROW_GAP
-    + EVENT_THRESHOLDS_ROW_HEIGHT;
+const EVENT_THRESHOLD_UNIT_LABEL_WIDTH: f32 = 36.0;
+/// Height of a multi-line read-only details label on a Properties page.
+const DETAILS_HEIGHT: f32 = 96.0;
+/// Height of the Event page's multi-line Notes box.
+const NOTES_HEIGHT: f32 = 96.0;
+/// Width of the Event page's Previous/Next buttons, which share one row.
+const EVENT_NAV_BUTTON_WIDTH: f32 = 90.0;
 
-/// Sizes for the Scan Directory area, pinned to the bottom-right of Project Information.
-const SCAN_BUTTON_WIDTH: f32 = 160.0;
-const SCAN_BUTTON_HEIGHT: f32 = 30.0;
-const SCAN_PROGRESS_HEIGHT: f32 = 8.0;
-/// Vertical gap between the progress bar and the Scan Directory/Generate MetaData button.
-const SCAN_AREA_GAP: f32 = 6.0;
-/// Height of the Scan Directory/Generate MetaData column area. See `TOP_BLOCK_HEIGHT` for
-/// why this is computed explicitly rather than left to `Auto`.
-const SCAN_AREA_HEIGHT: f32 = SCAN_PROGRESS_HEIGHT + SCAN_AREA_GAP + SCAN_BUTTON_HEIGHT;
-/// Width of the Generate MetaData button, next to Scan Directory.
-const METADATA_BUTTON_WIDTH: f32 = SCAN_BUTTON_WIDTH;
-/// Width of the Generate Events button, next to Generate MetaData. Has no progress bar of
-/// its own (it runs synchronously — see `start_generate_events`), so it bottom-aligns with
-/// the other two columns via `scan_area_layout`'s `align_items: FlexEnd`.
-const EVENTS_BUTTON_WIDTH: f32 = SCAN_BUTTON_WIDTH;
-/// Width of the Set Time Correction button, next to Generate Events. No progress bar of its
-/// own either — opening the dialog is a fast DB read, not a background scan.
-const TIME_CORRECTION_BUTTON_WIDTH: f32 = SCAN_BUTTON_WIDTH;
-/// Horizontal gap between the Scan Directory, Generate MetaData, Generate Events, and Set Time
-/// Correction columns.
-const SCAN_AREA_COLUMN_GAP: f32 = 12.0;
+/// Sets a menu item's text after creation. `nwg::MenuItem` has no `set_text`, so this sends
+/// `SetMenuItemInfoW` directly — the same raw-winapi pattern `tree_hit_test_at_cursor` uses for
+/// queries NWG doesn't wrap. Used for the Project menu's Generate/Update MetaData item, whose
+/// label follows the database state the same way its toolbar button's does.
+fn set_menu_item_text(item: &nwg::MenuItem, text: &str) {
+    use winapi::um::winuser::{SetMenuItemInfoW, MENUITEMINFOW, MIIM_STRING};
 
-/// Sizes for an event tab's Title row (label, input, and the View Images/Prev/Next buttons
-/// pinned to its right edge via a flex-growing spacer label — see `App::build_event_tab_entry`).
-const EVENT_TAB_TITLE_ROW_HEIGHT: f32 = 28.0;
-const EVENT_TAB_TITLE_LABEL_WIDTH: f32 = 40.0;
-const EVENT_TAB_TITLE_INPUT_WIDTH: f32 = 300.0;
-const EVENT_TAB_NAV_BUTTON_WIDTH: f32 = 60.0;
-const EVENT_TAB_VIEW_IMAGES_BUTTON_WIDTH: f32 = 100.0;
-/// Height of the "Notes" label directly below the Title row.
-const EVENT_TAB_NOTES_LABEL_HEIGHT: f32 = 18.0;
-/// Height of the multi-line Notes box directly below its label.
-const EVENT_TAB_NOTES_INPUT_HEIGHT: f32 = 80.0;
-/// Vertical gap between the Title row, Notes label, Notes box, and the photo table below.
-const EVENT_TAB_ROW_GAP: f32 = 6.0;
+    let Some((hmenu, id)) = item.handle.hmenu_item() else { return };
+    let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut info: MENUITEMINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+        info.fMask = MIIM_STRING;
+        info.dwTypeData = wide.as_mut_ptr();
+        SetMenuItemInfoW(hmenu, id, 0, &info);
+    }
+}
 
 /// Finds the tree item under the current cursor position, if any. `nwg::TreeView`
 /// exposes no "item under a point" query of its own, so this sends `TVM_HITTEST`
@@ -127,7 +114,7 @@ const EVENT_TAB_ROW_GAP: f32 = 6.0;
 /// Win32 tree view doesn't move its selection the way a left click does.
 fn tree_hit_test_at_cursor(tree: &nwg::TreeView) -> Option<nwg::TreeItem> {
     use winapi::shared::windef::POINT;
-    use winapi::um::commctrl::{TVHITTESTINFO, TVHT_ONITEM, TVM_HITTEST};
+    use winapi::um::commctrl::{TVHITTESTINFO, TVHT_ONITEM, TVHT_ONITEMRIGHT, TVM_HITTEST};
 
     let hwnd = tree.handle.hwnd()?;
     let (x, y) = nwg::GlobalCursor::local_position(tree, None);
@@ -142,10 +129,28 @@ fn tree_hit_test_at_cursor(tree: &nwg::TreeView) -> Option<nwg::TreeItem> {
         );
     }
 
-    if hit_test.hItem.is_null() || hit_test.flags & TVHT_ONITEM == 0 {
+    // `TVHT_ONITEMRIGHT` counts too: the tree uses full-row selection
+    // (`tree_icons::apply_explorer_style`), so the blank space right of a short label is
+    // part of that item's row and selects it just like a click on the label does.
+    if hit_test.hItem.is_null() || hit_test.flags & (TVHT_ONITEM | TVHT_ONITEMRIGHT) == 0 {
         None
     } else {
         Some(nwg::TreeItem { handle: hit_test.hItem })
+    }
+}
+
+/// Makes `item` the tree's real selection (the caret item), scrolling it into view.
+/// `nwg::TreeView::select_item` only sets the item's `TVIS_SELECTED` highlight state, which
+/// leaves the actual selection where it was and fires no `TVN_SELCHANGED` — so the Properties
+/// pane (driven by `OnTreeItemSelectionChanged`) would keep showing the previous node. This
+/// sends `TVM_SELECTITEM`/`TVGN_CARET` instead, exactly what a click or arrow key does.
+fn select_tree_item(tree: &nwg::TreeView, item: winapi::um::commctrl::HTREEITEM) {
+    use winapi::um::commctrl::{TVGN_CARET, TVM_SELECTITEM};
+
+    if let Some(hwnd) = tree.handle.hwnd() {
+        unsafe {
+            winapi::um::winuser::SendMessageW(hwnd, TVM_SELECTITEM, TVGN_CARET as usize, item as isize);
+        }
     }
 }
 
@@ -188,17 +193,6 @@ fn tab_strip_hit_test_at_cursor(container: &nwg::TabsContainer) -> Option<usize>
     }
 }
 
-/// `metadata_button`'s label: "Generate MetaData" until the project's default
-/// collection has been created for the first time, then "Update MetaData" thereafter,
-/// reflecting that later runs only incrementally add newly scanned images to it.
-fn metadata_button_label(default_collection_exists: bool) -> &'static str {
-    if default_collection_exists {
-        "&Update MetaData"
-    } else {
-        "&Generate MetaData"
-    }
-}
-
 /// The controls specific to one flavor of Context Window tab; `key`/`tab`/`layout` on
 /// `ContextTabEntry` are common to both and drive the shared open/switch/close/visibility
 /// machinery regardless of which kind a tab is.
@@ -211,22 +205,28 @@ enum ContextTabKind {
         #[allow(dead_code)]
         list_view: nwg::ListView,
     },
-    /// One event's title input, notes box, and photo table (`App::build_event_tab_entry`).
+    /// One event's photo table (`App::build_event_tab_entry`). The event's editable title and
+    /// notes live in the Properties pane's Event page, not in the tab.
     Event {
         event_id: i64,
         #[allow(dead_code)]
-        title_input: nwg::TextInput,
-        #[allow(dead_code)]
-        notes_input: nwg::TextBox,
-        #[allow(dead_code)]
-        view_images_button: nwg::Button,
-        #[allow(dead_code)]
-        prev_button: nwg::Button,
-        #[allow(dead_code)]
-        next_button: nwg::Button,
-        #[allow(dead_code)]
         list_view: nwg::ListView,
     },
+}
+
+/// The Library tree node currently shown in the Properties pane — enough to find the same node
+/// again after `refresh_nav_tree` rebuilds the tree, and to act on it from the pane's buttons.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum SelectedNode {
+    #[default]
+    Project,
+    /// A directory node (`image_type` `None`) or one of its File Type leaves.
+    Directory { dir_name: String, image_type: Option<String> },
+    Event(i64),
+    Collection(i64),
+    /// The Events root or one of its event-type nodes.
+    EventsRoot,
+    CollectionsRoot,
 }
 
 /// One open Context Window tab (an "Image List" table or an event).
@@ -314,6 +314,40 @@ pub struct App {
     export_options_collection_id: RefCell<Option<i64>>,
     export_progress_thread: RefCell<Option<thread::JoinHandle<export::ExportOutcome>>>,
     time_correction_thread: RefCell<Option<thread::JoinHandle<Option<Vec<(Option<String>, chrono::Duration)>>>>>,
+    /// The Library tree's Project root node, and its fixed Events/Collections roots — rebuilt
+    /// by every `refresh_nav_tree`, remembered so `reselect_tree_node` can restore a selection
+    /// on one of them after a rebuild.
+    project_tree_item: RefCell<Option<nwg::TreeItem>>,
+    events_root_item: RefCell<Option<nwg::TreeItem>>,
+    collections_root_item: RefCell<Option<nwg::TreeItem>>,
+    /// Maps a directory name to its `nav_tree` node — mirrors `event_tree_items` /
+    /// `collection_tree_items` so a directory selection survives a tree rebuild.
+    directory_tree_items: RefCell<HashMap<String, nwg::TreeItem>>,
+    /// Set while `refresh_nav_tree` clears and repopulates the tree, so the selection-change
+    /// notifications that rebuild fires don't each re-render the Properties pane.
+    rebuilding_tree: Cell<bool>,
+    /// Whether Windows' app mode was Dark at startup (`dark_mode::apps_use_dark_theme`) —
+    /// read once, so every photo table built later matches the tree and title bar.
+    dark: Cell<bool>,
+    /// What the Library tree currently has selected, as last applied to the Properties pane.
+    /// `refresh_nav_tree` uses it to restore the selection after rebuilding the tree.
+    selected_node: RefCell<SelectedNode>,
+    /// Set while `show_event_page` fills the Event page's Title/Notes boxes, so the
+    /// `OnTextInput` that filling fires isn't mistaken for a user edit and written back.
+    filling_event_page: Cell<bool>,
+
+    #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
+    header_font: nwg::Font,
+
+    #[nwg_resource(family: "Segoe UI", size: 19, weight: 600)]
+    title_font: nwg::Font,
+
+    /// Declared before `window` on purpose: native-windows-derive passes the nearest
+    /// previously-declared window-like control as `.parent(...)`, which `TooltipBuilder`
+    /// doesn't have — a tooltip isn't parented, each control is registered with it instead
+    /// (`register_tooltips`).
+    #[nwg_control]
+    tooltip: nwg::Tooltip,
 
     #[nwg_control(title: "PhotoMatic", flags: "MAIN_WINDOW")]
     #[nwg_events(OnWindowClose: [App::exit], OnKeyPress: [App::on_key_press(SELF, EVT_DATA)])]
@@ -351,183 +385,174 @@ pub struct App {
     #[nwg_events(OnNotice: [App::db_open_finished])]
     db_notice: nwg::Notice,
 
-    #[nwg_control(parent: window, text: "&File")]
+    // ---- Menu bar ----
+    #[nwg_control(parent: window, text: ui_labels::FILE_MENU)]
     file_menu: nwg::Menu,
 
-    #[nwg_control(parent: file_menu, text: "&New\tCtrl+N")]
+    #[nwg_control(parent: file_menu, text: ui_labels::FILE_NEW)]
     #[nwg_events(OnMenuItemSelected: [App::file_new])]
     file_new: nwg::MenuItem,
 
-    #[nwg_control(parent: file_menu, text: "&Open...\tCtrl+O")]
+    #[nwg_control(parent: file_menu, text: ui_labels::FILE_OPEN)]
     #[nwg_events(OnMenuItemSelected: [App::file_load])]
     file_load: nwg::MenuItem,
 
-    #[nwg_control(parent: file_menu, text: "&Save\tCtrl+S")]
+    #[nwg_control(parent: file_menu, text: ui_labels::FILE_SAVE)]
     #[nwg_events(OnMenuItemSelected: [App::file_save])]
     file_save: nwg::MenuItem,
 
-    #[nwg_control(parent: file_menu, text: "Save &As...\tCtrl+Shift+S")]
+    #[nwg_control(parent: file_menu, text: ui_labels::FILE_SAVE_AS)]
     #[nwg_events(OnMenuItemSelected: [App::file_save_as])]
     file_save_as: nwg::MenuItem,
 
     #[nwg_control(parent: file_menu)]
     file_menu_sep: nwg::MenuSeparator,
 
-    #[nwg_control(parent: file_menu, text: "E&xit\tAlt+F4")]
+    #[nwg_control(parent: file_menu, text: ui_labels::FILE_EXIT)]
     #[nwg_events(OnMenuItemSelected: [App::exit])]
     file_exit: nwg::MenuItem,
 
-    #[nwg_control(parent: window, text: "&Edit")]
+    #[nwg_control(parent: window, text: ui_labels::EDIT_MENU)]
     edit_menu: nwg::Menu,
 
-    #[nwg_control(parent: edit_menu, text: "&Settings...")]
+    #[nwg_control(parent: edit_menu, text: ui_labels::EDIT_SETTINGS)]
     #[nwg_events(OnMenuItemSelected: [App::open_settings])]
     edit_settings: nwg::MenuItem,
 
-    #[nwg_control(parent: edit_menu, text: "&Add Collection...")]
+    #[nwg_control(parent: edit_menu, text: ui_labels::EDIT_ADD_COLLECTION)]
     #[nwg_events(OnMenuItemSelected: [App::open_add_collection])]
     edit_add_collection: nwg::MenuItem,
 
+    /// Checkable pane toggles. No accelerators per `CLAUDE.md`: Windows has no standard key
+    /// combination for showing/hiding an application's own panes, so mnemonics only.
+    #[nwg_control(parent: window, text: ui_labels::VIEW_MENU)]
+    view_menu: nwg::Menu,
+
+    #[nwg_control(parent: view_menu, text: ui_labels::VIEW_LIBRARY_PANE, check: true)]
+    #[nwg_events(OnMenuItemSelected: [App::toggle_library_pane])]
+    view_library_pane: nwg::MenuItem,
+
+    #[nwg_control(parent: view_menu, text: ui_labels::VIEW_PROPERTIES_PANE, check: true)]
+    #[nwg_events(OnMenuItemSelected: [App::toggle_properties_pane])]
+    view_properties_pane: nwg::MenuItem,
+
+    #[nwg_control(parent: view_menu, text: ui_labels::VIEW_STATUS_BAR, check: true)]
+    #[nwg_events(OnMenuItemSelected: [App::toggle_status_bar])]
+    view_status_bar: nwg::MenuItem,
+
+    /// The project workflow commands, in the order they're normally run. No accelerators per
+    /// `CLAUDE.md`: none of these has a Windows-standard key combination, so mnemonics only.
+    #[nwg_control(parent: window, text: ui_labels::PROJECT_MENU)]
+    project_menu: nwg::Menu,
+
+    #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_SCAN)]
+    #[nwg_events(OnMenuItemSelected: [App::start_scan])]
+    project_scan: nwg::MenuItem,
+
     /// Scans one new top-level subdirectory of the Source Directory instead of the whole
     /// tree, and merges its photos into events incrementally rather than wiping the
-    /// project's events — see `open_add_camera_directory`. No accelerator per `CLAUDE.md`:
-    /// no Windows-standard key combination exists for this action, so mnemonic only.
-    #[nwg_control(parent: edit_menu, text: "Add Camera &Directory...")]
+    /// project's events — see `open_add_camera_directory`.
+    #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_ADD_CAMERA_DIRECTORY)]
     #[nwg_events(OnMenuItemSelected: [App::open_add_camera_directory])]
-    edit_add_camera_directory: nwg::MenuItem,
+    project_add_camera_directory: nwg::MenuItem,
 
-    #[nwg_control(parent: edit_menu)]
-    edit_menu_sep: nwg::MenuSeparator,
+    #[nwg_control(parent: project_menu)]
+    project_menu_sep_scan: nwg::MenuSeparator,
+
+    #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_GENERATE_METADATA)]
+    #[nwg_events(OnMenuItemSelected: [App::start_generate_metadata])]
+    project_metadata: nwg::MenuItem,
+
+    #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_GENERATE_EVENTS)]
+    #[nwg_events(OnMenuItemSelected: [App::start_generate_events])]
+    project_events: nwg::MenuItem,
+
+    #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_SET_TIME_CORRECTION)]
+    #[nwg_events(OnMenuItemSelected: [App::open_time_correction])]
+    project_time_correction: nwg::MenuItem,
+
+    #[nwg_control(parent: project_menu)]
+    project_menu_sep_clear: nwg::MenuSeparator,
 
     /// Resets `corrected_date_taken` back to `date_taken` for every image in the project at
     /// once — the whole-project counterpart to the Image Viewer's per-photo Edit > Clear Time
-    /// Correction. Set apart from Settings/Add Collection by `edit_menu_sep` since, unlike
-    /// them, it's destructive project-wide. No accelerator per `CLAUDE.md`: no Windows-standard
-    /// key combination exists for this action, so mnemonic only.
-    #[nwg_control(parent: edit_menu, text: "Clear &All Time Correction")]
+    /// Correction. Set apart by a separator since, unlike the items above, it's destructive
+    /// project-wide.
+    #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_CLEAR_ALL_TIME_CORRECTION)]
     #[nwg_events(OnMenuItemSelected: [App::clear_all_time_correction])]
-    edit_clear_all_time_correction: nwg::MenuItem,
+    project_clear_all_time_correction: nwg::MenuItem,
 
-    #[nwg_control(parent: window, text: "&Help")]
+    #[nwg_control(parent: window, text: ui_labels::HELP_MENU)]
     help_menu: nwg::Menu,
 
-    #[nwg_control(parent: help_menu, text: "&About")]
+    #[nwg_control(parent: help_menu, text: ui_labels::HELP_ABOUT)]
     #[nwg_events(OnMenuItemSelected: [App::show_about])]
     help_about: nwg::MenuItem,
 
+    // ---- Toolbar ----
     #[nwg_control(parent: window, flags: "VISIBLE")]
-    project_info_frame: nwg::Frame,
+    toolbar_frame: nwg::Frame,
 
-    #[nwg_control(parent: window, flags: "VISIBLE")]
-    nav_frame: nwg::Frame,
+    #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_NEW)]
+    #[nwg_events(OnButtonClick: [App::file_new])]
+    toolbar_new: nwg::Button,
 
-    #[nwg_control(parent: window, flags: "VISIBLE")]
-    context_frame: nwg::Frame,
+    #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_OPEN)]
+    #[nwg_events(OnButtonClick: [App::file_load])]
+    toolbar_open: nwg::Button,
 
-    /// Holds the Source Directory and File Types rows, with its own independently-parented
-    /// layout below (`top_block_layout`) rather than being laid out directly inside
-    /// `project_info_frame`. This makes `justify_content: SpaceBetween` on `project_info_layout`
-    /// pin this block and `scan_area_frame` to the top and bottom edges of Project Information
-    /// by moving two real windows, rather than two `FlexboxLayout` nodes sharing that frame.
-    #[nwg_control(parent: project_info_frame, flags: "VISIBLE")]
-    top_block_frame: nwg::Frame,
+    #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_SAVE)]
+    #[nwg_events(OnButtonClick: [App::file_save])]
+    toolbar_save: nwg::Button,
 
-    /// Holds the Scan Directory/Generate MetaData columns. Same reasoning as
-    /// `top_block_frame` above.
-    #[nwg_control(parent: project_info_frame, flags: "VISIBLE")]
-    scan_area_frame: nwg::Frame,
-
-    #[nwg_control(parent: top_block_frame, text: "Source Directory:")]
-    source_dir_label: nwg::Label,
-
-    #[nwg_control(parent: top_block_frame, text: "")]
-    source_dir_input: nwg::TextInput,
-
-    #[nwg_control(parent: top_block_frame, text: "&Browse...")]
-    #[nwg_events(OnButtonClick: [App::browse_source_directory])]
-    source_dir_browse: nwg::Button,
-
-    #[nwg_control(parent: top_block_frame, text: "File Types:")]
-    file_types_label: nwg::Label,
-
-    #[nwg_control(parent: top_block_frame, text: "*.&jpg", check_state: nwg::CheckBoxState::Checked)]
-    #[nwg_events(OnButtonClick: [App::sync_file_extensions_from_checkboxes])]
-    file_type_jpg: nwg::CheckBox,
-
-    #[nwg_control(parent: top_block_frame, text: "*.C&R2", check_state: nwg::CheckBoxState::Checked)]
-    #[nwg_events(OnButtonClick: [App::sync_file_extensions_from_checkboxes])]
-    file_type_cr2: nwg::CheckBox,
-
-    #[nwg_control(parent: top_block_frame, text: "*.&gif", check_state: nwg::CheckBoxState::Unchecked)]
-    #[nwg_events(OnButtonClick: [App::sync_file_extensions_from_checkboxes])]
-    file_type_gif: nwg::CheckBox,
-
-    #[nwg_control(parent: top_block_frame, text: "&Link RAW+JPG", check_state: nwg::CheckBoxState::Unchecked)]
-    #[nwg_events(OnButtonClick: [App::toggle_link_raw_images])]
-    link_raw_images_checkbox: nwg::CheckBox,
-
-    #[nwg_control(parent: top_block_frame, text: "Event Gaps:")]
-    event_thresholds_label: nwg::Label,
-
-    #[nwg_control(parent: top_block_frame, text: "10")]
-    burst_gap_input: nwg::TextInput,
-
-    #[nwg_control(parent: top_block_frame, text: "sec")]
-    burst_gap_unit_label: nwg::Label,
-
-    #[nwg_control(parent: top_block_frame, text: "60")]
-    session_gap_input: nwg::TextInput,
-
-    #[nwg_control(parent: top_block_frame, text: "min")]
-    session_gap_unit_label: nwg::Label,
-
-    #[nwg_control(parent: top_block_frame, text: "8")]
-    multi_hour_gap_input: nwg::TextInput,
-
-    #[nwg_control(parent: top_block_frame, text: "hr")]
-    multi_hour_gap_unit_label: nwg::Label,
-
-    #[nwg_control(parent: top_block_frame, text: "Event Distance:")]
-    event_distances_label: nwg::Label,
-
-    #[nwg_control(parent: top_block_frame, text: "2")]
-    session_distance_input: nwg::TextInput,
-
-    #[nwg_control(parent: top_block_frame, text: "km")]
-    session_distance_unit_label: nwg::Label,
-
-    #[nwg_control(parent: top_block_frame, text: "50")]
-    multi_hour_distance_input: nwg::TextInput,
-
-    #[nwg_control(parent: top_block_frame, text: "km")]
-    multi_hour_distance_unit_label: nwg::Label,
-
-    #[nwg_control(parent: scan_area_frame, flags: "MARQUEE", marquee: true, marquee_update: 30)]
-    scan_progress: nwg::ProgressBar,
-
-    #[nwg_control(parent: scan_area_frame, text: "&Scan Directory")]
+    #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_SCAN)]
     #[nwg_events(OnButtonClick: [App::start_scan])]
     scan_button: nwg::Button,
 
-    #[nwg_control(parent: scan_area_frame, flags: "MARQUEE", marquee: true, marquee_update: 30)]
-    metadata_progress: nwg::ProgressBar,
-
-    #[nwg_control(parent: scan_area_frame, text: "&Generate MetaData")]
+    #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_GENERATE_METADATA)]
     #[nwg_events(OnButtonClick: [App::start_generate_metadata])]
     metadata_button: nwg::Button,
 
-    #[nwg_control(parent: scan_area_frame, text: "Generate &Events")]
+    #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_GENERATE_EVENTS)]
     #[nwg_events(OnButtonClick: [App::start_generate_events])]
     events_button: nwg::Button,
 
-    #[nwg_control(parent: scan_area_frame, text: "Set &Time Correction")]
+    #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_TIME_CORRECTION)]
     #[nwg_events(OnButtonClick: [App::open_time_correction])]
     time_correction_button: nwg::Button,
 
-    #[nwg_control(parent: nav_frame, flags: "VISIBLE")]
+    /// Eats the toolbar's remaining width so the progress bars land at its right end.
+    #[nwg_control(parent: toolbar_frame, text: "")]
+    toolbar_spacer: nwg::Label,
+
+    #[nwg_control(parent: toolbar_frame, flags: "MARQUEE", marquee: true, marquee_update: 30)]
+    scan_progress: nwg::ProgressBar,
+
+    #[nwg_control(parent: toolbar_frame, flags: "MARQUEE", marquee: true, marquee_update: 30)]
+    metadata_progress: nwg::ProgressBar,
+
+    // ---- Body: Library | content | Properties ----
+    #[nwg_control(parent: window, flags: "VISIBLE")]
+    body_frame: nwg::Frame,
+
+    #[nwg_control(parent: body_frame, flags: "VISIBLE")]
+    nav_frame: nwg::Frame,
+
+    #[nwg_control(parent: body_frame, flags: "VISIBLE")]
+    context_frame: nwg::Frame,
+
+    #[nwg_control(parent: body_frame, flags: "VISIBLE")]
+    properties_frame: nwg::Frame,
+
+    #[nwg_control(parent: nav_frame, text: "LIBRARY", font: Some(&data.header_font))]
+    library_header: nwg::Label,
+
+    #[nwg_control(parent: nav_frame, flags: "VISIBLE|TAB_STOP|ALWAYS_SHOW_SELECTION")]
     #[nwg_events(
         OnTreeViewRightClick: [App::nav_tree_right_click],
         OnTreeViewClick: [App::nav_tree_click(RC_SELF)],
+        OnTreeItemSelectionChanged: [App::nav_tree_selection_changed],
+        OnKeyPress: [App::on_key_press(SELF, EVT_DATA)],
     )]
     nav_tree: nwg::TreeView,
 
@@ -590,303 +615,690 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::close_context_menu_tab])]
     context_tab_menu_close: nwg::MenuItem,
 
-    body_layout: nwg::FlexboxLayout,
+    // ---- Properties pane ----
+    #[nwg_control(parent: properties_frame, text: "PROPERTIES", font: Some(&data.header_font))]
+    properties_header: nwg::Label,
+
+    /// The selected node's name (project, directory, event title, collection name), in a
+    /// larger bold font above whichever page is showing.
+    #[nwg_control(parent: properties_frame, text: "", font: Some(&data.title_font))]
+    properties_title: nwg::Label,
+
+    /// Holds exactly one visible page frame at a time — see `show_properties_page`.
+    #[nwg_control(parent: properties_frame, flags: "VISIBLE")]
+    properties_body_frame: nwg::Frame,
+
+    // -- Project page: the settings that used to fill the top Project Information strip --
+    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
+    project_page: nwg::Frame,
+
+    #[nwg_control(parent: project_page, text: "Source Directory:")]
+    source_dir_label: nwg::Label,
+
+    #[nwg_control(parent: project_page, text: "")]
+    source_dir_input: nwg::TextInput,
+
+    #[nwg_control(parent: project_page, text: ui_labels::PROJECT_PAGE_BROWSE)]
+    #[nwg_events(OnButtonClick: [App::browse_source_directory])]
+    source_dir_browse: nwg::Button,
+
+    #[nwg_control(parent: project_page, text: "File Types:")]
+    file_types_label: nwg::Label,
+
+    #[nwg_control(parent: project_page, text: ui_labels::PROJECT_PAGE_JPG, check_state: nwg::CheckBoxState::Checked)]
+    #[nwg_events(OnButtonClick: [App::sync_file_extensions_from_checkboxes])]
+    file_type_jpg: nwg::CheckBox,
+
+    #[nwg_control(parent: project_page, text: ui_labels::PROJECT_PAGE_CR2, check_state: nwg::CheckBoxState::Checked)]
+    #[nwg_events(OnButtonClick: [App::sync_file_extensions_from_checkboxes])]
+    file_type_cr2: nwg::CheckBox,
+
+    #[nwg_control(parent: project_page, text: ui_labels::PROJECT_PAGE_GIF, check_state: nwg::CheckBoxState::Unchecked)]
+    #[nwg_events(OnButtonClick: [App::sync_file_extensions_from_checkboxes])]
+    file_type_gif: nwg::CheckBox,
+
+    #[nwg_control(parent: project_page, text: ui_labels::PROJECT_PAGE_LINK_RAW, check_state: nwg::CheckBoxState::Unchecked)]
+    #[nwg_events(OnButtonClick: [App::toggle_link_raw_images])]
+    link_raw_images_checkbox: nwg::CheckBox,
+
+    #[nwg_control(parent: project_page, text: "Event Gaps:")]
+    event_thresholds_label: nwg::Label,
+
+    #[nwg_control(parent: project_page, text: "10")]
+    burst_gap_input: nwg::TextInput,
+
+    #[nwg_control(parent: project_page, text: "sec")]
+    burst_gap_unit_label: nwg::Label,
+
+    #[nwg_control(parent: project_page, text: "60")]
+    session_gap_input: nwg::TextInput,
+
+    #[nwg_control(parent: project_page, text: "min")]
+    session_gap_unit_label: nwg::Label,
+
+    #[nwg_control(parent: project_page, text: "8")]
+    multi_hour_gap_input: nwg::TextInput,
+
+    #[nwg_control(parent: project_page, text: "hr")]
+    multi_hour_gap_unit_label: nwg::Label,
+
+    #[nwg_control(parent: project_page, text: "Event Distance:")]
+    event_distances_label: nwg::Label,
+
+    #[nwg_control(parent: project_page, text: "2")]
+    session_distance_input: nwg::TextInput,
+
+    #[nwg_control(parent: project_page, text: "km")]
+    session_distance_unit_label: nwg::Label,
+
+    #[nwg_control(parent: project_page, text: "50")]
+    multi_hour_distance_input: nwg::TextInput,
+
+    #[nwg_control(parent: project_page, text: "km")]
+    multi_hour_distance_unit_label: nwg::Label,
+
+    // -- Directory page (a directory or one of its File Type leaves) --
+    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
+    directory_page: nwg::Frame,
+
+    #[nwg_control(parent: directory_page, text: "", v_align: nwg::VTextAlign::Top)]
+    directory_details: nwg::Label,
+
+    #[nwg_control(parent: directory_page, text: ui_labels::DIRECTORY_PAGE_EXPLORER)]
+    #[nwg_events(OnButtonClick: [App::directory_page_open_explorer])]
+    directory_explorer_button: nwg::Button,
+
+    #[nwg_control(parent: directory_page, text: ui_labels::DIRECTORY_PAGE_IMAGE_LIST)]
+    #[nwg_events(OnButtonClick: [App::directory_page_image_list(RC_SELF)])]
+    directory_image_list_button: nwg::Button,
+
+    #[nwg_control(parent: directory_page, text: ui_labels::DIRECTORY_PAGE_VIEW_IMAGES)]
+    #[nwg_events(OnButtonClick: [App::directory_page_view_images])]
+    directory_view_images_button: nwg::Button,
+
+    // -- Event page: the event's editable title/notes (moved here from the event tab) --
+    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
+    event_page: nwg::Frame,
+
+    #[nwg_control(parent: event_page, text: "Title:")]
+    event_title_label: nwg::Label,
+
+    #[nwg_control(parent: event_page, text: "")]
+    #[nwg_events(OnTextInput: [App::persist_event_page_text])]
+    event_title_input: nwg::TextInput,
+
+    #[nwg_control(parent: event_page, text: "Notes:")]
+    event_notes_label: nwg::Label,
+
+    #[nwg_control(parent: event_page, text: "", flags: "VISIBLE|VSCROLL|AUTOVSCROLL|TAB_STOP")]
+    #[nwg_events(OnTextInput: [App::persist_event_page_text])]
+    event_notes_input: nwg::TextBox,
+
+    #[nwg_control(parent: event_page, text: "", v_align: nwg::VTextAlign::Top)]
+    event_details: nwg::Label,
+
+    #[nwg_control(parent: event_page, text: ui_labels::EVENT_PAGE_VIEW_IMAGES)]
+    #[nwg_events(OnButtonClick: [App::event_page_view_images])]
+    event_view_images_button: nwg::Button,
+
+    #[nwg_control(parent: event_page, text: ui_labels::EVENT_PAGE_PREVIOUS)]
+    #[nwg_events(OnButtonClick: [App::event_page_previous(RC_SELF)])]
+    event_previous_button: nwg::Button,
+
+    #[nwg_control(parent: event_page, text: ui_labels::EVENT_PAGE_NEXT)]
+    #[nwg_events(OnButtonClick: [App::event_page_next(RC_SELF)])]
+    event_next_button: nwg::Button,
+
+    // -- Collection page --
+    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
+    collection_page: nwg::Frame,
+
+    #[nwg_control(parent: collection_page, text: "", v_align: nwg::VTextAlign::Top)]
+    collection_details: nwg::Label,
+
+    #[nwg_control(parent: collection_page, text: ui_labels::COLLECTION_PAGE_EDIT)]
+    #[nwg_events(OnButtonClick: [App::collection_page_edit])]
+    collection_edit_button: nwg::Button,
+
+    #[nwg_control(parent: collection_page, text: ui_labels::COLLECTION_PAGE_VIEW)]
+    #[nwg_events(OnButtonClick: [App::collection_page_view])]
+    collection_view_button: nwg::Button,
+
+    #[nwg_control(parent: collection_page, text: ui_labels::COLLECTION_PAGE_EXPORT)]
+    #[nwg_events(OnButtonClick: [App::collection_page_export])]
+    collection_export_button: nwg::Button,
+
+    #[nwg_control(parent: collection_page, text: ui_labels::COLLECTION_PAGE_DELETE)]
+    #[nwg_events(OnButtonClick: [App::collection_page_delete])]
+    collection_delete_button: nwg::Button,
+
+    // -- Events summary page (Events root / event-type node) --
+    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
+    events_page: nwg::Frame,
+
+    #[nwg_control(parent: events_page, text: "", v_align: nwg::VTextAlign::Top)]
+    events_summary: nwg::Label,
+
+    #[nwg_control(parent: events_page, text: ui_labels::EVENTS_PAGE_GENERATE)]
+    #[nwg_events(OnButtonClick: [App::start_generate_events])]
+    events_page_generate_button: nwg::Button,
+
+    // -- Collections summary page (Collections root) --
+    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
+    collections_page: nwg::Frame,
+
+    #[nwg_control(parent: collections_page, text: "", v_align: nwg::VTextAlign::Top)]
+    collections_summary: nwg::Label,
+
+    #[nwg_control(parent: collections_page, text: ui_labels::COLLECTIONS_PAGE_ADD)]
+    #[nwg_events(OnButtonClick: [App::open_add_collection])]
+    collections_page_add_button: nwg::Button,
+
+    // ---- Status bar ----
+    #[nwg_control(parent: window)]
+    status_bar: nwg::StatusBar,
+
     root_layout: nwg::FlexboxLayout,
-    project_info_layout: nwg::FlexboxLayout,
-    top_block_layout: nwg::FlexboxLayout,
-    source_dir_layout: nwg::FlexboxLayout,
-    file_types_layout: nwg::FlexboxLayout,
-    event_thresholds_layout: nwg::FlexboxLayout,
-    event_distances_layout: nwg::FlexboxLayout,
-    scan_area_layout: nwg::FlexboxLayout,
-    scan_column_layout: nwg::FlexboxLayout,
-    metadata_column_layout: nwg::FlexboxLayout,
-    events_column_layout: nwg::FlexboxLayout,
-    time_correction_column_layout: nwg::FlexboxLayout,
+    toolbar_layout: nwg::FlexboxLayout,
+    body_layout: nwg::FlexboxLayout,
     nav_layout: nwg::FlexboxLayout,
     context_layout: nwg::FlexboxLayout,
+    properties_layout: nwg::FlexboxLayout,
+    properties_body_layout: nwg::FlexboxLayout,
+    project_page_layout: nwg::FlexboxLayout,
+    source_dir_row_layout: nwg::FlexboxLayout,
+    file_types_row_layout: nwg::FlexboxLayout,
+    event_gaps_row_layout: nwg::FlexboxLayout,
+    event_distances_row_layout: nwg::FlexboxLayout,
+    directory_page_layout: nwg::FlexboxLayout,
+    event_page_layout: nwg::FlexboxLayout,
+    event_nav_row_layout: nwg::FlexboxLayout,
+    collection_page_layout: nwg::FlexboxLayout,
+    events_page_layout: nwg::FlexboxLayout,
+    collections_page_layout: nwg::FlexboxLayout,
 }
 
 impl App {
     pub fn init(&self, config: AppConfig) {
         window_mode::apply(&self.window, config.fullscreen);
         *self.config.borrow_mut() = config;
+
+        self.dark.set(dark_mode::apps_use_dark_theme());
+        dark_mode::apply_title_bar(&self.window, self.dark.get());
+        tree_icons::apply_explorer_style(&self.nav_tree, self.dark.get());
+        tree_icons::install(&self.nav_tree);
         self.build_layout();
-        panel_background::paint(&self.project_info_frame, DARK_PANEL_COLOR);
-        panel_background::paint(&self.top_block_frame, DARK_PANEL_COLOR);
-        panel_background::paint(&self.scan_area_frame, DARK_PANEL_COLOR);
-        panel_background::paint(&self.nav_frame, DARK_PANEL_COLOR);
+        crate::ui_layout::fix_text_input_frames(&self.window.handle);
+
+        let face = system_face_color();
+        for frame in [
+            &self.toolbar_frame,
+            &self.body_frame,
+            &self.nav_frame,
+            &self.properties_frame,
+            &self.properties_body_frame,
+            &self.project_page,
+            &self.directory_page,
+            &self.event_page,
+            &self.collection_page,
+            &self.events_page,
+            &self.collections_page,
+        ] {
+            panel_background::paint(frame, face);
+        }
         panel_background::paint(&self.context_frame, LIGHT_PANEL_COLOR);
+        self.register_tooltips();
+
+        self.refresh_nav_tree();
         self.refresh_metadata_button_enabled();
+        self.refresh_metadata_button_label();
         self.refresh_events_button_enabled();
+        self.refresh_status_bar();
         self.window.set_visible(true);
     }
 
-    /// Builds the three-region layout (Project Information / Left Navigation / Context Window).
-    /// Only the outermost `FlexboxLayout` for a given parent window may use `.build()` — it binds
-    /// its own `WM_SIZE` handler to that window, and `.build()`ing more than one layout against
-    /// the same parent stacks multiple independent, competing handlers on it, each repositioning
-    /// controls as if it alone owned the window. Anything meant to be nested into an outer layout
-    /// via `child_layout` (regardless of nesting depth) must use `.build_partial()` instead, which
-    /// registers no handler of its own and defers entirely to the outer layout that adopts it.
+    /// Each toolbar button's tooltip names the command and the menu shortcut it duplicates,
+    /// since toolbar buttons carry no mnemonic of their own (see `ui_labels`'s toolbar note).
+    fn register_tooltips(&self) {
+        let tips: [(&nwg::Button, &str); 7] = [
+            (&self.toolbar_new, "New project (Ctrl+N)"),
+            (&self.toolbar_open, "Open project (Ctrl+O)"),
+            (&self.toolbar_save, "Save project (Ctrl+S)"),
+            (&self.scan_button, "Scan the Source Directory (Project > Scan Directory, Alt+P, S)"),
+            (&self.metadata_button, "Read photo metadata (Project > Generate MetaData, Alt+P, M)"),
+            (&self.events_button, "Group photos into events (Project > Generate Events, Alt+P, E)"),
+            (&self.time_correction_button, "Align camera clocks (Project > Set Time Correction, Alt+P, T)"),
+        ];
+        for (button, text) in tips {
+            self.tooltip.register(button, text);
+        }
+    }
+
+    /// Builds every layout: the window's toolbar/body/status-bar column, the body's three panes,
+    /// each pane's contents, and every Properties page. Each `FlexboxLayout` here is built with
+    /// `.build()` on its *own* parent frame (never two on the same parent, which would stack
+    /// competing `WM_SIZE` handlers); only the small row layouts nested into a page use
+    /// `.build_partial()`, deferring to the page layout that adopts them.
     fn build_layout(&self) {
-        // `FlexboxLayout::builder()` defaults to a 5pt `auto_spacing` (padding on the
-        // container plus margin on every child) unless `.padding`/`.child_margin` is called
-        // explicitly, which cancels it. Every other layout below sets its spacing explicitly;
-        // `body_layout` and `root_layout` must too, via this zero rect, so Project Information
-        // sits flush against the Left Navigation/Context Window edges rather than picking up
-        // the library's default gap.
-        let no_spacing = Rect { start: D::Points(0.0), end: D::Points(0.0), top: D::Points(0.0), bottom: D::Points(0.0) };
+        self.build_toolbar_layout();
 
-        nwg::FlexboxLayout::builder()
-            .parent(&self.window)
-            .flex_direction(FlexDirection::Row)
-            .padding(no_spacing)
-            .child(&self.nav_frame)
-            .child_size(Size { width: D::Percent(NAV_WIDTH_PERCENT), height: D::Auto })
-            .child_margin(no_spacing)
-            .child(&self.context_frame)
-            .child_size(Size { width: D::Percent(CONTEXT_WIDTH_PERCENT), height: D::Auto })
-            .child_margin(no_spacing)
-            .build_partial(&self.body_layout)
-            .expect("Failed to build the nav/context layout");
-
-        nwg::FlexboxLayout::builder()
-            .parent(&self.window)
-            .flex_direction(FlexDirection::Column)
-            .padding(no_spacing)
-            .child(&self.project_info_frame)
-            .child_size(Size { width: D::Auto, height: D::Points(PROJECT_INFO_HEIGHT) })
-            .child_margin(no_spacing)
-            .child_layout(&self.body_layout)
-            .child_size(Size { width: D::Auto, height: D::Auto })
-            .child_margin(no_spacing)
-            .child_flex_grow(1.0)
-            .build(&self.root_layout)
-            .expect("Failed to build the root layout");
-
-        let row_margin = Rect { start: D::Points(0.0), end: D::Points(8.0), top: D::Points(0.0), bottom: D::Points(0.0) };
-        nwg::FlexboxLayout::builder()
-            .parent(&self.top_block_frame)
-            .flex_direction(FlexDirection::Row)
-            .justify_content(JustifyContent::FlexStart)
-            .align_items(AlignItems::FlexStart)
-            .child(&self.source_dir_label)
-            .child_size(Size { width: D::Points(PROJECT_INFO_LABEL_WIDTH), height: D::Points(SOURCE_DIR_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.source_dir_input)
-            .child_size(Size { width: D::Points(SOURCE_DIR_INPUT_WIDTH), height: D::Points(SOURCE_DIR_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.source_dir_browse)
-            .child_size(Size { width: D::Points(SOURCE_DIR_BROWSE_WIDTH), height: D::Points(SOURCE_DIR_ROW_HEIGHT) })
-            .build_partial(&self.source_dir_layout)
-            .expect("Failed to build the Source Directory row layout");
-
-        nwg::FlexboxLayout::builder()
-            .parent(&self.top_block_frame)
-            .flex_direction(FlexDirection::Row)
-            .justify_content(JustifyContent::FlexStart)
-            .align_items(AlignItems::FlexStart)
-            .child(&self.file_types_label)
-            .child_size(Size { width: D::Points(PROJECT_INFO_LABEL_WIDTH), height: D::Points(FILE_TYPES_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.file_type_jpg)
-            .child_size(Size { width: D::Points(FILE_TYPE_CHECKBOX_WIDTH), height: D::Points(FILE_TYPES_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.file_type_cr2)
-            .child_size(Size { width: D::Points(FILE_TYPE_CHECKBOX_WIDTH), height: D::Points(FILE_TYPES_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.file_type_gif)
-            .child_size(Size { width: D::Points(FILE_TYPE_CHECKBOX_WIDTH), height: D::Points(FILE_TYPES_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.link_raw_images_checkbox)
-            .child_size(Size { width: D::Points(LINK_RAW_CHECKBOX_WIDTH), height: D::Points(FILE_TYPES_ROW_HEIGHT) })
-            .build_partial(&self.file_types_layout)
-            .expect("Failed to build the File Types row layout");
-
-        nwg::FlexboxLayout::builder()
-            .parent(&self.top_block_frame)
-            .flex_direction(FlexDirection::Row)
-            .justify_content(JustifyContent::FlexStart)
-            .align_items(AlignItems::FlexStart)
-            .child(&self.event_thresholds_label)
-            .child_size(Size { width: D::Points(PROJECT_INFO_LABEL_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.burst_gap_input)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_INPUT_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child(&self.burst_gap_unit_label)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_UNIT_LABEL_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.session_gap_input)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_INPUT_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child(&self.session_gap_unit_label)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_UNIT_LABEL_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.multi_hour_gap_input)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_INPUT_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child(&self.multi_hour_gap_unit_label)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_UNIT_LABEL_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .build_partial(&self.event_thresholds_layout)
-            .expect("Failed to build the Event Gaps row layout");
-
-        nwg::FlexboxLayout::builder()
-            .parent(&self.top_block_frame)
-            .flex_direction(FlexDirection::Row)
-            .justify_content(JustifyContent::FlexStart)
-            .align_items(AlignItems::FlexStart)
-            .child(&self.event_distances_label)
-            .child_size(Size { width: D::Points(PROJECT_INFO_LABEL_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.session_distance_input)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_INPUT_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child(&self.session_distance_unit_label)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_UNIT_LABEL_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child_margin(row_margin)
-            .child(&self.multi_hour_distance_input)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_INPUT_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child(&self.multi_hour_distance_unit_label)
-            .child_size(Size { width: D::Points(EVENT_THRESHOLD_UNIT_LABEL_WIDTH), height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .build_partial(&self.event_distances_layout)
-            .expect("Failed to build the Event Distance row layout");
-
-        // Progress bar above each button, both columns pinned to the bottom-right corner
-        // of Project Information via `justify_content`/`align_items: FlexEnd`.
-        let scan_area_margin = Rect { start: D::Points(0.0), end: D::Points(0.0), top: D::Points(0.0), bottom: D::Points(SCAN_AREA_GAP) };
-        nwg::FlexboxLayout::builder()
-            .parent(&self.scan_area_frame)
-            .flex_direction(FlexDirection::Column)
-            .justify_content(JustifyContent::FlexEnd)
-            .align_items(AlignItems::FlexEnd)
-            .child(&self.scan_progress)
-            .child_size(Size { width: D::Points(SCAN_BUTTON_WIDTH), height: D::Points(SCAN_PROGRESS_HEIGHT) })
-            .child_margin(scan_area_margin)
-            .child(&self.scan_button)
-            .child_size(Size { width: D::Points(SCAN_BUTTON_WIDTH), height: D::Points(SCAN_BUTTON_HEIGHT) })
-            .build_partial(&self.scan_column_layout)
-            .expect("Failed to build the Scan Directory column layout");
-
-        nwg::FlexboxLayout::builder()
-            .parent(&self.scan_area_frame)
-            .flex_direction(FlexDirection::Column)
-            .justify_content(JustifyContent::FlexEnd)
-            .align_items(AlignItems::FlexEnd)
-            .child(&self.metadata_progress)
-            .child_size(Size { width: D::Points(METADATA_BUTTON_WIDTH), height: D::Points(SCAN_PROGRESS_HEIGHT) })
-            .child_margin(scan_area_margin)
-            .child(&self.metadata_button)
-            .child_size(Size { width: D::Points(METADATA_BUTTON_WIDTH), height: D::Points(SCAN_BUTTON_HEIGHT) })
-            .build_partial(&self.metadata_column_layout)
-            .expect("Failed to build the Generate MetaData column layout");
-
-        // No progress bar of its own (runs synchronously) — bottom-aligns with the other
-        // two columns via `scan_area_layout`'s `align_items: FlexEnd` below. The explicit
-        // `child_margin(no_spacing)` is required even though it's a no-op margin: without any
-        // `.padding`/`.child_margin` call in this chain, `FlexboxLayoutBuilder`'s default 5pt
-        // `auto_spacing` stays active and silently insets `events_button`, breaking alignment
-        // with `scan_button`/`metadata_button` (whose columns cancel it via the margin call
-        // between their progress bar and button).
-        nwg::FlexboxLayout::builder()
-            .parent(&self.scan_area_frame)
-            .flex_direction(FlexDirection::Column)
-            .justify_content(JustifyContent::FlexEnd)
-            .align_items(AlignItems::FlexEnd)
-            .child(&self.events_button)
-            .child_size(Size { width: D::Points(EVENTS_BUTTON_WIDTH), height: D::Points(SCAN_BUTTON_HEIGHT) })
-            .child_margin(no_spacing)
-            .build_partial(&self.events_column_layout)
-            .expect("Failed to build the Generate Events column layout");
-
-        // Same "no progress bar, explicit no-op margin" reasoning as `events_column_layout`.
-        nwg::FlexboxLayout::builder()
-            .parent(&self.scan_area_frame)
-            .flex_direction(FlexDirection::Column)
-            .justify_content(JustifyContent::FlexEnd)
-            .align_items(AlignItems::FlexEnd)
-            .child(&self.time_correction_button)
-            .child_size(Size { width: D::Points(TIME_CORRECTION_BUTTON_WIDTH), height: D::Points(SCAN_BUTTON_HEIGHT) })
-            .child_margin(no_spacing)
-            .build_partial(&self.time_correction_column_layout)
-            .expect("Failed to build the Set Time Correction column layout");
-
-        // Terminal layout for `scan_area_frame` — one `child_layout` level nesting
-        // `scan_column_layout`/`metadata_column_layout`/`events_column_layout`/
-        // `time_correction_column_layout`, same depth as the proven `nav_layout` pattern, so
-        // it reliably fills and right/bottom-aligns within whatever size `scan_area_frame` is
-        // given below.
-        let scan_area_column_margin =
-            Rect { start: D::Points(0.0), end: D::Points(SCAN_AREA_COLUMN_GAP), top: D::Points(0.0), bottom: D::Points(0.0) };
-        nwg::FlexboxLayout::builder()
-            .parent(&self.scan_area_frame)
-            .flex_direction(FlexDirection::Row)
-            .justify_content(JustifyContent::FlexEnd)
-            .align_items(AlignItems::FlexEnd)
-            .child_layout(&self.scan_column_layout)
-            .child_size(Size { width: D::Points(SCAN_BUTTON_WIDTH), height: D::Auto })
-            .child_margin(scan_area_column_margin)
-            .child_layout(&self.metadata_column_layout)
-            .child_size(Size { width: D::Points(METADATA_BUTTON_WIDTH), height: D::Auto })
-            .child_margin(scan_area_column_margin)
-            .child_layout(&self.events_column_layout)
-            .child_size(Size { width: D::Points(EVENTS_BUTTON_WIDTH), height: D::Auto })
-            .child_margin(scan_area_column_margin)
-            .child_layout(&self.time_correction_column_layout)
-            .child_size(Size { width: D::Points(TIME_CORRECTION_BUTTON_WIDTH), height: D::Auto })
-            .build(&self.scan_area_layout)
-            .expect("Failed to build the Scan Directory area layout");
-
-        // Terminal layout for `top_block_frame` — Source Directory and File Types
-        // stay tight together as one block.
-        let rows_margin = Rect { start: D::Points(0.0), end: D::Points(0.0), top: D::Points(0.0), bottom: D::Points(PROJECT_INFO_ROW_GAP) };
-        nwg::FlexboxLayout::builder()
-            .parent(&self.top_block_frame)
-            .flex_direction(FlexDirection::Column)
-            .child_layout(&self.source_dir_layout)
-            .child_size(Size { width: D::Auto, height: D::Points(SOURCE_DIR_ROW_HEIGHT) })
-            .child_margin(rows_margin)
-            .child_layout(&self.file_types_layout)
-            .child_size(Size { width: D::Auto, height: D::Points(FILE_TYPES_ROW_HEIGHT) })
-            .child_margin(rows_margin)
-            .child_layout(&self.event_thresholds_layout)
-            .child_size(Size { width: D::Auto, height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .child_margin(rows_margin)
-            .child_layout(&self.event_distances_layout)
-            .child_size(Size { width: D::Auto, height: D::Points(EVENT_THRESHOLDS_ROW_HEIGHT) })
-            .build(&self.top_block_layout)
-            .expect("Failed to build the Project Information top block layout");
-
-        // `top_block_frame` and `scan_area_frame` are real windows (not nested `FlexboxLayout`s),
-        // so `justify_content: SpaceBetween` reliably pins the first to the top and the second to
-        // the bottom-right of Project Information.
-        nwg::FlexboxLayout::builder()
-            .parent(&self.project_info_frame)
-            .flex_direction(FlexDirection::Column)
-            .justify_content(JustifyContent::SpaceBetween)
-            .padding(Rect { start: D::Points(12.0), end: D::Points(12.0), top: D::Points(12.0), bottom: D::Points(12.0) })
-            .child(&self.top_block_frame)
-            .child_size(Size { width: D::Percent(1.0), height: D::Points(TOP_BLOCK_HEIGHT) })
-            .child(&self.scan_area_frame)
-            .child_size(Size { width: D::Percent(1.0), height: D::Points(SCAN_AREA_HEIGHT) })
-            .build(&self.project_info_layout)
-            .expect("Failed to build the Project Information column layout");
-
-        // Directory tree fills the entire Left Navigation panel.
         nwg::FlexboxLayout::builder()
             .parent(&self.nav_frame)
-            .padding(Rect { start: D::Points(8.0), end: D::Points(8.0), top: D::Points(8.0), bottom: D::Points(8.0) })
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(PANE_PADDING))
+            .child(&self.library_header)
+            .child_size(full_row(PANE_HEADER_HEIGHT))
+            .child_margin(below(2.0))
             .child(&self.nav_tree)
-            .child_size(Size { width: D::Percent(1.0), height: D::Percent(1.0) })
+            .child_size(Size { width: D::Percent(1.0), height: D::Auto })
+            .child_flex_grow(1.0)
             .build(&self.nav_layout)
-            .expect("Failed to build the Left Navigation layout");
+            .expect("Failed to build the Library pane layout");
 
-        // The tab strip fills the entire Context Window.
         nwg::FlexboxLayout::builder()
             .parent(&self.context_frame)
-            .padding(Rect { start: D::Points(8.0), end: D::Points(8.0), top: D::Points(8.0), bottom: D::Points(8.0) })
+            .padding(uniform(PANE_PADDING))
             .child(&self.context_tabs_container)
             .child_size(Size { width: D::Percent(1.0), height: D::Percent(1.0) })
             .build(&self.context_layout)
             .expect("Failed to build the Context Window layout");
+
+        nwg::FlexboxLayout::builder()
+            .parent(&self.properties_frame)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(PANE_PADDING))
+            .child(&self.properties_header)
+            .child_size(full_row(PANE_HEADER_HEIGHT))
+            .child_margin(below(2.0))
+            .child(&self.properties_title)
+            .child_size(full_row(PANE_TITLE_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.properties_body_frame)
+            .child_size(Size { width: D::Percent(1.0), height: D::Auto })
+            .child_flex_grow(1.0)
+            .build(&self.properties_layout)
+            .expect("Failed to build the Properties pane layout");
+
+        self.build_project_page_layout();
+        self.build_directory_page_layout();
+        self.build_event_page_layout();
+        self.build_collection_page_layout();
+        self.build_summary_page_layouts();
+
+        self.rebuild_body_layout();
+        self.rebuild_root_layout();
+        self.show_properties_page(PropertiesPage::Project);
     }
+
+    /// The toolbar: New/Open/Save, a wider gap, the four project workflow commands, then a
+    /// flex-growing spacer pushing the two marquee progress bars to the right end.
+    fn build_toolbar_layout(&self) {
+        let small = fixed(TOOLBAR_SMALL_BUTTON_WIDTH, TOOLBAR_BUTTON_HEIGHT);
+        let large = fixed(TOOLBAR_LARGE_BUTTON_WIDTH, TOOLBAR_BUTTON_HEIGHT);
+        let progress = fixed(TOOLBAR_PROGRESS_WIDTH, TOOLBAR_PROGRESS_HEIGHT);
+        nwg::FlexboxLayout::builder()
+            .parent(&self.toolbar_frame)
+            .flex_direction(FlexDirection::Row)
+            .align_items(AlignItems::Center)
+            .padding(Rect { start: D::Points(6.0), end: D::Points(6.0), top: D::Points(0.0), bottom: D::Points(0.0) })
+            .child(&self.toolbar_new)
+            .child_size(small)
+            .child_margin(after(TOOLBAR_BUTTON_GAP))
+            .child(&self.toolbar_open)
+            .child_size(small)
+            .child_margin(after(TOOLBAR_BUTTON_GAP))
+            .child(&self.toolbar_save)
+            .child_size(small)
+            .child_margin(after(TOOLBAR_GROUP_GAP))
+            .child(&self.scan_button)
+            .child_size(large)
+            .child_margin(after(TOOLBAR_BUTTON_GAP))
+            .child(&self.metadata_button)
+            .child_size(large)
+            .child_margin(after(TOOLBAR_BUTTON_GAP))
+            .child(&self.events_button)
+            .child_size(large)
+            .child_margin(after(TOOLBAR_BUTTON_GAP))
+            .child(&self.time_correction_button)
+            .child_size(large)
+            .child_margin(after(TOOLBAR_BUTTON_GAP))
+            .child(&self.toolbar_spacer)
+            .child_size(Size { width: D::Auto, height: D::Points(TOOLBAR_BUTTON_HEIGHT) })
+            .child_flex_grow(1.0)
+            .child(&self.scan_progress)
+            .child_size(progress)
+            .child_margin(after(TOOLBAR_BUTTON_GAP))
+            .child(&self.metadata_progress)
+            .child_size(progress)
+            .build(&self.toolbar_layout)
+            .expect("Failed to build the toolbar layout");
+    }
+
+    /// The window's outermost column: toolbar, then the body filling the rest. The status bar
+    /// positions itself along the bottom edge (Win32's status bar does that on every parent
+    /// resize), so this only reserves its height as bottom padding while it's shown. Rebuilt
+    /// by View > Status Bar.
+    fn rebuild_root_layout(&self) {
+        let status_height = status_bar_height(&self.status_bar);
+        nwg::FlexboxLayout::builder()
+            .parent(&self.window)
+            .flex_direction(FlexDirection::Column)
+            .padding(Rect { start: D::Points(0.0), end: D::Points(0.0), top: D::Points(0.0), bottom: D::Points(status_height) })
+            .child(&self.toolbar_frame)
+            .child_size(Size { width: D::Percent(1.0), height: D::Points(TOOLBAR_HEIGHT) })
+            .child(&self.body_frame)
+            .child_size(Size { width: D::Percent(1.0), height: D::Auto })
+            .child_flex_grow(1.0)
+            .build(&self.root_layout)
+            .expect("Failed to build the root layout");
+    }
+
+    /// The body row: Library pane, content area (flex-growing), Properties pane — each side
+    /// pane only while its View menu toggle is checked. A hidden pane is left out of the layout
+    /// entirely (and its frame hidden), so the content area takes its width.
+    fn rebuild_body_layout(&self) {
+        let show_library = self.view_library_pane.checked();
+        let show_properties = self.view_properties_pane.checked();
+        self.nav_frame.set_visible(show_library);
+        self.properties_frame.set_visible(show_properties);
+
+        let mut builder = nwg::FlexboxLayout::builder()
+            .parent(&self.body_frame)
+            .flex_direction(FlexDirection::Row)
+            .padding(uniform(0.0));
+        if show_library {
+            builder = builder
+                .child(&self.nav_frame)
+                .child_size(Size { width: D::Percent(NAV_WIDTH_PERCENT), height: D::Auto })
+                .child_flex_shrink(0.0);
+        }
+        builder = builder
+            .child(&self.context_frame)
+            .child_size(Size { width: D::Auto, height: D::Auto })
+            .child_flex_grow(1.0);
+        if show_properties {
+            builder = builder
+                .child(&self.properties_frame)
+                .child_size(Size { width: D::Points(PROPERTIES_WIDTH), height: D::Auto })
+                .child_flex_shrink(0.0);
+        }
+        builder.build(&self.body_layout).expect("Failed to build the body layout");
+    }
+
+    /// The Project page: the Source Directory, File Types, Link RAW+JPG, and Event Gaps/Event
+    /// Distance settings, stacked vertically as caption-over-control rows to fit the pane's
+    /// narrow width.
+    fn build_project_page_layout(&self) {
+        nwg::FlexboxLayout::builder()
+            .parent(&self.project_page)
+            .flex_direction(FlexDirection::Row)
+            .padding(uniform(0.0))
+            .child(&self.source_dir_input)
+            .child_size(Size { width: D::Auto, height: D::Points(ROW_HEIGHT) })
+            .child_flex_grow(1.0)
+            .child_margin(after(ROW_GAP))
+            .child(&self.source_dir_browse)
+            .child_size(fixed(BROWSE_BUTTON_WIDTH, ROW_HEIGHT))
+            .child_flex_shrink(0.0)
+            .build_partial(&self.source_dir_row_layout)
+            .expect("Failed to build the Source Directory row layout");
+
+        let checkbox = fixed(FILE_TYPE_CHECKBOX_WIDTH, ROW_HEIGHT);
+        nwg::FlexboxLayout::builder()
+            .parent(&self.project_page)
+            .flex_direction(FlexDirection::Row)
+            .padding(uniform(0.0))
+            .child(&self.file_type_jpg)
+            .child_size(checkbox)
+            .child_margin(after(ROW_GAP))
+            .child(&self.file_type_cr2)
+            .child_size(checkbox)
+            .child_margin(after(ROW_GAP))
+            .child(&self.file_type_gif)
+            .child_size(checkbox)
+            .build_partial(&self.file_types_row_layout)
+            .expect("Failed to build the File Types row layout");
+
+        let input = fixed(EVENT_THRESHOLD_INPUT_WIDTH, ROW_HEIGHT);
+        let unit = fixed(EVENT_THRESHOLD_UNIT_LABEL_WIDTH, ROW_HEIGHT);
+        let unit_margin = Rect { start: D::Points(4.0), end: D::Points(ROW_GAP), top: D::Points(0.0), bottom: D::Points(0.0) };
+        nwg::FlexboxLayout::builder()
+            .parent(&self.project_page)
+            .flex_direction(FlexDirection::Row)
+            .padding(uniform(0.0))
+            .child(&self.burst_gap_input)
+            .child_size(input)
+            .child(&self.burst_gap_unit_label)
+            .child_size(unit)
+            .child_margin(unit_margin)
+            .child(&self.session_gap_input)
+            .child_size(input)
+            .child(&self.session_gap_unit_label)
+            .child_size(unit)
+            .child_margin(unit_margin)
+            .child(&self.multi_hour_gap_input)
+            .child_size(input)
+            .child(&self.multi_hour_gap_unit_label)
+            .child_size(unit)
+            .child_margin(unit_margin)
+            .build_partial(&self.event_gaps_row_layout)
+            .expect("Failed to build the Event Gaps row layout");
+
+        nwg::FlexboxLayout::builder()
+            .parent(&self.project_page)
+            .flex_direction(FlexDirection::Row)
+            .padding(uniform(0.0))
+            .child(&self.session_distance_input)
+            .child_size(input)
+            .child(&self.session_distance_unit_label)
+            .child_size(unit)
+            .child_margin(unit_margin)
+            .child(&self.multi_hour_distance_input)
+            .child_size(input)
+            .child(&self.multi_hour_distance_unit_label)
+            .child_size(unit)
+            .child_margin(unit_margin)
+            .build_partial(&self.event_distances_row_layout)
+            .expect("Failed to build the Event Distance row layout");
+
+        nwg::FlexboxLayout::builder()
+            .parent(&self.project_page)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(0.0))
+            .child(&self.source_dir_label)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child_layout(&self.source_dir_row_layout)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP * 2.0))
+            .child(&self.file_types_label)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child_layout(&self.file_types_row_layout)
+            .child_size(full_row(ROW_HEIGHT))
+            .child(&self.link_raw_images_checkbox)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP * 2.0))
+            .child(&self.event_thresholds_label)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child_layout(&self.event_gaps_row_layout)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.event_distances_label)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child_layout(&self.event_distances_row_layout)
+            .child_size(full_row(ROW_HEIGHT))
+            .build(&self.project_page_layout)
+            .expect("Failed to build the Project page layout");
+    }
+
+    /// The Directory page: counts, then one full-width button per action — the same three
+    /// actions as the tree's right-click menu.
+    fn build_directory_page_layout(&self) {
+        nwg::FlexboxLayout::builder()
+            .parent(&self.directory_page)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(0.0))
+            .child(&self.directory_details)
+            .child_size(full_row(DETAILS_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.directory_image_list_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.directory_view_images_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.directory_explorer_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .build(&self.directory_page_layout)
+            .expect("Failed to build the Directory page layout");
+    }
+
+    /// The Event page: editable Title and Notes, read-only details, View Images, and a
+    /// Previous/Next row splitting the width evenly.
+    fn build_event_page_layout(&self) {
+        nwg::FlexboxLayout::builder()
+            .parent(&self.event_page)
+            .flex_direction(FlexDirection::Row)
+            .padding(uniform(0.0))
+            .child(&self.event_previous_button)
+            .child_size(Size { width: D::Points(EVENT_NAV_BUTTON_WIDTH), height: D::Points(ROW_HEIGHT) })
+            .child_flex_grow(1.0)
+            .child_margin(after(ROW_GAP))
+            .child(&self.event_next_button)
+            .child_size(Size { width: D::Points(EVENT_NAV_BUTTON_WIDTH), height: D::Points(ROW_HEIGHT) })
+            .child_flex_grow(1.0)
+            .build_partial(&self.event_nav_row_layout)
+            .expect("Failed to build the Event page's Previous/Next row layout");
+
+        nwg::FlexboxLayout::builder()
+            .parent(&self.event_page)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(0.0))
+            .child(&self.event_title_label)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child(&self.event_title_input)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.event_notes_label)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child(&self.event_notes_input)
+            .child_size(full_row(NOTES_HEIGHT))
+            .child_margin(below(ROW_GAP * 2.0))
+            .child(&self.event_details)
+            .child_size(full_row(CAPTION_HEIGHT * 3.0))
+            .child_margin(below(ROW_GAP))
+            .child(&self.event_view_images_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child_layout(&self.event_nav_row_layout)
+            .child_size(full_row(ROW_HEIGHT))
+            .build(&self.event_page_layout)
+            .expect("Failed to build the Event page layout");
+    }
+
+    /// The Collection page: details, then View/Edit/Export/Delete — the tree's right-click
+    /// menu actions, as buttons.
+    fn build_collection_page_layout(&self) {
+        nwg::FlexboxLayout::builder()
+            .parent(&self.collection_page)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(0.0))
+            .child(&self.collection_details)
+            .child_size(full_row(DETAILS_HEIGHT + CAPTION_HEIGHT * 2.0))
+            .child_margin(below(ROW_GAP))
+            .child(&self.collection_view_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.collection_edit_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.collection_export_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.collection_delete_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .build(&self.collection_page_layout)
+            .expect("Failed to build the Collection page layout");
+    }
+
+    /// The Events and Collections summary pages: a short summary plus the one command that
+    /// creates more of them.
+    fn build_summary_page_layouts(&self) {
+        nwg::FlexboxLayout::builder()
+            .parent(&self.events_page)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(0.0))
+            .child(&self.events_summary)
+            .child_size(full_row(DETAILS_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.events_page_generate_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .build(&self.events_page_layout)
+            .expect("Failed to build the Events page layout");
+
+        nwg::FlexboxLayout::builder()
+            .parent(&self.collections_page)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(0.0))
+            .child(&self.collections_summary)
+            .child_size(full_row(DETAILS_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.collections_page_add_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .build(&self.collections_page_layout)
+            .expect("Failed to build the Collections page layout");
+    }
+
+    /// The frame holding one Properties page.
+    fn page_frame(&self, page: PropertiesPage) -> &nwg::Frame {
+        match page {
+            PropertiesPage::Project => &self.project_page,
+            PropertiesPage::Directory => &self.directory_page,
+            PropertiesPage::Event => &self.event_page,
+            PropertiesPage::Collection => &self.collection_page,
+            PropertiesPage::EventsSummary => &self.events_page,
+            PropertiesPage::CollectionsSummary => &self.collections_page,
+        }
+    }
+
+    /// Shows exactly one Properties page: every other page's frame is hidden, and the body
+    /// frame's layout is rebuilt around just this one so it fills the pane.
+    fn show_properties_page(&self, page: PropertiesPage) {
+        for other in PropertiesPage::ALL {
+            if other != page {
+                self.page_frame(other).set_visible(false);
+            }
+        }
+        let frame = self.page_frame(page);
+        nwg::FlexboxLayout::builder()
+            .parent(&self.properties_body_frame)
+            .padding(uniform(0.0))
+            .child(frame)
+            .child_size(Size { width: D::Percent(1.0), height: D::Percent(1.0) })
+            .build(&self.properties_body_layout)
+            .expect("Failed to build the Properties page layout");
+        frame.set_visible(true);
+    }
+
+    /// View > Library Pane: shows/hides the left pane, giving the content area its width.
+    fn toggle_library_pane(&self) {
+        self.view_library_pane.set_checked(!self.view_library_pane.checked());
+        self.rebuild_body_layout();
+    }
+
+    /// View > Properties Pane: shows/hides the right pane, giving the content area its width.
+    fn toggle_properties_pane(&self) {
+        self.view_properties_pane.set_checked(!self.view_properties_pane.checked());
+        self.rebuild_body_layout();
+    }
+
+    /// View > Status Bar: shows/hides the status bar and reclaims its height for the body.
+    fn toggle_status_bar(&self) {
+        let show = !self.view_status_bar.checked();
+        self.view_status_bar.set_checked(show);
+        set_status_bar_visible(&self.status_bar, show);
+        self.rebuild_root_layout();
+    }
+
 
     fn exit(&self) {
         nwg::stop_thread_dispatch();
@@ -918,7 +1330,8 @@ impl App {
         self.set_file_type_checkboxes(&FileExtensions::default());
         self.set_link_raw_images_checkbox(false);
         self.set_event_threshold_inputs(&EventThresholds::default());
-        self.nav_tree.clear();
+        *self.selected_node.borrow_mut() = SelectedNode::Project;
+        self.refresh_nav_tree();
         self.refresh_metadata_button_enabled();
         self.refresh_metadata_button_label();
         self.refresh_events_button_enabled();
@@ -953,6 +1366,8 @@ impl App {
                 self.remember_recent_path(path.clone());
 
                 *self.db.borrow_mut() = None;
+                *self.selected_node.borrow_mut() = SelectedNode::Project;
+                self.refresh_nav_tree();
                 if let Some(relative) = database_path {
                     let absolute = path.parent().map(|parent| parent.join(&relative)).unwrap_or(relative);
                     self.start_db_open(absolute);
@@ -1013,113 +1428,326 @@ impl App {
         }
     }
 
-    /// Rebuilds `nav_tree` from the database's current `directories`/`images` rows:
-    /// one root node per top-level directory, sorted, each with a count child per
-    /// currently-enabled File Type (a disabled type gets no node at all). Called
-    /// whenever the database or the File Types selection changes under the tree —
-    /// after a project load, after a scan, and after a File Types checkbox toggle —
-    /// so the tree never drifts from what's stored or selected.
+    /// Rebuilds `nav_tree`: a single Project root (named after the project file, present even
+    /// before the first save so the Project settings page is always reachable), holding one node
+    /// per top-level directory (sorted, labeled with its photo count, each with a count child per
+    /// currently-enabled File Type — a disabled type gets no node at all), then the Events and
+    /// Collections roots. Every node gets its stock icon (`nav_tree::node_icon`). Called whenever
+    /// the database or the File Types selection changes under the tree — after a project load,
+    /// after a scan, and after a File Types checkbox toggle — so the tree never drifts from
+    /// what's stored or selected. The previous selection is restored afterwards
+    /// (`reselect_tree_node`), falling back to the Project root if that node no longer exists.
     fn refresh_nav_tree(&self) {
+        self.rebuilding_tree.set(true);
         self.nav_tree.clear();
+        self.event_tree_items.borrow_mut().clear();
+        self.event_order.borrow_mut().clear();
+        self.collection_tree_items.borrow_mut().clear();
+        self.directory_tree_items.borrow_mut().clear();
+        *self.events_root_item.borrow_mut() = None;
+        *self.collections_root_item.borrow_mut() = None;
 
+        let project_name = self.current_project_path.borrow().as_ref().and_then(|p| project::project_name_from_path(p));
+        let root = self.insert_tree_node(&nav_tree::project_label(project_name.as_deref()), None, nwg::TreeInsert::Last, collection_tree::PROJECT_PARAM);
+
+        self.populate_nav_tree(&root);
+        self.nav_tree.set_expand_state(&root, nwg::ExpandState::Expand);
+        *self.project_tree_item.borrow_mut() = Some(root);
+        self.rebuilding_tree.set(false);
+
+        let previous = self.selected_node.borrow().clone();
+        self.reselect_tree_node(&previous);
+        self.refresh_status_bar();
+    }
+
+    /// Inserts one tree node carrying `param` as its `lParam`, with the icon its kind calls for.
+    fn insert_tree_node(&self, label: &str, parent: Option<&nwg::TreeItem>, position: nwg::TreeInsert, param: isize) -> nwg::TreeItem {
+        let item = self.nav_tree.insert_item_with_param(label, parent, position, param);
+        let parent_param = parent.and_then(|p| self.nav_tree.item_param(p));
+        tree_icons::set(&self.nav_tree, &item, nav_tree::node_icon(collection_tree::classify(param, parent_param)));
+        item
+    }
+
+    /// Fills the Project root with the database's directories, events and collections. Does
+    /// nothing before a database exists (a new, never-saved project), leaving just the root.
+    fn populate_nav_tree(&self, root: &nwg::TreeItem) {
         let db = self.db.borrow();
         let Some(db) = db.as_ref() else { return };
         let (Ok(dirs), Ok(counts)) = (db.list_directories(), db.directory_type_counts()) else { return };
         let extensions = self.project.borrow().file_extensions.clone();
 
         for node in nav_tree::build(&dirs, &counts, &extensions) {
-            let dir_item = self.nav_tree.insert_item(&node.dir_name, None, nwg::TreeInsert::Sort);
+            let dir_item = self.insert_tree_node(&nav_tree::directory_label(&node), Some(root), nwg::TreeInsert::Sort, 0);
             for (ext, count) in &node.type_counts {
-                self.nav_tree.insert_item(&format!("{ext} ({count})"), Some(&dir_item), nwg::TreeInsert::Last);
+                self.insert_tree_node(&format!("{ext} ({count})"), Some(&dir_item), nwg::TreeInsert::Last, 0);
             }
-            // Expanded by default so the type counts are visible without an extra click —
-            // that's the whole point of putting them in the tree.
-            self.nav_tree.set_expand_state(&dir_item, nwg::ExpandState::Expand);
+            self.directory_tree_items.borrow_mut().insert(node.dir_name.clone(), nwg::TreeItem { handle: dir_item.handle });
         }
 
         // `TreeInsert::Last` (not `Sort`, unlike the directories above) so this always ends
         // up after every directory node regardless of directory names — always present, even
         // before Generate Events has ever run, in which case it simply gets no children.
-        self.event_tree_items.borrow_mut().clear();
-        self.event_order.borrow_mut().clear();
-        let events_root = self.nav_tree.insert_item("Events", None, nwg::TreeInsert::Last);
+        let events_root = self.insert_tree_node("Events", Some(root), nwg::TreeInsert::Last, collection_tree::EVENTS_ROOT_PARAM);
         for type_node in event_tree::build(&db.list_events().unwrap_or_default()) {
-            let type_item = self.nav_tree.insert_item(&type_node.label, Some(&events_root), nwg::TreeInsert::Last);
+            let type_item =
+                self.insert_tree_node(&type_node.label, Some(&events_root), nwg::TreeInsert::Last, collection_tree::EVENT_TYPE_PARAM);
             let mut ids = Vec::with_capacity(type_node.events.len());
             for leaf in &type_node.events {
-                // The event id rides on the node as its `lParam` (`item_param` reads it
-                // back in `nav_tree_click`) instead of being parsed out of the label the
-                // way File Type nodes' extension is — the label here is the event's own
+                // The event id rides on the node as its `lParam` (see `collection_tree::classify`)
+                // instead of being parsed out of the label — the label here is the event's own
                 // editable title, not a fixed, parseable format.
-                let item = self.nav_tree.insert_item_with_param(&leaf.title, Some(&type_item), nwg::TreeInsert::Last, leaf.id as isize);
+                let item = self.insert_tree_node(&leaf.title, Some(&type_item), nwg::TreeInsert::Last, leaf.id as isize);
                 self.event_tree_items.borrow_mut().insert(leaf.id, item);
                 ids.push(leaf.id);
             }
             self.event_order.borrow_mut().insert(type_node.event_type, ids);
         }
         // The root is expanded so its type nodes are visible without an extra click; a type
-        // node itself starts collapsed (unlike a directory node) since it can hold many events.
+        // node itself starts collapsed since it can hold many events.
         self.nav_tree.set_expand_state(&events_root, nwg::ExpandState::Expand);
+        *self.events_root_item.borrow_mut() = Some(events_root);
 
-        // A fixed "Collections" root, always present (even before any user-created collection
-        // exists) — same shape as the Events root above, but flat (no per-type grouping) and
-        // already id-ascending from `list_collections`. Each leaf's id rides as the *negative*
-        // of its `lParam` (`collection_tree::encode_collection_param`) so it can never be
-        // confused with an event leaf's positive id by `nav_tree_click`/`nav_tree_right_click`.
-        self.collection_tree_items.borrow_mut().clear();
-        let collections_root = self.nav_tree.insert_item("Collections", None, nwg::TreeInsert::Last);
+        // A fixed "Collections" root (the project's albums), always present — flat and already
+        // id-ascending from `list_collections`, each leaf labeled with its photo count and
+        // shortcut key. Each leaf's id rides as the *negative* of its `lParam`
+        // (`collection_tree::encode_collection_param`), so it can never be confused with an
+        // event leaf's positive id.
+        let collections_root =
+            self.insert_tree_node("Collections", Some(root), nwg::TreeInsert::Last, collection_tree::COLLECTIONS_ROOT_PARAM);
         for collection in db.list_collections().unwrap_or_default() {
+            let count = db.collection_image_count(collection.id).unwrap_or(0);
+            let label = nav_tree::collection_label(&collection.name, count, &collection.shortcut);
             let param = collection_tree::encode_collection_param(collection.id);
-            let item = self.nav_tree.insert_item_with_param(&collection.name, Some(&collections_root), nwg::TreeInsert::Last, param);
+            let item = self.insert_tree_node(&label, Some(&collections_root), nwg::TreeInsert::Last, param);
             self.collection_tree_items.borrow_mut().insert(collection.id, item);
         }
         self.nav_tree.set_expand_state(&collections_root, nwg::ExpandState::Expand);
+        *self.collections_root_item.borrow_mut() = Some(collections_root);
+    }
+
+    /// Selects the tree node matching `node` (which fires `nav_tree_selection_changed`, filling
+    /// the Properties pane), or the Project root when that node no longer exists — e.g. a
+    /// deleted collection, or an event merged away by Generate Events.
+    fn reselect_tree_node(&self, node: &SelectedNode) {
+        let handle = match node {
+            SelectedNode::Project => None,
+            SelectedNode::Directory { dir_name, .. } => self.directory_tree_items.borrow().get(dir_name).map(|i| i.handle),
+            SelectedNode::Event(id) => self.event_tree_items.borrow().get(id).map(|i| i.handle),
+            SelectedNode::Collection(id) => self.collection_tree_items.borrow().get(id).map(|i| i.handle),
+            SelectedNode::EventsRoot => self.events_root_item.borrow().as_ref().map(|i| i.handle),
+            SelectedNode::CollectionsRoot => self.collections_root_item.borrow().as_ref().map(|i| i.handle),
+        };
+        let handle = handle.or_else(|| self.project_tree_item.borrow().as_ref().map(|i| i.handle));
+        if let Some(handle) = handle {
+            select_tree_item(&self.nav_tree, handle);
+        }
+        // `select_item` on the node that's already selected fires no change notification, so
+        // re-apply explicitly to refresh the pane's contents after a rebuild either way.
+        self.apply_tree_selection();
+    }
+
+    /// What kind of node `item` is (see `collection_tree::classify`).
+    fn tree_node_kind(&self, item: &nwg::TreeItem) -> TreeNodeKind {
+        let param = self.nav_tree.item_param(item).unwrap_or(0);
+        let parent_param = self.nav_tree.parent(item).and_then(|parent| self.nav_tree.item_param(&parent));
+        collection_tree::classify(param, parent_param)
+    }
+
+    /// The directory a directory node or File Type leaf belongs to, plus the leaf's extension
+    /// (`None` for the directory node itself) — read back from the node labels.
+    fn tree_directory(&self, item: &nwg::TreeItem, kind: TreeNodeKind) -> Option<(String, Option<String>)> {
+        match kind {
+            TreeNodeKind::Directory => {
+                let label = self.nav_tree.item_text(item)?;
+                Some((nav_tree::directory_name_from_label(&label).to_string(), None))
+            }
+            TreeNodeKind::FileType => {
+                let parent = self.nav_tree.parent(item)?;
+                let dir_label = self.nav_tree.item_text(&parent)?;
+                let label = self.nav_tree.item_text(item).unwrap_or_default();
+                Some((
+                    nav_tree::directory_name_from_label(&dir_label).to_string(),
+                    nav_tree::parse_type_label(&label).map(str::to_string),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `SelectedNode` `item` represents.
+    fn selected_node_for(&self, item: &nwg::TreeItem) -> SelectedNode {
+        let kind = self.tree_node_kind(item);
+        match kind {
+            TreeNodeKind::Project => SelectedNode::Project,
+            TreeNodeKind::Directory | TreeNodeKind::FileType => match self.tree_directory(item, kind) {
+                Some((dir_name, image_type)) => SelectedNode::Directory { dir_name, image_type },
+                None => SelectedNode::Project,
+            },
+            TreeNodeKind::EventsRoot | TreeNodeKind::EventType => SelectedNode::EventsRoot,
+            TreeNodeKind::Event(id) => SelectedNode::Event(id),
+            TreeNodeKind::CollectionsRoot => SelectedNode::CollectionsRoot,
+            TreeNodeKind::Collection(id) => SelectedNode::Collection(id),
+        }
+    }
+
+    /// Fired via `OnTreeItemSelectionChanged` — by a click, by keyboard navigation in the tree,
+    /// and by `select_item` (e.g. an event tab or Previous/Next re-selecting its event). Shows
+    /// the Properties page for the newly selected node. Ignored mid-rebuild; `refresh_nav_tree`
+    /// applies the final selection itself once the tree is complete.
+    fn nav_tree_selection_changed(&self) {
+        if self.rebuilding_tree.get() {
+            return;
+        }
+        self.apply_tree_selection();
+    }
+
+    /// Reads the tree's current selection into `selected_node` and fills the Properties pane
+    /// for it — the shared body of `nav_tree_selection_changed` and `reselect_tree_node`.
+    fn apply_tree_selection(&self) {
+        let (node, page) = match self.nav_tree.selected_item() {
+            Some(item) => (self.selected_node_for(&item), properties_pane::page_for(self.tree_node_kind(&item))),
+            None => (SelectedNode::Project, PropertiesPage::Project),
+        };
+        // A directory node whose label couldn't be read back falls back to the Project node, so
+        // the page has to follow it rather than show an unfilled Directory page.
+        let page = if node == SelectedNode::Project { PropertiesPage::Project } else { page };
+        *self.selected_node.borrow_mut() = node.clone();
+
+        match &node {
+            SelectedNode::Project => self.fill_project_page(),
+            SelectedNode::Directory { dir_name, image_type } => self.fill_directory_page(dir_name, image_type.as_deref()),
+            SelectedNode::Event(id) => self.fill_event_page(*id),
+            SelectedNode::Collection(id) => self.fill_collection_page(*id),
+            SelectedNode::EventsRoot => self.fill_events_page(),
+            SelectedNode::CollectionsRoot => self.fill_collections_page(),
+        }
+        self.show_properties_page(page);
+    }
+
+    fn fill_project_page(&self) {
+        let project_name = self.current_project_path.borrow().as_ref().and_then(|p| project::project_name_from_path(p));
+        self.properties_title.set_text(&nav_tree::project_label(project_name.as_deref()));
+    }
+
+    fn fill_directory_page(&self, dir_name: &str, image_type: Option<&str>) {
+        self.properties_title.set_text(&properties_pane::directory_heading(dir_name, image_type));
+        let details = {
+            let db = self.db.borrow();
+            let counts = db.as_ref().and_then(|db| db.directory_type_counts().ok()).unwrap_or_default();
+            let dirs = vec![db::models::DirectoryRecord {
+                dir_name: dir_name.to_string(),
+                author: String::new(),
+                camera_type: String::new(),
+            }];
+            let extensions = self.project.borrow().file_extensions.clone();
+            let node = nav_tree::build(&dirs, &counts, &extensions).pop();
+            let type_counts = node.map(|n| n.type_counts).unwrap_or_default();
+            properties_pane::directory_details(&type_counts, image_type)
+        };
+        set_multiline_text(&self.directory_details, &details);
+    }
+
+    /// Fills the Event page for `event_id`. Title/Notes are set with `filling_event_page` raised
+    /// so the `OnTextInput` that `set_text` fires isn't written back as a user edit.
+    fn fill_event_page(&self, event_id: i64) {
+        let loaded = {
+            let db = self.db.borrow();
+            db.as_ref().and_then(|db| {
+                let event = db.get_event(event_id).ok().flatten()?;
+                Some((event, db.event_images(event_id).unwrap_or_default()))
+            })
+        };
+        let Some((event, images)) = loaded else { return };
+
+        self.properties_title.set_text(&event.title);
+        self.filling_event_page.set(true);
+        self.event_title_input.set_text(&event.title);
+        self.event_notes_input.set_text(&event.notes);
+        self.filling_event_page.set(false);
+        set_multiline_text(&self.event_details, &properties_pane::event_details(event.event_type, &images));
+        self.event_view_images_button.set_enabled(!images.is_empty());
+    }
+
+    fn fill_collection_page(&self, collection_id: i64) {
+        let loaded = {
+            let db = self.db.borrow();
+            db.as_ref().and_then(|db| {
+                let collection = db.get_collection(collection_id).ok().flatten()?;
+                let count = db.collection_image_count(collection_id).unwrap_or(0);
+                let is_default = db.default_collection_id().unwrap_or(None) == Some(collection_id);
+                Some((collection, count, is_default))
+            })
+        };
+        let Some((collection, count, is_default)) = loaded else { return };
+
+        self.properties_title.set_text(&collection.name);
+        set_multiline_text(&self.collection_details, &properties_pane::collection_details(&collection, count, is_default));
+        // Same enable rules as the collection context menu (`show_collection_context_menu`).
+        self.collection_view_button.set_enabled(count > 0);
+        self.collection_export_button.set_enabled(count > 0);
+        self.collection_delete_button.set_enabled(!is_default);
+    }
+
+    fn fill_events_page(&self) {
+        self.properties_title.set_text("Events");
+        let events = self.db.borrow().as_ref().and_then(|db| db.list_events().ok()).unwrap_or_default();
+        set_multiline_text(&self.events_summary, &properties_pane::events_summary(&events));
+    }
+
+    fn fill_collections_page(&self) {
+        self.properties_title.set_text("Collections");
+        let count = self.db.borrow().as_ref().and_then(|db| db.list_collections().ok()).map(|c| c.len()).unwrap_or(0);
+        set_multiline_text(&self.collections_summary, &properties_pane::collections_summary(count));
+    }
+
+    /// Updates the status bar: the project's photo/event/collection counts, or what's running
+    /// in the background while a scan or metadata read has the database checked out.
+    fn refresh_status_bar(&self) {
+        let activity = if self.scan_thread.borrow().is_some() {
+            Some("Scanning\u{2026}")
+        } else if self.metadata_thread.borrow().is_some() {
+            Some("Generating metadata\u{2026}")
+        } else {
+            None
+        };
+        let counts = self.db.borrow().as_ref().map(|db| {
+            let photos: i64 = db.directory_type_counts().unwrap_or_default().iter().map(|(_, _, n)| n).sum();
+            let events = db.list_events().map(|e| e.len()).unwrap_or(0);
+            let collections = db.list_collections().map(|c| c.len()).unwrap_or(0);
+            (photos, events, collections)
+        });
+        self.status_bar.set_text(0, &properties_pane::status_text(counts, activity));
     }
 
     /// Fired via `OnTreeViewRightClick`. `nwg::TreeView` doesn't change selection on a
     /// right click and has no "item under cursor" query, so the item is found with a
-    /// manual `TVM_HITTEST` at the current cursor position. Both top-level directory
-    /// nodes and their `jpg (n)`/`cr2 (n)`/`gif (n)` File Type children get the menu —
-    /// the directory name and (for a leaf) its extension are stashed for the menu items.
-    ///
-    /// An Events node leaf gets a different, one-item menu instead (View Images) — it carries
-    /// no directory/File Type at all, so treating it through the logic below (which reads the
-    /// *parent*'s text as a directory name) would be meaningless. The same positive-`lParam`
-    /// check `nav_tree_click` uses to recognize an event leaf is used here first.
+    /// manual `TVM_HITTEST` at the current cursor position. Directory nodes and their
+    /// `jpg (n)`/`cr2 (n)`/`gif (n)` File Type children get the directory menu — the directory
+    /// name and (for a leaf) its extension are stashed for the menu items; an event gets its
+    /// one-item View Images menu and a collection its Edit/View/Delete/Export menu. The Project
+    /// and the fixed Events/Collections/event-type nodes have no context menu.
     fn nav_tree_right_click(&self) {
         let Some(item) = tree_hit_test_at_cursor(&self.nav_tree) else { return };
 
-        match collection_tree::decode_param(self.nav_tree.item_param(&item).unwrap_or(0)) {
+        let kind = self.tree_node_kind(&item);
+        match kind {
             TreeNodeKind::Event(event_id) => {
                 *self.event_context_id.borrow_mut() = Some(event_id);
                 let (x, y) = nwg::GlobalCursor::position();
                 self.event_context_menu.popup(x, y);
-                return;
             }
-            TreeNodeKind::Collection(collection_id) => {
-                self.show_collection_context_menu(collection_id);
-                return;
+            TreeNodeKind::Collection(collection_id) => self.show_collection_context_menu(collection_id),
+            TreeNodeKind::Directory | TreeNodeKind::FileType => {
+                let Some((dir_name, image_type)) = self.tree_directory(&item, kind) else { return };
+                *self.nav_tree_context_dir.borrow_mut() = Some(dir_name);
+                *self.nav_tree_context_type.borrow_mut() = image_type;
+                let (x, y) = nwg::GlobalCursor::position();
+                self.nav_tree_menu.popup(x, y);
             }
-            TreeNodeKind::Other => {}
+            _ => {}
         }
-
-        let (dir_name, image_type) = match self.nav_tree.parent(&item) {
-            Some(parent) => {
-                let Some(dir_name) = self.nav_tree.item_text(&parent) else { return };
-                let label = self.nav_tree.item_text(&item).unwrap_or_default();
-                (dir_name, nav_tree::parse_type_label(&label).map(str::to_string))
-            }
-            None => {
-                let Some(dir_name) = self.nav_tree.item_text(&item) else { return };
-                (dir_name, None)
-            }
-        };
-
-        *self.nav_tree_context_dir.borrow_mut() = Some(dir_name);
-        *self.nav_tree_context_type.borrow_mut() = image_type;
-        let (x, y) = nwg::GlobalCursor::position();
-        self.nav_tree_menu.popup(x, y);
     }
+
 
     /// Stashes `collection_id` for `collection_context_menu`'s items, sets View's enabled
     /// state to whether the collection actually has any photos yet, sets Delete's enabled
@@ -1247,7 +1875,7 @@ impl App {
         }
     }
 
-    /// Edit > Add Collection...: opens the dialog with no prefilled fields, validated
+    /// Edit > Add Collection... (also the Collections page's button): opens the dialog with no prefilled fields, validated
     /// against every existing collection's shortcut.
     fn open_add_collection(&self) {
         if self.collection_modal_thread.borrow().is_some() {
@@ -1267,7 +1895,7 @@ impl App {
         *self.collection_modal_thread.borrow_mut() = Some(handle);
     }
 
-    /// Edit > Clear All Time Correction: resets every image's `corrected_date_taken` back to
+    /// Project > Clear All Time Correction: resets every image's `corrected_date_taken` back to
     /// its original `date_taken`, undoing every Set Time Correction alignment made anywhere in
     /// the project — effectively forcing a fresh start. Confirms first (`nwg::modal_message`,
     /// mirroring `delete_selected_collection`), since this touches every row at once and can't
@@ -1360,19 +1988,132 @@ impl App {
         self.open_image_viewer(event_id, 0);
     }
 
-    /// Fired via `OnTreeViewClick`. Unlike a right click, a genuine left click already
-    /// moves Win32's own tree selection, so this just reads it back via `selected_item`
-    /// rather than hit-testing. Only an event leaf node carries a positive `lParam` (set
-    /// by `refresh_nav_tree` via `insert_item_with_param`) — directory/File Type/event-type
-    /// nodes were inserted without one, which reads back as `0` — so clicking anything
-    /// other than an event just expands/collapses it natively, with no extra handling
-    /// needed here. Takes `&Rc<App>` (via `RC_SELF`) because opening a tab needs one.
+    /// Fired via `OnTreeViewClick`. A Win32 tree view sends this `NM_CLICK` *before* it moves
+    /// its selection to the clicked item, so the item is found by hit-testing the cursor (the
+    /// same way `nav_tree_right_click` does) rather than read from `selected_item`, which would
+    /// still be the previous node. Clicking an event additionally opens (or switches to) its
+    /// photo tab; every other node only updates the Properties pane, which
+    /// `nav_tree_selection_changed` does once the selection actually moves. Takes `&Rc<App>`
+    /// (via `RC_SELF`) because opening a tab needs one.
     fn nav_tree_click(app: &Rc<App>) {
-        let Some(item) = app.nav_tree.selected_item() else { return };
-        if let TreeNodeKind::Event(event_id) = collection_tree::decode_param(app.nav_tree.item_param(&item).unwrap_or(0)) {
+        let Some(item) = tree_hit_test_at_cursor(&app.nav_tree) else { return };
+        if let TreeNodeKind::Event(event_id) = app.tree_node_kind(&item) {
             Self::open_event_tab(app, event_id);
         }
     }
+
+    /// The selected directory (and File Type, for a leaf), if the Library tree's selection is
+    /// a directory node — what the Directory page's buttons act on.
+    fn selected_directory(&self) -> Option<(String, Option<String>)> {
+        match &*self.selected_node.borrow() {
+            SelectedNode::Directory { dir_name, image_type } => Some((dir_name.clone(), image_type.clone())),
+            _ => None,
+        }
+    }
+
+    /// Stashes the selected directory where the tree context menu's handlers read it from, so
+    /// the Directory page's buttons reuse exactly those handlers. `false` if no directory is
+    /// selected.
+    fn stash_selected_directory(&self) -> bool {
+        let Some((dir_name, image_type)) = self.selected_directory() else { return false };
+        *self.nav_tree_context_dir.borrow_mut() = Some(dir_name);
+        *self.nav_tree_context_type.borrow_mut() = image_type;
+        true
+    }
+
+    /// Directory page: Open in Explorer.
+    fn directory_page_open_explorer(&self) {
+        if self.stash_selected_directory() {
+            self.open_selected_dir_in_explorer();
+        }
+    }
+
+    /// Directory page: Image List.
+    fn directory_page_image_list(app: &Rc<App>) {
+        if app.stash_selected_directory() {
+            Self::open_image_list_tab(app);
+        }
+    }
+
+    /// Directory page: View Images.
+    fn directory_page_view_images(&self) {
+        if self.stash_selected_directory() {
+            self.open_directory_image_viewer();
+        }
+    }
+
+    /// The selected event's id, if the Library tree's selection is an event.
+    fn selected_event(&self) -> Option<i64> {
+        match *self.selected_node.borrow() {
+            SelectedNode::Event(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Event page: View Images.
+    fn event_page_view_images(&self) {
+        if let Some(event_id) = self.selected_event() {
+            self.open_image_viewer(event_id, 0);
+        }
+    }
+
+    /// Event page: Previous — the previous event of the same type, looping past the start.
+    fn event_page_previous(app: &Rc<App>) {
+        Self::step_selected_event(app, -1);
+    }
+
+    /// Event page: Next — the next event of the same type, looping past the end.
+    fn event_page_next(app: &Rc<App>) {
+        Self::step_selected_event(app, 1);
+    }
+
+    fn step_selected_event(app: &Rc<App>, direction: i32) {
+        let Some(event_id) = app.selected_event() else { return };
+        let event_type = app.event_order.borrow().iter().find(|(_, ids)| ids.contains(&event_id)).map(|(t, _)| *t);
+        if let Some(event_type) = event_type {
+            Self::navigate_event(app, event_id, event_type, direction);
+        }
+    }
+
+    /// The selected collection's id, if the Library tree's selection is a collection.
+    fn selected_collection(&self) -> Option<i64> {
+        match *self.selected_node.borrow() {
+            SelectedNode::Collection(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Collection page: Edit... — the same dialog as the context menu's Edit.
+    fn collection_page_edit(&self) {
+        if let Some(id) = self.selected_collection() {
+            *self.collection_context_id.borrow_mut() = Some(id);
+            self.edit_selected_collection();
+        }
+    }
+
+    /// Collection page: View Images.
+    fn collection_page_view(&self) {
+        if let Some(id) = self.selected_collection() {
+            self.open_collection_viewer(id);
+        }
+    }
+
+    /// Collection page: Export... — the same dialog as the context menu's Export.
+    fn collection_page_export(&self) {
+        if let Some(id) = self.selected_collection() {
+            *self.collection_context_id.borrow_mut() = Some(id);
+            self.export_selected_collection();
+        }
+    }
+
+    /// Collection page: Delete — the same confirmation and removal as the context menu's Delete.
+    fn collection_page_delete(&self) {
+        if let Some(id) = self.selected_collection() {
+            *self.collection_context_id.borrow_mut() = Some(id);
+            self.delete_selected_collection();
+        }
+    }
+
 
     /// The `nav_tree_menu`'s "Open in Explorer" item: opens Windows Explorer at the
     /// top-level directory last right-clicked in `nav_tree` (recorded by
@@ -1459,9 +2200,20 @@ impl App {
             .parent(&tab)
             .list_style(nwg::ListViewStyle::Detailed)
             .flags(nwg::ListViewFlags::VISIBLE | nwg::ListViewFlags::TAB_STOP)
-            .ex_flags(nwg::ListViewExFlags::FULL_ROW_SELECT | nwg::ListViewExFlags::GRID)
+            // Grid lines draw in a fixed light color that's glaring on a dark table, so dark
+            // mode leaves them off, as File Explorer does.
+            .ex_flags(if app.dark.get() {
+                nwg::ListViewExFlags::FULL_ROW_SELECT
+            } else {
+                nwg::ListViewExFlags::FULL_ROW_SELECT | nwg::ListViewExFlags::GRID
+            })
+            // NWG's own double buffering clears to a hard-coded white brush, which would show
+            // as a white block below the rows in dark mode; `dark_mode::apply_list` switches
+            // to the list view's native double buffering instead.
+            .double_buffer(!app.dark.get())
             .build(&mut list_view)
             .expect("Failed to build Image List table");
+        dark_mode::apply_list(&list_view, app.dark.get());
 
         for (index, (column_title, width)) in context_tabs::COLUMNS.iter().enumerate() {
             list_view.insert_column(nwg::InsertListViewColumn {
@@ -1507,13 +2259,13 @@ impl App {
         ContextTabEntry { key: title.to_string(), tab, kind: ContextTabKind::ImageList { list_view }, layout }
     }
 
-    /// The Events tree node's leaf click (`nav_tree_click`) and an event tab's Prev/Next
+    /// The Events tree node's leaf click (`nav_tree_click`) and the Event page's Previous/Next
     /// buttons both funnel through here: opens (or switches to) the Context Window tab for
     /// `event_id`, and — either way — re-selects that event's `nav_tree` node, which is
-    /// what keeps the tree showing the currently displayed event true for Prev/Next and
-    /// tab-strip clicks (a direct tree click already moves the selection itself). Silently
-    /// does nothing if `event_id` no longer exists (e.g. a stale Prev/Next target after a
-    /// "Generate Events" rebuild changed the id space).
+    /// what keeps the tree (and so the Properties pane) showing the currently displayed event
+    /// for Previous/Next and tab-strip clicks (a direct tree click already moves the selection
+    /// itself). Silently does nothing if `event_id` no longer exists (e.g. a stale
+    /// Previous/Next target after a "Generate Events" rebuild changed the id space).
     fn open_event_tab(app: &Rc<App>, event_id: i64) {
         let key = context_tabs::event_tab_title(event_id);
 
@@ -1521,202 +2273,52 @@ impl App {
             app.context_tabs_container.set_selected_tab(index);
             app.sync_context_tab_visibility(&app.context_tabs.borrow());
             app.select_event_tree_node(event_id);
-            app.focus_event_tab_title(event_id);
             return;
         }
 
-        let (event, images) = {
+        let images = {
             let db = app.db.borrow();
             let Some(db) = db.as_ref() else { return };
-            let Some(event) = db.get_event(event_id).ok().flatten() else { return };
-            (event, db.event_images(event_id).unwrap_or_default())
+            if db.get_event(event_id).ok().flatten().is_none() {
+                return;
+            }
+            db.event_images(event_id).unwrap_or_default()
         };
 
         let mut tabs = app.context_tabs.borrow_mut();
-        tabs.push(Self::build_event_tab_entry(app, &event, &images));
+        tabs.push(Self::build_event_tab_entry(app, event_id, &images));
         let new_index = tabs.len() - 1;
         app.context_tabs_container.set_selected_tab(new_index);
         app.sync_context_tab_visibility(&tabs);
         drop(tabs);
         app.select_event_tree_node(event_id);
-        app.focus_event_tab_title(event_id);
     }
 
     /// Selects `event_id`'s leaf node in `nav_tree`, if it's currently in the tree
     /// (`refresh_nav_tree` populates `event_tree_items`; a stale id after a rebuild is a
     /// harmless no-op).
     fn select_event_tree_node(&self, event_id: i64) {
-        if let Some(item) = self.event_tree_items.borrow().get(&event_id) {
-            self.nav_tree.select_item(item);
+        let handle = self.event_tree_items.borrow().get(&event_id).map(|item| item.handle);
+        if let Some(handle) = handle {
+            select_tree_item(&self.nav_tree, handle);
         }
     }
 
-    /// Builds one event tab: a Title row (label, input, and Prev/Next pinned to the right
-    /// via a flex-growing spacer label), a Notes label and multi-line box below it, and a
-    /// photo table filling the rest — construction of that table mirrors
-    /// `build_context_tab_entry`'s (same `context_tabs::COLUMNS`/`image_row`). The tab
-    /// header text is fixed at `context_tabs::event_tab_title` for the reason that
+    /// Builds one event tab: the event's photo table, in the same Path/Date taken/.../Altitude
+    /// shape as an Image List tab's — `build_context_tab_entry` builds it, then the entry is
+    /// re-tagged as an event tab so tab-strip clicks re-select the event in the tree. The
+    /// event's editable title and notes live in the Properties pane's Event page instead.
+    /// The tab header text is fixed at `context_tabs::event_tab_title` for the reason that
     /// function's doc comment gives (never renamed to the live title).
-    ///
-    /// Needs `&Rc<App>` for the same two reasons `build_context_tab_entry` does: rebinding
-    /// keyboard shortcuts, and (new here) dispatching the Prev/Next buttons' and the
-    /// title/notes inputs' events, all through one `full_bind_event_handler` closure.
-    fn build_event_tab_entry(app: &Rc<App>, event: &db::models::EventRecord, images: &[db::models::ImageRecord]) -> ContextTabEntry {
-        let title = context_tabs::event_tab_title(event.id);
-        let mut tab = nwg::Tab::default();
-        nwg::Tab::builder().parent(&app.context_tabs_container).text(&title).build(&mut tab).expect("Failed to build event tab");
-
-        let mut title_label = nwg::Label::default();
-        nwg::Label::builder().parent(&tab).text("Title:").build(&mut title_label).expect("Failed to build the event Title label");
-
-        let mut title_input = nwg::TextInput::default();
-        nwg::TextInput::builder()
-            .parent(&tab)
-            .text(&event.title)
-            .build(&mut title_input)
-            .expect("Failed to build the event Title input");
-
-        // Eats all remaining Title-row width so Prev/Next land flush against the right edge —
-        // `build_layout`'s doc comment notes `justify_content: SpaceBetween` isn't reliable
-        // across nested `child_layout`s, so a flex-growing empty label is used instead.
-        let mut title_spacer = nwg::Label::default();
-        nwg::Label::builder().parent(&tab).text("").build(&mut title_spacer).expect("Failed to build the event Title row spacer");
-
-        let mut view_images_button = nwg::Button::default();
-        nwg::Button::builder()
-            .parent(&tab)
-            .text("&View Images")
-            .build(&mut view_images_button)
-            .expect("Failed to build the event View Images button");
-
-        let mut prev_button = nwg::Button::default();
-        nwg::Button::builder().parent(&tab).text("&Prev").build(&mut prev_button).expect("Failed to build the event Prev button");
-
-        let mut next_button = nwg::Button::default();
-        nwg::Button::builder().parent(&tab).text("Ne&xt").build(&mut next_button).expect("Failed to build the event Next button");
-
-        let mut notes_label = nwg::Label::default();
-        nwg::Label::builder().parent(&tab).text("Notes").build(&mut notes_label).expect("Failed to build the event Notes label");
-
-        let mut notes_input = nwg::TextBox::default();
-        nwg::TextBox::builder()
-            .parent(&tab)
-            .text(&event.notes)
-            .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::AUTOVSCROLL)
-            .build(&mut notes_input)
-            .expect("Failed to build the event Notes box");
-
-        let mut list_view = nwg::ListView::default();
-        nwg::ListView::builder()
-            .parent(&tab)
-            .list_style(nwg::ListViewStyle::Detailed)
-            .flags(nwg::ListViewFlags::VISIBLE | nwg::ListViewFlags::TAB_STOP)
-            .ex_flags(nwg::ListViewExFlags::FULL_ROW_SELECT | nwg::ListViewExFlags::GRID)
-            .build(&mut list_view)
-            .expect("Failed to build the event's photo table");
-        for (index, (column_title, width)) in context_tabs::COLUMNS.iter().enumerate() {
-            list_view.insert_column(nwg::InsertListViewColumn {
-                index: Some(index as i32),
-                text: Some((*column_title).to_string()),
-                width: Some(*width),
-                ..Default::default()
-            });
-        }
-        list_view.set_headers_enabled(true);
-        for record in images {
-            let items: Vec<nwg::InsertListViewItem> = context_tabs::image_row(record)
-                .into_iter()
-                .map(|text| nwg::InsertListViewItem { text: Some(text), ..Default::default() })
-                .collect();
-            list_view.insert_items_row(None, &items);
-        }
-
-        let title_row_layout = nwg::FlexboxLayout::default();
-        nwg::FlexboxLayout::builder()
-            .parent(&tab)
-            .flex_direction(FlexDirection::Row)
-            .align_items(AlignItems::Center)
-            .child(&title_label)
-            .child_size(Size { width: D::Points(EVENT_TAB_TITLE_LABEL_WIDTH), height: D::Points(EVENT_TAB_TITLE_ROW_HEIGHT) })
-            .child(&title_input)
-            .child_size(Size { width: D::Points(EVENT_TAB_TITLE_INPUT_WIDTH), height: D::Points(EVENT_TAB_TITLE_ROW_HEIGHT) })
-            .child(&title_spacer)
-            .child_size(Size { width: D::Auto, height: D::Points(EVENT_TAB_TITLE_ROW_HEIGHT) })
-            .child_flex_grow(1.0)
-            .child(&view_images_button)
-            .child_size(Size { width: D::Points(EVENT_TAB_VIEW_IMAGES_BUTTON_WIDTH), height: D::Points(EVENT_TAB_TITLE_ROW_HEIGHT) })
-            .child(&prev_button)
-            .child_size(Size { width: D::Points(EVENT_TAB_NAV_BUTTON_WIDTH), height: D::Points(EVENT_TAB_TITLE_ROW_HEIGHT) })
-            .child(&next_button)
-            .child_size(Size { width: D::Points(EVENT_TAB_NAV_BUTTON_WIDTH), height: D::Points(EVENT_TAB_TITLE_ROW_HEIGHT) })
-            .build_partial(&title_row_layout)
-            .expect("Failed to build the event tab's Title row layout");
-
-        let rows_margin =
-            Rect { start: D::Points(0.0), end: D::Points(0.0), top: D::Points(0.0), bottom: D::Points(EVENT_TAB_ROW_GAP) };
-        let mut layout = nwg::FlexboxLayout::default();
-        nwg::FlexboxLayout::builder()
-            .parent(&tab)
-            .flex_direction(FlexDirection::Column)
-            .child_layout(&title_row_layout)
-            .child_size(Size { width: D::Percent(1.0), height: D::Points(EVENT_TAB_TITLE_ROW_HEIGHT) })
-            .child_margin(rows_margin)
-            .child(&notes_label)
-            .child_size(Size { width: D::Percent(1.0), height: D::Points(EVENT_TAB_NOTES_LABEL_HEIGHT) })
-            .child(&notes_input)
-            .child_size(Size { width: D::Percent(1.0), height: D::Points(EVENT_TAB_NOTES_INPUT_HEIGHT) })
-            .child_margin(rows_margin)
-            .child(&list_view)
-            .child_size(Size { width: D::Percent(1.0), height: D::Auto })
-            .child_flex_grow(1.0)
-            .build(&mut layout)
-            .expect("Failed to build the event tab's layout");
-
-        // Recursively subclasses `tab` and everything under it — same reason
-        // `build_context_tab_entry` needs this for keyboard shortcuts, extended here to also
-        // dispatch the View Images/Prev/Next buttons and the title/notes inputs. All are
-        // matched by comparing the firing control's `handle` against this tab's own controls,
-        // looked up through `app.context_tabs` at fire time rather than captured by value —
-        // `TextInput`/`TextBox`/`Button` aren't `Clone`, and by the time this closure runs,
-        // this very `ContextTabEntry` (which owns them) has been moved into that `Vec`.
-        let app_weak = Rc::downgrade(app);
-        let event_id = event.id;
-        let event_type = event.event_type;
-        let view_images_handle = view_images_button.handle;
-        let prev_handle = prev_button.handle;
-        let next_handle = next_button.handle;
-        let title_handle = title_input.handle;
-        let notes_handle = notes_input.handle;
-        let handler = nwg::full_bind_event_handler(&tab.handle, move |evt, evt_data, handle| {
-            let Some(app) = app_weak.upgrade() else { return };
-            match evt {
-                nwg::Event::OnKeyPress => app.on_key_press(&evt_data),
-                nwg::Event::OnButtonClick if handle == view_images_handle => app.open_image_viewer(event_id, 0),
-                nwg::Event::OnButtonClick if handle == prev_handle => App::navigate_event(&app, event_id, event_type, -1),
-                nwg::Event::OnButtonClick if handle == next_handle => App::navigate_event(&app, event_id, event_type, 1),
-                nwg::Event::OnTextInput if handle == title_handle || handle == notes_handle => {
-                    app.persist_event_tab_text(event_id)
-                }
-                _ => {}
-            }
-        });
-        app.context_tab_event_handlers.borrow_mut().push(handler);
-
-        ContextTabEntry {
-            key: title,
-            tab,
-            kind: ContextTabKind::Event {
-                event_id: event.id,
-                title_input,
-                notes_input,
-                view_images_button,
-                prev_button,
-                next_button,
-                list_view,
-            },
-            layout,
-        }
+    fn build_event_tab_entry(app: &Rc<App>, event_id: i64, images: &[db::models::ImageRecord]) -> ContextTabEntry {
+        let entry = Self::build_context_tab_entry(app, &context_tabs::event_tab_title(event_id), images);
+        let ContextTabEntry { key, tab, kind, layout } = entry;
+        let list_view = match kind {
+            ContextTabKind::ImageList { list_view } | ContextTabKind::Event { list_view, .. } => list_view,
+        };
+        ContextTabEntry { key, tab, kind: ContextTabKind::Event { event_id, list_view }, layout }
     }
+
 
     /// A Prev/Next button's click: steps to the sibling event of `event_id` within its own
     /// `event_type` in `event_order` (looping past either end), and opens (or switches to)
@@ -1829,20 +2431,18 @@ impl App {
         );
     }
 
-    /// An event tab's title input or notes box firing `OnTextInput`: reads both controls'
-    /// current text, writes it straight to the database (title/notes have no separate Save
-    /// control — see `db::events::update_event`'s doc comment), and keeps the tree node's
-    /// label live so an edited title shows up in `nav_tree` immediately.
-    fn persist_event_tab_text(&self, event_id: i64) {
-        let tabs = self.context_tabs.borrow();
-        let Some(ContextTabKind::Event { title_input, notes_input, .. }) =
-            tabs.iter().find(|t| matches!(&t.kind, ContextTabKind::Event { event_id: id, .. } if *id == event_id)).map(|t| &t.kind)
-        else {
+    /// The Event page's Title input or Notes box firing `OnTextInput`: writes both controls'
+    /// current text straight to the database (title/notes have no separate Save control — see
+    /// `db::events::update_event`'s doc comment), and keeps the tree node's label and the pane's
+    /// title live so an edited title shows up immediately. Ignored while `fill_event_page` is
+    /// loading the boxes (`filling_event_page`), which fires the same event.
+    fn persist_event_page_text(&self) {
+        if self.filling_event_page.get() {
             return;
-        };
-        let title = title_input.text();
-        let notes = notes_input.text();
-        drop(tabs);
+        }
+        let Some(event_id) = self.selected_event() else { return };
+        let title = self.event_title_input.text();
+        let notes = self.event_notes_input.text();
 
         if let Some(db) = self.db.borrow().as_ref() {
             let _ = db.update_event(event_id, &title, &notes);
@@ -1850,23 +2450,7 @@ impl App {
         if let Some(item) = self.event_tree_items.borrow().get(&event_id) {
             self.nav_tree.set_item_text(item, &title);
         }
-    }
-
-    /// Focuses `event_id`'s Title input and selects its full text, so every path that
-    /// makes an event tab the active one (`open_event_tab`, and a direct tab-strip click
-    /// via `context_tab_selection_changed`) leaves the Title field ready to type over
-    /// immediately, without an extra click.
-    fn focus_event_tab_title(&self, event_id: i64) {
-        let tabs = self.context_tabs.borrow();
-        let Some(ContextTabKind::Event { title_input, .. }) = tabs
-            .iter()
-            .find(|t| matches!(&t.kind, ContextTabKind::Event { event_id: id, .. } if *id == event_id))
-            .map(|t| &t.kind)
-        else {
-            return;
-        };
-        title_input.set_focus();
-        title_input.set_selection(0..title_input.len());
+        self.properties_title.set_text(&title);
     }
 
     /// Corrects `context_tabs_container`'s per-tab visibility ourselves: the underlying
@@ -1896,7 +2480,6 @@ impl App {
             let event_id = *event_id;
             drop(tabs);
             self.select_event_tree_node(event_id);
-            self.focus_event_tab_title(event_id);
         }
     }
 
@@ -2277,8 +2860,7 @@ impl App {
         // so scanning before first save still works.
         let db = self.db.borrow_mut().take();
 
-        self.scan_button.set_enabled(false);
-        self.scan_progress.set_visible(true);
+        self.set_scan_running(true);
 
         let sender = self.scan_notice.sender();
         let handle = thread::spawn(move || {
@@ -2295,6 +2877,7 @@ impl App {
             (result, db)
         });
         *self.scan_thread.borrow_mut() = Some(handle);
+        self.refresh_status_bar();
     }
 
     /// Fired via `OnNotice` once the scan thread finishes. Joining is effectively
@@ -2307,8 +2890,7 @@ impl App {
             return;
         };
 
-        self.scan_progress.set_visible(false);
-        self.scan_button.set_enabled(true);
+        self.set_scan_running(false);
 
         if let Some(db) = db {
             self.sync_database_metadata(&db);
@@ -2317,9 +2899,10 @@ impl App {
         }
         self.refresh_metadata_button_enabled();
         self.refresh_events_button_enabled();
+        self.refresh_status_bar();
     }
 
-    /// Edit > Add Camera Directory...: scans exactly one top-level subdirectory of the Source
+    /// Project > Add Camera Directory...: scans exactly one top-level subdirectory of the Source
     /// Directory instead of walking the whole tree — the scoped counterpart to Scan Directory,
     /// for picking up a newly added camera's photos without re-walking every already-scanned
     /// directory. `finish_scan` still runs afterward (same as a full scan): it's pure SQL, not
@@ -2372,8 +2955,7 @@ impl App {
         // happen on this thread rather than being handed back to the UI thread first.
         let db = self.db.borrow_mut().take();
 
-        self.scan_button.set_enabled(false);
-        self.scan_progress.set_visible(true);
+        self.set_scan_running(true);
 
         let sender = self.scan_notice.sender();
         let handle = thread::spawn(move || {
@@ -2393,6 +2975,17 @@ impl App {
             (result, db)
         });
         *self.scan_thread.borrow_mut() = Some(handle);
+        self.refresh_status_bar();
+    }
+
+    /// Reflects a running (or finished) Scan Directory / Add Camera Directory run in the UI:
+    /// both scan commands (toolbar and Project menu) are disabled and the toolbar's marquee
+    /// progress bar shown while it runs — `start_scan` also rejects a second concurrent scan.
+    fn set_scan_running(&self, running: bool) {
+        self.scan_button.set_enabled(!running);
+        self.project_scan.set_enabled(!running);
+        self.project_add_camera_directory.set_enabled(!running);
+        self.scan_progress.set_visible(running);
     }
 
     /// Enables `metadata_button` only once a scan has populated the database —
@@ -2407,8 +3000,10 @@ impl App {
             .as_ref()
             .and_then(|db| db.project_settings().ok())
             .map(|settings| settings.last_scan.is_some())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && self.metadata_thread.borrow().is_none();
         self.metadata_button.set_enabled(enabled);
+        self.project_metadata.set_enabled(enabled);
     }
 
     /// Switches `metadata_button`'s label between "Generate MetaData" and "Update
@@ -2418,7 +3013,8 @@ impl App {
     fn refresh_metadata_button_label(&self) {
         let default_collection_exists =
             self.db.borrow().as_ref().and_then(|db| db.default_collection_exists().ok()).unwrap_or(false);
-        self.metadata_button.set_text(metadata_button_label(default_collection_exists));
+        self.metadata_button.set_text(ui_labels::metadata_toolbar_label(default_collection_exists));
+        set_menu_item_text(&self.project_metadata, ui_labels::metadata_menu_label(default_collection_exists));
     }
 
     /// Enables `events_button` under the same "has a scan run" condition as
@@ -2434,6 +3030,8 @@ impl App {
             .map(|settings| settings.last_scan.is_some())
             .unwrap_or(false);
         self.events_button.set_enabled(enabled);
+        self.project_events.set_enabled(enabled);
+        self.events_page_generate_button.set_enabled(enabled);
     }
 
     /// Clusters every image in the project by `date_taken` at all three tiers (Tight Burst,
@@ -2582,6 +3180,7 @@ impl App {
         let link_raw_images = self.project.borrow().link_raw_images;
 
         self.metadata_button.set_enabled(false);
+        self.project_metadata.set_enabled(false);
         self.metadata_progress.set_visible(true);
 
         let sender = self.metadata_notice.sender();
@@ -2639,6 +3238,7 @@ impl App {
             Some(db)
         });
         *self.metadata_thread.borrow_mut() = Some(handle);
+        self.refresh_status_bar();
     }
 
     /// Fired via `OnNotice` once the Generate MetaData thread finishes.
@@ -2651,8 +3251,10 @@ impl App {
         };
 
         self.metadata_progress.set_visible(false);
-        self.metadata_button.set_enabled(true);
         *self.db.borrow_mut() = db;
+        // Generate MetaData creates/fills the default collection, so the tree's Collections
+        // node (and its photo counts) may have changed.
+        self.refresh_nav_tree();
         self.refresh_metadata_button_enabled();
         self.refresh_metadata_button_label();
         self.refresh_events_button_enabled();
@@ -2664,24 +3266,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_info_height_is_218_points() {
-        assert_eq!(PROJECT_INFO_HEIGHT, 218.0);
-    }
-
-    #[test]
-    fn nav_and_context_widths_split_the_body_evenly() {
+    fn library_pane_takes_a_fifth_of_the_width_and_properties_a_fixed_column() {
         assert_eq!(NAV_WIDTH_PERCENT, 0.2);
-        assert_eq!(CONTEXT_WIDTH_PERCENT, 0.8);
-        assert_eq!(NAV_WIDTH_PERCENT + CONTEXT_WIDTH_PERCENT, 1.0);
-    }
-
-    #[test]
-    fn metadata_button_label_is_generate_before_the_default_collection_exists() {
-        assert_eq!(metadata_button_label(false), "&Generate MetaData");
-    }
-
-    #[test]
-    fn metadata_button_label_is_update_once_it_exists() {
-        assert_eq!(metadata_button_label(true), "&Update MetaData");
+        assert!(PROPERTIES_WIDTH > 0.0);
     }
 }

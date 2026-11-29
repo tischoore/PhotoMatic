@@ -25,6 +25,8 @@ pub fn open(sender: nwg::NoticeSender) -> thread::JoinHandle<Option<ExportOption
         }
 
         let dialog = ExportDialog::build_ui(Default::default()).expect("Failed to build the Export dialog");
+        crate::dark_mode::apply_title_bar(&dialog.window, crate::dark_mode::apps_use_dark_theme());
+        crate::ui_layout::fix_text_input_frames(&dialog.window.handle);
         dialog.update_rescale_controls();
 
         nwg::dispatch_thread_events();
