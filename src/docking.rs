@@ -51,10 +51,31 @@ pub fn dock_rect(body: RECT, library: Option<RECT>) -> RECT {
     }
 }
 
-/// Where the merged `&Image` menu goes in a menu bar of `top_level_count` menus: just before the
-/// last one (Help), as Windows' menu-merging convention places document menus.
-pub fn image_menu_position(top_level_count: u32) -> u32 {
+/// Where a docked document's merged menu (`&Image` for the viewer, `&Album` for an album) goes
+/// in a menu bar of `top_level_count` menus: just before the last one (Help), as Windows'
+/// menu-merging convention places document menus.
+pub fn document_menu_position(top_level_count: u32) -> u32 {
     top_level_count.saturating_sub(1)
+}
+
+/// The documents that can dock into the main window. They share one dock host and only one is
+/// docked and showing at a time; the other stays alive (hidden, or floating) meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockedDoc {
+    Viewer,
+    Album,
+}
+
+/// The docked document to hide when `showing` is about to be shown docked: whichever other one
+/// is showing in the dock host right now, if any.
+pub fn docked_doc_to_hide(currently_shown: Option<DockedDoc>, showing: DockedDoc) -> Option<DockedDoc> {
+    currently_shown.filter(|&doc| doc != showing)
+}
+
+/// What the dock host shows after `closing` closes or floats: nothing if it was the one
+/// showing, otherwise whatever was showing before.
+pub fn dock_after_closing(currently_shown: Option<DockedDoc>, closing: DockedDoc) -> Option<DockedDoc> {
+    currently_shown.filter(|&doc| doc != closing)
 }
 
 /// The main window's title while a viewer is docked: Windows' "document - application" order.
@@ -282,9 +303,27 @@ mod tests {
     }
 
     #[test]
-    fn image_menu_goes_before_help() {
-        assert_eq!(image_menu_position(5), 4);
-        assert_eq!(image_menu_position(0), 0);
+    fn document_menu_goes_before_help() {
+        assert_eq!(document_menu_position(5), 4);
+        assert_eq!(document_menu_position(0), 0);
+    }
+
+    #[test]
+    fn showing_one_document_docked_hides_the_other() {
+        assert_eq!(docked_doc_to_hide(Some(DockedDoc::Viewer), DockedDoc::Album), Some(DockedDoc::Viewer));
+        assert_eq!(docked_doc_to_hide(Some(DockedDoc::Album), DockedDoc::Viewer), Some(DockedDoc::Album));
+    }
+
+    #[test]
+    fn showing_the_document_already_docked_hides_nothing() {
+        assert_eq!(docked_doc_to_hide(Some(DockedDoc::Album), DockedDoc::Album), None);
+        assert_eq!(docked_doc_to_hide(None, DockedDoc::Viewer), None);
+    }
+
+    #[test]
+    fn closing_the_shown_document_empties_the_dock_but_closing_another_does_not() {
+        assert_eq!(dock_after_closing(Some(DockedDoc::Album), DockedDoc::Album), None);
+        assert_eq!(dock_after_closing(Some(DockedDoc::Viewer), DockedDoc::Album), Some(DockedDoc::Viewer));
     }
 
     #[test]

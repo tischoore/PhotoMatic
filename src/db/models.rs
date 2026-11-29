@@ -149,6 +149,29 @@ pub struct CollectionRecord {
     pub current_img: Option<String>,
 }
 
+/// A row in the `album_settings` table: one photo album laid out from a collection's photos.
+/// `guid` is a stable, globally unique id for the album, so later album features (page
+/// layouts, exports) can refer to it independently of the row id. Paper size and orientation
+/// are stored as the string keys `crate::album_layout` parses (`"A4"`, `"portrait"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlbumRecord {
+    pub id: i64,
+    pub guid: String,
+    pub collection_id: i64,
+    pub name: String,
+    pub paper_size: String,
+    pub orientation: String,
+    pub margin_mm: f64,
+    /// How many pages the album has right now (at least 1). Grows by the "+" page-flip
+    /// control while `page_limit` is `None`, and equals `page_limit` while it is set.
+    pub page_count: i64,
+    /// The Pages setting: `None` is "*" (no limit), `Some(n)` a fixed number of pages.
+    pub page_limit: Option<i64>,
+    pub double_sided: bool,
+    /// The first page of the spread last shown, so reopening the album resumes there.
+    pub current_page: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

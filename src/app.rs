@@ -10,11 +10,12 @@ use native_windows_gui as nwg;
 use nwg::stretch::geometry::{Rect, Size};
 use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 
+use crate::album_view;
 use crate::collection_modal;
 use crate::collection_tree::{self, TreeNodeKind};
 use crate::context_tabs;
 use crate::dark_mode;
-use crate::docking;
+use crate::docking::{self, DockedDoc};
 use crate::db;
 use crate::event_tree;
 use crate::exif;
@@ -98,6 +99,15 @@ const EVENT_NAV_BUTTON_WIDTH: f32 = 90.0;
 /// `SetMenuItemInfoW` directly — the same raw-winapi pattern `tree_hit_test_at_cursor` uses for
 /// queries NWG doesn't wrap. Used for the Project menu's Generate/Update MetaData item, whose
 /// label follows the database state the same way its toolbar button's does.
+/// The collection Delete confirmation, naming the albums that go with it.
+fn delete_collection_prompt(album_count: usize) -> String {
+    match album_count {
+        0 => "Delete this collection? This cannot be undone.".to_string(),
+        1 => "Delete this collection and the album made from it? This cannot be undone.".to_string(),
+        n => format!("Delete this collection and the {n} albums made from it? This cannot be undone."),
+    }
+}
+
 fn set_menu_item_text(item: &nwg::MenuItem, text: &str) {
     use winapi::um::winuser::{SetMenuItemInfoW, MENUITEMINFOW, MIIM_STRING};
 
@@ -232,6 +242,8 @@ enum SelectedNode {
     /// The Events root or one of its event-type nodes.
     EventsRoot,
     CollectionsRoot,
+    Album(i64),
+    AlbumsRoot,
 }
 
 /// One open Context Window tab (an "Image List" table or an event).
@@ -255,20 +267,32 @@ pub struct App {
     /// first on purpose: fields drop in declaration order, and the viewer must unhook its
     /// handlers before the main window (its parent while docked) is destroyed.
     viewer: RefCell<Option<Rc<image_viewer::ImageViewerUi>>>,
-    /// `App` itself, weakly, set once by `on_init` — what the viewer's listener closure captures.
+    /// The single, reused Album window (`album_view::create`), built on first use — declared
+    /// up here for the same drop-order reason as `viewer`.
+    album: RefCell<Option<Rc<album_view::AlbumViewUi>>>,
+    /// `App` itself, weakly, set once by `on_init` — what the viewer's and album's listener
+    /// closures capture.
     self_weak: RefCell<std::rc::Weak<App>>,
-    /// Whether the viewer window is currently a child of `viewer_host_frame` (docked), whether
+    /// Whether the viewer window is currently a child of `dock_host_frame` (docked), whether
     /// or not it is showing. Only `dock_viewer`/`pop_out_viewer` change it.
     viewer_docked: Cell<bool>,
-    /// Whether the docked viewer is showing — i.e. `viewer_host_frame` replaces the Context
-    /// Window and Properties pane in `rebuild_body_layout`.
-    viewer_host_shown: Cell<bool>,
+    /// The same for the Album window (`dock_album`/`pop_out_album`).
+    album_docked: Cell<bool>,
+    /// Which docked document `dock_host_frame` is showing, if any — it then replaces the Context
+    /// Window and Properties pane in `rebuild_body_layout`. Only one shows at a time; the other
+    /// may still be docked, hidden (`docking::docked_doc_to_hide`).
+    docked_shown: Cell<Option<DockedDoc>>,
     /// The viewer's menu bar, detached while docked (`docking::dock`) and put back on pop-out.
     viewer_menu: Cell<usize>,
     /// Where the viewer floated last, so popping out again puts it back there.
     viewer_float_rect: Cell<Option<winapi::shared::windef::RECT>>,
-    /// Whether the merged Image menu is currently in the menu bar (`set_image_menu_shown`).
+    /// The album's menu bar while docked, and where it floated last — as for the viewer.
+    album_menu_bar: Cell<usize>,
+    album_float_rect: Cell<Option<winapi::shared::windef::RECT>>,
+    /// Whether the merged Image menu is currently in the menu bar (`set_merged_menu_shown`).
     image_menu_shown: Cell<bool>,
+    /// Whether the merged Album menu is currently in the menu bar.
+    album_menu_shown: Cell<bool>,
     /// The drop preview shown while the floating viewer is dragged over the dock area.
     dock_preview: RefCell<Option<docking::DockPreview>>,
     config: RefCell<AppConfig>,
@@ -327,6 +351,11 @@ pub struct App {
     /// `nav_tree_right_click` (which shows `collection_context_menu`) and its menu items
     /// (`edit_selected_collection`/`view_selected_collection`/`delete_selected_collection`).
     collection_context_id: RefCell<Option<i64>>,
+    /// The album id right-clicked in `nav_tree`'s Albums node, for `album_context_menu`'s items.
+    album_context_id: RefCell<Option<i64>>,
+    /// Maps an album id to its `nav_tree` leaf under the Albums root, rebuilt every
+    /// `refresh_nav_tree` — lets a rename in the Album window update the leaf's label live.
+    album_tree_items: RefCell<HashMap<i64, nwg::TreeItem>>,
     collection_modal_thread: RefCell<Option<thread::JoinHandle<Option<(String, String, String)>>>>,
     /// Which collection the pending `collection_modal_thread` result should apply to once it
     /// closes — `None` means the dialog was opened via Add Collection (create a new row on
@@ -344,6 +373,7 @@ pub struct App {
     project_tree_item: RefCell<Option<nwg::TreeItem>>,
     events_root_item: RefCell<Option<nwg::TreeItem>>,
     collections_root_item: RefCell<Option<nwg::TreeItem>>,
+    albums_root_item: RefCell<Option<nwg::TreeItem>>,
     /// Maps a directory name to its `nav_tree` node — mirrors `event_tree_items` /
     /// `collection_tree_items` so a directory selection survives a tree rebuild.
     directory_tree_items: RefCell<HashMap<String, nwg::TreeItem>>,
@@ -412,7 +442,7 @@ pub struct App {
     /// Posted by `dock_viewer` so the docked viewer gets keyboard focus only after Windows has
     /// finished re-activating the main window (which restores the main window's last focus).
     #[nwg_control]
-    #[nwg_events(OnNotice: [App::focus_docked_viewer])]
+    #[nwg_events(OnNotice: [App::focus_docked_document])]
     viewer_focus_notice: nwg::Notice,
 
     // ---- Menu bar ----
@@ -570,6 +600,38 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::image_menu_close])]
     image_close: nwg::MenuItem,
 
+    /// The Album window's commands while it is docked — the Album counterpart of `image_menu`,
+    /// merged in before Help only while an album is docked and showing. Page Up/Page Down and
+    /// Ctrl+W are handled by the album's own `OnKeyPress`.
+    #[nwg_control(parent: window, text: ui_labels::ALBUM_MENU)]
+    album_menu: nwg::Menu,
+
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_PREVIOUS)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_previous])]
+    album_previous: nwg::MenuItem,
+
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_NEXT)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_next])]
+    album_next: nwg::MenuItem,
+
+    #[nwg_control(parent: album_menu)]
+    album_menu_sep_view: nwg::MenuSeparator,
+
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_PROPERTIES_PANE, check: true)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_properties_pane])]
+    album_properties_pane: nwg::MenuItem,
+
+    #[nwg_control(parent: album_menu)]
+    album_menu_sep_window: nwg::MenuSeparator,
+
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_POP_OUT)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_pop_out])]
+    album_pop_out: nwg::MenuItem,
+
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_CLOSE)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_close])]
+    album_close: nwg::MenuItem,
+
     #[nwg_control(parent: window, text: ui_labels::HELP_MENU)]
     help_menu: nwg::Menu,
 
@@ -632,10 +694,11 @@ pub struct App {
     #[nwg_control(parent: body_frame, flags: "VISIBLE")]
     properties_frame: nwg::Frame,
 
-    /// Holds the docked Image Viewer, filling the space of the Context Window and the
-    /// Properties pane (both hidden meanwhile) — see `rebuild_body_layout`. Hidden otherwise.
+    /// Holds the docked Image Viewer and/or Album (only one showing at a time), filling the
+    /// space of the Context Window and the Properties pane (both hidden meanwhile) — see
+    /// `rebuild_body_layout`. Hidden otherwise.
     #[nwg_control(parent: body_frame, flags: "VISIBLE")]
-    viewer_host_frame: nwg::Frame,
+    dock_host_frame: nwg::Frame,
 
     #[nwg_control(parent: nav_frame, text: "LIBRARY", font: Some(&data.header_font))]
     library_header: nwg::Label,
@@ -644,6 +707,7 @@ pub struct App {
     #[nwg_events(
         OnTreeViewRightClick: [App::nav_tree_right_click],
         OnTreeViewClick: [App::nav_tree_click(RC_SELF)],
+        OnTreeViewDoubleClick: [App::nav_tree_double_click],
         OnTreeItemSelectionChanged: [App::nav_tree_selection_changed],
         OnKeyPress: [App::on_key_press(SELF, EVT_DATA)],
     )]
@@ -674,24 +738,49 @@ pub struct App {
     #[nwg_control(parent: window, popup: true)]
     collection_context_menu: nwg::Menu,
 
-    #[nwg_control(parent: collection_context_menu, text: "&Edit")]
+    #[nwg_control(parent: collection_context_menu, text: ui_labels::COLLECTION_MENU_EDIT)]
     #[nwg_events(OnMenuItemSelected: [App::edit_selected_collection])]
     collection_context_menu_edit: nwg::MenuItem,
 
-    #[nwg_control(parent: collection_context_menu, text: "&View")]
+    #[nwg_control(parent: collection_context_menu, text: ui_labels::COLLECTION_MENU_VIEW)]
     #[nwg_events(OnMenuItemSelected: [App::view_selected_collection])]
     collection_context_menu_view: nwg::MenuItem,
 
-    #[nwg_control(parent: collection_context_menu, text: "&Delete")]
+    #[nwg_control(parent: collection_context_menu, text: ui_labels::COLLECTION_MENU_DELETE)]
     #[nwg_events(OnMenuItemSelected: [App::delete_selected_collection])]
     collection_context_menu_delete: nwg::MenuItem,
 
     // "Ex&port", not "&Export": "&Edit" (above) already claims E as its mnemonic within this
     // same menu, and CLAUDE.md requires mnemonics to be unique among siblings. No accelerator —
     // there's no standard Windows Ctrl+ binding for "Export".
-    #[nwg_control(parent: collection_context_menu, text: "Ex&port...")]
+    #[nwg_control(parent: collection_context_menu, text: ui_labels::COLLECTION_MENU_EXPORT)]
     #[nwg_events(OnMenuItemSelected: [App::export_selected_collection])]
     collection_context_menu_export: nwg::MenuItem,
+
+    #[nwg_control(parent: collection_context_menu)]
+    collection_context_menu_sep_album: nwg::MenuSeparator,
+
+    /// Creates a new album from the collection and opens it docked (`create_album_from_collection`).
+    /// No accelerator — Windows has no standard key combination for this — so mnemonic only.
+    #[nwg_control(parent: collection_context_menu, text: ui_labels::COLLECTION_MENU_CREATE_ALBUM)]
+    #[nwg_events(OnMenuItemSelected: [App::create_album_from_collection])]
+    collection_context_menu_create_album: nwg::MenuItem,
+
+    #[nwg_control(parent: window, popup: true)]
+    album_context_menu: nwg::Menu,
+
+    #[nwg_control(parent: album_context_menu, text: ui_labels::ALBUM_MENU_OPEN)]
+    #[nwg_events(OnMenuItemSelected: [App::open_context_album])]
+    album_context_menu_open: nwg::MenuItem,
+
+    /// Opens the album with its Name box focused and selected — albums are renamed there.
+    #[nwg_control(parent: album_context_menu, text: ui_labels::ALBUM_MENU_RENAME)]
+    #[nwg_events(OnMenuItemSelected: [App::rename_context_album])]
+    album_context_menu_rename: nwg::MenuItem,
+
+    #[nwg_control(parent: album_context_menu, text: ui_labels::ALBUM_MENU_DELETE)]
+    #[nwg_events(OnMenuItemSelected: [App::delete_context_album])]
+    album_context_menu_delete: nwg::MenuItem,
 
     #[nwg_control(parent: context_frame, flags: "VISIBLE")]
     #[nwg_events(
@@ -887,6 +976,28 @@ pub struct App {
     #[nwg_events(OnButtonClick: [App::open_add_collection])]
     collections_page_add_button: nwg::Button,
 
+    // -- Album page --
+    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
+    album_page: nwg::Frame,
+
+    #[nwg_control(parent: album_page, text: "", v_align: nwg::VTextAlign::Top)]
+    album_details: nwg::Label,
+
+    #[nwg_control(parent: album_page, text: ui_labels::ALBUM_PAGE_OPEN)]
+    #[nwg_events(OnButtonClick: [App::album_page_open])]
+    album_open_button: nwg::Button,
+
+    #[nwg_control(parent: album_page, text: ui_labels::ALBUM_PAGE_DELETE)]
+    #[nwg_events(OnButtonClick: [App::album_page_delete])]
+    album_delete_button: nwg::Button,
+
+    // -- Albums summary page (Albums root) --
+    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
+    albums_page: nwg::Frame,
+
+    #[nwg_control(parent: albums_page, text: "", v_align: nwg::VTextAlign::Top)]
+    albums_summary: nwg::Label,
+
     // ---- Status bar ----
     #[nwg_control(parent: window)]
     status_bar: nwg::StatusBar,
@@ -909,6 +1020,8 @@ pub struct App {
     collection_page_layout: nwg::FlexboxLayout,
     events_page_layout: nwg::FlexboxLayout,
     collections_page_layout: nwg::FlexboxLayout,
+    album_page_layout: nwg::FlexboxLayout,
+    albums_page_layout: nwg::FlexboxLayout,
 }
 
 impl App {
@@ -922,9 +1035,13 @@ impl App {
         tree_icons::install(&self.nav_tree);
         self.build_layout();
         crate::ui_layout::fix_text_input_frames(&self.window.handle);
-        self.bind_viewer_host_resize();
+        self.bind_dock_host_resize();
+        // Both merged menus start out in the menu bar (declared children of `window`); take
+        // them out until a document docks.
         self.image_menu_shown.set(true);
-        self.set_image_menu_shown(false);
+        self.album_menu_shown.set(true);
+        self.set_merged_menu_shown(DockedDoc::Viewer, false);
+        self.set_merged_menu_shown(DockedDoc::Album, false);
 
         let face = system_face_color();
         for frame in [
@@ -939,6 +1056,8 @@ impl App {
             &self.collection_page,
             &self.events_page,
             &self.collections_page,
+            &self.album_page,
+            &self.albums_page,
         ] {
             panel_background::paint(frame, face);
         }
@@ -1093,16 +1212,16 @@ impl App {
     /// pane only while its View menu toggle is checked. A hidden pane is left out of the layout
     /// entirely (and its frame hidden), so the content area takes its width.
     ///
-    /// While the docked Image Viewer is showing, `viewer_host_frame` takes the place of both
-    /// the content area and the Properties pane (the viewer brings its own Properties pane).
+    /// While a docked document (Image Viewer or Album) is showing, `dock_host_frame` takes the
+    /// place of both the content area and the Properties pane (each brings its own).
     fn rebuild_body_layout(&self) {
         let show_library = self.view_library_pane.checked();
-        let show_viewer = self.viewer_host_shown.get();
+        let show_viewer = self.docked_shown.get().is_some();
         let show_properties = self.view_properties_pane.checked() && !show_viewer;
         self.nav_frame.set_visible(show_library);
         self.properties_frame.set_visible(show_properties);
         self.context_frame.set_visible(!show_viewer);
-        self.viewer_host_frame.set_visible(show_viewer);
+        self.dock_host_frame.set_visible(show_viewer);
 
         let mut builder = nwg::FlexboxLayout::builder()
             .parent(&self.body_frame)
@@ -1114,7 +1233,7 @@ impl App {
                 .child_size(Size { width: D::Percent(NAV_WIDTH_PERCENT), height: D::Auto })
                 .child_flex_shrink(0.0);
         }
-        let content: &nwg::Frame = if show_viewer { &self.viewer_host_frame } else { &self.context_frame };
+        let content: &nwg::Frame = if show_viewer { &self.dock_host_frame } else { &self.context_frame };
         builder = builder.child(content).child_size(Size { width: D::Auto, height: D::Auto }).child_flex_grow(1.0);
         if show_properties {
             builder = builder
@@ -1346,6 +1465,30 @@ impl App {
             .child_size(full_row(ROW_HEIGHT))
             .build(&self.collections_page_layout)
             .expect("Failed to build the Collections page layout");
+
+        nwg::FlexboxLayout::builder()
+            .parent(&self.album_page)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(0.0))
+            .child(&self.album_details)
+            .child_size(full_row(DETAILS_HEIGHT + CAPTION_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.album_open_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.album_delete_button)
+            .child_size(full_row(ROW_HEIGHT))
+            .build(&self.album_page_layout)
+            .expect("Failed to build the Album page layout");
+
+        nwg::FlexboxLayout::builder()
+            .parent(&self.albums_page)
+            .flex_direction(FlexDirection::Column)
+            .padding(uniform(0.0))
+            .child(&self.albums_summary)
+            .child_size(full_row(DETAILS_HEIGHT))
+            .build(&self.albums_page_layout)
+            .expect("Failed to build the Albums page layout");
     }
 
     /// The frame holding one Properties page.
@@ -1357,6 +1500,8 @@ impl App {
             PropertiesPage::Collection => &self.collection_page,
             PropertiesPage::EventsSummary => &self.events_page,
             PropertiesPage::CollectionsSummary => &self.collections_page,
+            PropertiesPage::Album => &self.album_page,
+            PropertiesPage::AlbumsSummary => &self.albums_page,
         }
     }
 
@@ -1422,9 +1567,10 @@ impl App {
             Some(ShortcutAction::Open) => self.file_load(),
             Some(ShortcutAction::Save) => self.file_save(),
             Some(ShortcutAction::SaveAs) => self.file_save_as(),
-            // While the docked Image Viewer is what's showing, Ctrl+W closes it (as Ctrl+F4 closes
-            // the active document in Visual Studio), wherever keyboard focus happens to be.
-            Some(ShortcutAction::CloseTab) if self.viewer_host_shown.get() => self.image_menu_close(),
+            // While a docked document is what's showing, Ctrl+W closes it (as Ctrl+F4 closes the
+            // active document in Visual Studio), wherever keyboard focus happens to be.
+            Some(ShortcutAction::CloseTab) if self.docked_shown.get() == Some(DockedDoc::Viewer) => self.image_menu_close(),
+            Some(ShortcutAction::CloseTab) if self.docked_shown.get() == Some(DockedDoc::Album) => self.album_menu_close(),
             Some(ShortcutAction::CloseTab) => self.close_active_tab(),
             None => {}
         }
@@ -1552,9 +1698,11 @@ impl App {
         self.event_tree_items.borrow_mut().clear();
         self.event_order.borrow_mut().clear();
         self.collection_tree_items.borrow_mut().clear();
+        self.album_tree_items.borrow_mut().clear();
         self.directory_tree_items.borrow_mut().clear();
         *self.events_root_item.borrow_mut() = None;
         *self.collections_root_item.borrow_mut() = None;
+        *self.albums_root_item.borrow_mut() = None;
 
         let project_name = self.current_project_path.borrow().as_ref().and_then(|p| project::project_name_from_path(p));
         let root = self.insert_tree_node(&nav_tree::project_label(project_name.as_deref()), None, nwg::TreeInsert::Last, collection_tree::PROJECT_PARAM);
@@ -1566,6 +1714,7 @@ impl App {
 
         let previous = self.selected_node.borrow().clone();
         self.reselect_tree_node(&previous);
+        self.close_album_if_gone();
         self.refresh_status_bar();
     }
 
@@ -1632,6 +1781,17 @@ impl App {
         }
         self.nav_tree.set_expand_state(&collections_root, nwg::ExpandState::Expand);
         *self.collections_root_item.borrow_mut() = Some(collections_root);
+
+        // A fixed "Albums" root, always present, with one leaf per album (id ascending), each
+        // carrying its album id as `lParam` — `collection_tree::classify` tells it from an event
+        // leaf by this parent.
+        let albums_root = self.insert_tree_node("Albums", Some(root), nwg::TreeInsert::Last, collection_tree::ALBUMS_ROOT_PARAM);
+        for album in db.list_albums().unwrap_or_default() {
+            let item = self.insert_tree_node(&album.name, Some(&albums_root), nwg::TreeInsert::Last, album.id as isize);
+            self.album_tree_items.borrow_mut().insert(album.id, item);
+        }
+        self.nav_tree.set_expand_state(&albums_root, nwg::ExpandState::Expand);
+        *self.albums_root_item.borrow_mut() = Some(albums_root);
     }
 
     /// Selects the tree node matching `node` (which fires `nav_tree_selection_changed`, filling
@@ -1645,6 +1805,8 @@ impl App {
             SelectedNode::Collection(id) => self.collection_tree_items.borrow().get(id).map(|i| i.handle),
             SelectedNode::EventsRoot => self.events_root_item.borrow().as_ref().map(|i| i.handle),
             SelectedNode::CollectionsRoot => self.collections_root_item.borrow().as_ref().map(|i| i.handle),
+            SelectedNode::Album(id) => self.album_tree_items.borrow().get(id).map(|i| i.handle),
+            SelectedNode::AlbumsRoot => self.albums_root_item.borrow().as_ref().map(|i| i.handle),
         };
         let handle = handle.or_else(|| self.project_tree_item.borrow().as_ref().map(|i| i.handle));
         if let Some(handle) = handle {
@@ -1696,6 +1858,8 @@ impl App {
             TreeNodeKind::Event(id) => SelectedNode::Event(id),
             TreeNodeKind::CollectionsRoot => SelectedNode::CollectionsRoot,
             TreeNodeKind::Collection(id) => SelectedNode::Collection(id),
+            TreeNodeKind::AlbumsRoot => SelectedNode::AlbumsRoot,
+            TreeNodeKind::Album(id) => SelectedNode::Album(id),
         }
     }
 
@@ -1729,6 +1893,8 @@ impl App {
             SelectedNode::Collection(id) => self.fill_collection_page(*id),
             SelectedNode::EventsRoot => self.fill_events_page(),
             SelectedNode::CollectionsRoot => self.fill_collections_page(),
+            SelectedNode::Album(id) => self.fill_album_page(*id),
+            SelectedNode::AlbumsRoot => self.fill_albums_page(),
         }
         self.show_properties_page(page);
     }
@@ -1803,6 +1969,26 @@ impl App {
         set_multiline_text(&self.events_summary, &properties_pane::events_summary(&events));
     }
 
+    fn fill_album_page(&self, album_id: i64) {
+        let loaded = {
+            let db = self.db.borrow();
+            db.as_ref().and_then(|db| {
+                let album = db.get_album(album_id).ok().flatten()?;
+                let collection = db.get_collection(album.collection_id).ok().flatten().map(|c| c.name).unwrap_or_default();
+                Some((album, collection))
+            })
+        };
+        let Some((album, collection_name)) = loaded else { return };
+        self.properties_title.set_text(&album.name);
+        set_multiline_text(&self.album_details, &properties_pane::album_details(&album, &collection_name));
+    }
+
+    fn fill_albums_page(&self) {
+        self.properties_title.set_text("Albums");
+        let count = self.db.borrow().as_ref().and_then(|db| db.list_albums().ok()).map(|a| a.len()).unwrap_or(0);
+        set_multiline_text(&self.albums_summary, &properties_pane::albums_summary(count));
+    }
+
     fn fill_collections_page(&self) {
         self.properties_title.set_text("Collections");
         let count = self.db.borrow().as_ref().and_then(|db| db.list_collections().ok()).map(|c| c.len()).unwrap_or(0);
@@ -1812,12 +1998,15 @@ impl App {
     /// Updates the status bar: the project's photo/event/collection counts, or what's running
     /// in the background while a scan or metadata read has the database checked out.
     fn refresh_status_bar(&self) {
-        // The docked Image Viewer has no status bar of its own; its photo/position line shows here.
-        if self.viewer_host_shown.get() {
-            if let Some(viewer) = self.current_viewer() {
-                self.status_bar.set_text(0, &viewer.status_line());
-                return;
-            }
+        // A docked Image Viewer or Album has no status bar of its own; its line shows here.
+        let docked_line = match self.docked_shown.get() {
+            Some(DockedDoc::Viewer) => self.current_viewer().map(|v| v.status_line()),
+            Some(DockedDoc::Album) => self.current_album().map(|a| a.status_line()),
+            None => None,
+        };
+        if let Some(line) = docked_line {
+            self.status_bar.set_text(0, &line);
+            return;
         }
         let activity = if self.scan_thread.borrow().is_some() {
             Some("Scanning\u{2026}")
@@ -1853,6 +2042,11 @@ impl App {
                 self.event_context_menu.popup(x, y);
             }
             TreeNodeKind::Collection(collection_id) => self.show_collection_context_menu(collection_id),
+            TreeNodeKind::Album(album_id) => {
+                *self.album_context_id.borrow_mut() = Some(album_id);
+                let (x, y) = nwg::GlobalCursor::position();
+                self.album_context_menu.popup(x, y);
+            }
             TreeNodeKind::Directory | TreeNodeKind::FileType => {
                 let Some((dir_name, image_type)) = self.tree_directory(&item, kind) else { return };
                 *self.nav_tree_context_dir.borrow_mut() = Some(dir_name);
@@ -1912,11 +2106,19 @@ impl App {
     fn delete_selected_collection(&self) {
         let Some(collection_id) = self.collection_context_id.borrow_mut().take() else { return };
 
+        let album_count = self
+            .db
+            .borrow()
+            .as_ref()
+            .and_then(|db| db.list_albums_for_collection(collection_id).ok())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let content = delete_collection_prompt(album_count);
         let choice = nwg::modal_message(
             &self.window,
             &nwg::MessageParams {
                 title: "PhotoMatic",
-                content: "Delete this collection? This cannot be undone.",
+                content: &content,
                 buttons: nwg::MessageButtons::YesNo,
                 icons: nwg::MessageIcons::Warning,
             },
@@ -2115,6 +2317,218 @@ impl App {
         let Some(item) = tree_hit_test_at_cursor(&app.nav_tree) else { return };
         if let TreeNodeKind::Event(event_id) = app.tree_node_kind(&item) {
             Self::open_event_tab(app, event_id);
+        }
+    }
+
+    /// Fired via `OnTreeViewDoubleClick`: double-clicking an album leaf opens the album.
+    fn nav_tree_double_click(&self) {
+        let Some(item) = tree_hit_test_at_cursor(&self.nav_tree) else { return };
+        if let TreeNodeKind::Album(album_id) = self.tree_node_kind(&item) {
+            self.open_album(album_id);
+        }
+    }
+
+    // ---- Albums ----
+
+    /// The `collection_context_menu`'s Create Album item: adds an album for the collection last
+    /// right-clicked (named after it, every other setting at its default), selects its new
+    /// Albums leaf, and opens it docked.
+    fn create_album_from_collection(&self) {
+        let Some(collection_id) = self.collection_context_id.borrow_mut().take() else { return };
+        let created = {
+            let db = self.db.borrow();
+            let Some(db) = db.as_ref() else { return };
+            let Some(collection) = db.get_collection(collection_id).ok().flatten() else { return };
+            db.create_album(collection_id, &album_view::default_album_name(&collection.name))
+        };
+        let album_id = match created {
+            Ok(id) => id,
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to create the album: {err}"));
+                return;
+            }
+        };
+        *self.selected_node.borrow_mut() = SelectedNode::Album(album_id);
+        self.refresh_nav_tree();
+        self.open_album(album_id);
+    }
+
+    fn selected_album(&self) -> Option<i64> {
+        match *self.selected_node.borrow() {
+            SelectedNode::Album(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn open_context_album(&self) {
+        if let Some(album_id) = self.album_context_id.borrow_mut().take() {
+            self.open_album(album_id);
+        }
+    }
+
+    fn rename_context_album(&self) {
+        if let Some(album_id) = self.album_context_id.borrow_mut().take() {
+            self.open_album(album_id);
+            if let Some(album) = self.current_album() {
+                album.focus_name();
+            }
+        }
+    }
+
+    fn delete_context_album(&self) {
+        if let Some(album_id) = self.album_context_id.borrow_mut().take() {
+            self.delete_album(album_id);
+        }
+    }
+
+    /// Album page: Open Album.
+    fn album_page_open(&self) {
+        if let Some(album_id) = self.selected_album() {
+            self.open_album(album_id);
+        }
+    }
+
+    /// Album page: Delete.
+    fn album_page_delete(&self) {
+        if let Some(album_id) = self.selected_album() {
+            self.delete_album(album_id);
+        }
+    }
+
+    /// Confirms, deletes the album, closes it if it is the one open, and refreshes the tree.
+    fn delete_album(&self, album_id: i64) {
+        let choice = nwg::modal_message(
+            &self.window,
+            &nwg::MessageParams {
+                title: "PhotoMatic",
+                content: "Delete this album? This cannot be undone. The collection and its photos are kept.",
+                buttons: nwg::MessageButtons::YesNo,
+                icons: nwg::MessageIcons::Warning,
+            },
+        );
+        if choice != nwg::MessageChoice::Yes {
+            return;
+        }
+        let result = {
+            let db = self.db.borrow();
+            let Some(db) = db.as_ref() else { return };
+            db.delete_album(album_id)
+        };
+        if let Err(err) = result {
+            nwg::simple_message("PhotoMatic", &format!("Failed to delete the album: {err}"));
+            return;
+        }
+        self.refresh_nav_tree();
+    }
+
+    /// Opens the album in the (single, reused) Album window: docked by default, or reloaded in
+    /// place if the window is already floating.
+    fn open_album(&self, album_id: i64) {
+        let session = {
+            let db = self.db.borrow();
+            let Some(db) = db.as_ref() else { return };
+            let Some(album) = db.get_album(album_id).ok().flatten() else { return };
+            let collection_name = db.get_collection(album.collection_id).ok().flatten().map(|c| c.name).unwrap_or_default();
+            let Some(db_path) = self.current_db_path.borrow().clone() else { return };
+            album_view::AlbumSession { album, collection_name, db_path }
+        };
+        let Some(view) = self.ensure_album() else { return };
+        view.load(session);
+        if !self.album_docked.get() && view.window.visible() {
+            if let Some(hwnd) = view.window.handle.hwnd() {
+                unsafe {
+                    winapi::um::winuser::SetForegroundWindow(hwnd);
+                }
+            }
+            view.focus();
+        } else {
+            self.dock_album();
+        }
+    }
+
+    /// Closes the Album window if the album it shows no longer exists in the open project —
+    /// deleted (directly or with its collection), or a different project opened (checked by
+    /// GUID, since another project can reuse the same row id).
+    fn close_album_if_gone(&self) {
+        let Some(view) = self.current_album() else { return };
+        let Some(shown) = view.album() else { return };
+        let still_there = {
+            let db = self.db.borrow();
+            let Some(db) = db.as_ref() else { return };
+            db.get_album(shown.id).ok().flatten().is_some_and(|a| a.guid == shown.guid)
+        };
+        if !still_there && view.window.visible() {
+            view.close();
+        }
+    }
+
+    /// The Album window, built on first use with a listener that routes its events here.
+    fn ensure_album(&self) -> Option<Rc<album_view::AlbumViewUi>> {
+        if let Some(album) = self.album.borrow().as_ref() {
+            return Some(album.clone());
+        }
+        let weak = self.self_weak.borrow().clone();
+        weak.upgrade()?;
+        let listener: album_view::AlbumListener = Rc::new(move |event| {
+            if let Some(app) = weak.upgrade() {
+                app.on_album_event(event);
+            }
+        });
+        let album = album_view::create(&self.window, listener);
+        *self.album.borrow_mut() = Some(album.clone());
+        Some(album)
+    }
+
+    fn current_album(&self) -> Option<Rc<album_view::AlbumViewUi>> {
+        self.album.borrow().clone()
+    }
+
+    fn on_album_event(&self, event: album_view::AlbumEvent) {
+        use album_view::AlbumEvent;
+        match event {
+            AlbumEvent::Closed => {
+                if self.album_docked.get() {
+                    self.show_docked(docking::dock_after_closing(self.docked_shown.get(), DockedDoc::Album));
+                }
+            }
+            AlbumEvent::ToggleDock => {
+                if self.album_docked.get() {
+                    self.pop_out_album();
+                } else {
+                    self.dock_album();
+                }
+            }
+            AlbumEvent::Moving => {
+                let dragged = self.current_album().and_then(|a| a.window.handle.hwnd());
+                self.update_dock_preview(dragged);
+            }
+            AlbumEvent::MoveEnded => {
+                if self.end_dock_drag() {
+                    self.dock_album();
+                }
+            }
+            AlbumEvent::UnhandledKey(key) => self.run_shortcut(key),
+            AlbumEvent::StatusChanged => {
+                if self.docked_shown.get() == Some(DockedDoc::Album) {
+                    self.refresh_status_bar();
+                }
+            }
+            AlbumEvent::SettingsChanged => self.album_settings_changed(),
+        }
+    }
+
+    /// Keeps the Library tree's album label, the Album page and the docked window title in step
+    /// with a setting just saved in the Album window.
+    fn album_settings_changed(&self) {
+        let Some(album) = self.current_album().and_then(|v| v.album()) else { return };
+        if let Some(item) = self.album_tree_items.borrow().get(&album.id) {
+            self.nav_tree.set_item_text(item, &album.name);
+        }
+        if self.selected_album() == Some(album.id) {
+            self.fill_album_page(album.id);
+        }
+        if self.docked_shown.get() == Some(DockedDoc::Album) {
+            self.refresh_window_title();
         }
     }
 
@@ -2591,7 +3005,7 @@ impl App {
         match event {
             ViewerEvent::Closed => {
                 if self.viewer_docked.get() {
-                    self.show_docked_viewer(false);
+                    self.show_docked(docking::dock_after_closing(self.docked_shown.get(), DockedDoc::Viewer));
                 }
             }
             ViewerEvent::ToggleDock => {
@@ -2602,27 +3016,39 @@ impl App {
                 }
             }
             ViewerEvent::Moving => {
-                let target = self.drag_dock_target();
-                let mut preview = self.dock_preview.borrow_mut();
-                if preview.is_none() && target.is_some() {
-                    *preview = docking::DockPreview::new();
-                }
                 let dragged = self.current_viewer().and_then(|v| v.window.handle.hwnd());
-                if let (Some(preview), Some(dragged)) = (preview.as_ref(), dragged) {
-                    preview.show(target, dragged);
-                }
+                self.update_dock_preview(dragged);
             }
             ViewerEvent::MoveEnded => {
-                if let Some(preview) = self.dock_preview.borrow().as_ref() {
-                    preview.show(None, std::ptr::null_mut());
-                }
-                if self.drag_dock_target().is_some() {
+                if self.end_dock_drag() {
                     self.dock_viewer();
                 }
             }
             ViewerEvent::UnhandledKey(key) => self.run_shortcut(key),
             ViewerEvent::StatusChanged => self.refresh_status_bar(),
         }
+    }
+
+    /// While a floating document (`dragged`) is dragged: shows the dock preview over the dock
+    /// area if the cursor is over it, hides it otherwise.
+    fn update_dock_preview(&self, dragged: Option<winapi::shared::windef::HWND>) {
+        let target = self.drag_dock_target();
+        let mut preview = self.dock_preview.borrow_mut();
+        if preview.is_none() && target.is_some() {
+            *preview = docking::DockPreview::new();
+        }
+        if let (Some(preview), Some(dragged)) = (preview.as_ref(), dragged) {
+            preview.show(target, dragged);
+        }
+    }
+
+    /// A floating document's drag ended: hides the preview, and says whether it was released
+    /// over the dock area (and so should dock).
+    fn end_dock_drag(&self) -> bool {
+        if let Some(preview) = self.dock_preview.borrow().as_ref() {
+            preview.show(None, std::ptr::null_mut());
+        }
+        self.drag_dock_target().is_some()
     }
 
     /// The dock area's screen rectangle if the cursor is over it right now (and Ctrl isn't held,
@@ -2643,19 +3069,20 @@ impl App {
         docking::is_dock_target((cursor.x, cursor.y), area, ctrl).then_some(area)
     }
 
-    /// Docks the viewer into `viewer_host_frame` (if it isn't already its child) and shows it
+    /// Docks the viewer into `dock_host_frame` (if it isn't already its child) and shows it
     /// there, replacing the Context Window and Properties pane.
     fn dock_viewer(&self) {
         let Some(viewer) = self.current_viewer() else { return };
-        let (Some(viewer_hwnd), Some(host)) = (viewer.window.handle.hwnd(), self.viewer_host_frame.handle.hwnd()) else {
+        let (Some(viewer_hwnd), Some(host)) = (viewer.window.handle.hwnd(), self.dock_host_frame.handle.hwnd()) else {
             return;
         };
+        self.hide_other_docked(DockedDoc::Viewer);
         if !self.viewer_docked.get() {
             if viewer.window.visible() {
                 self.viewer_float_rect.set(Some(docking::window_rect(viewer_hwnd)));
             }
             // The host must be laid out (visible) before the viewer is sized to fill it.
-            self.viewer_host_shown.set(true);
+            self.docked_shown.set(Some(DockedDoc::Viewer));
             self.rebuild_body_layout();
             let menu = docking::dock(viewer_hwnd, host);
             self.viewer_menu.set(menu as usize);
@@ -2663,19 +3090,92 @@ impl App {
             viewer.set_docked(true);
         }
         viewer.window.set_visible(true);
-        self.show_docked_viewer(true);
+        self.show_docked(Some(DockedDoc::Viewer));
         viewer.focus();
         // Docking by drag happens inside the drag's `WM_EXITSIZEMOVE`; the main window is
         // re-activated afterwards and restores its own last focus, so focus again once that's done.
         self.viewer_focus_notice.sender().notice();
     }
 
-    fn focus_docked_viewer(&self) {
-        if self.viewer_host_shown.get() {
-            if let Some(viewer) = self.current_viewer() {
-                viewer.focus();
+    fn focus_docked_document(&self) {
+        match self.docked_shown.get() {
+            Some(DockedDoc::Viewer) => {
+                if let Some(viewer) = self.current_viewer() {
+                    viewer.focus();
+                }
             }
+            Some(DockedDoc::Album) => {
+                if let Some(album) = self.current_album() {
+                    album.focus();
+                }
+            }
+            None => {}
         }
+    }
+
+    /// Before `showing` is shown docked: hides whichever other document is showing in the dock
+    /// host — it stays docked (and alive), just not visible, until opened again.
+    fn hide_other_docked(&self, showing: DockedDoc) {
+        match docking::docked_doc_to_hide(self.docked_shown.get(), showing) {
+            Some(DockedDoc::Viewer) => {
+                if let Some(viewer) = self.current_viewer() {
+                    viewer.window.set_visible(false);
+                }
+            }
+            Some(DockedDoc::Album) => {
+                if let Some(album) = self.current_album() {
+                    album.window.set_visible(false);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Docks the Album window into `dock_host_frame` (if it isn't already its child) and shows
+    /// it there in place of the Context Window and Properties pane — and of a docked viewer,
+    /// which is hidden meanwhile.
+    fn dock_album(&self) {
+        let Some(album) = self.current_album() else { return };
+        let (Some(album_hwnd), Some(host)) = (album.window.handle.hwnd(), self.dock_host_frame.handle.hwnd()) else {
+            return;
+        };
+        self.hide_other_docked(DockedDoc::Album);
+        if !self.album_docked.get() {
+            if album.window.visible() {
+                self.album_float_rect.set(Some(docking::window_rect(album_hwnd)));
+            }
+            self.docked_shown.set(Some(DockedDoc::Album));
+            self.rebuild_body_layout();
+            let menu = docking::dock(album_hwnd, host);
+            self.album_menu_bar.set(menu as usize);
+            self.album_docked.set(true);
+            album.set_docked(true);
+        }
+        album.window.set_visible(true);
+        self.show_docked(Some(DockedDoc::Album));
+        self.album_properties_pane.set_checked(album.properties_pane_shown());
+        album.focus();
+        self.viewer_focus_notice.sender().notice();
+    }
+
+    /// Pops the docked album out into its own window, where it last floated (or centered over
+    /// the main window the first time).
+    fn pop_out_album(&self) {
+        let Some(album) = self.current_album() else { return };
+        let (Some(album_hwnd), Some(owner)) = (album.window.handle.hwnd(), self.window.handle.hwnd()) else { return };
+        if !self.album_docked.get() {
+            return;
+        }
+        self.show_docked(docking::dock_after_closing(self.docked_shown.get(), DockedDoc::Album));
+        let rect = self
+            .album_float_rect
+            .get()
+            .unwrap_or_else(|| docking::centered_rect(docking::window_rect(owner), docking::DEFAULT_FLOAT_SIZE));
+        docking::float(album_hwnd, owner, self.album_menu_bar.get() as winapi::shared::windef::HMENU, rect);
+        self.album_docked.set(false);
+        album.set_docked(false);
+        dark_mode::apply_title_bar(&album.window, self.dark.get());
+        album.focus();
     }
 
     /// Pops the docked viewer out into its own window, owned by the main window, where it last
@@ -2686,7 +3186,7 @@ impl App {
         if !self.viewer_docked.get() {
             return;
         }
-        self.show_docked_viewer(false);
+        self.show_docked(docking::dock_after_closing(self.docked_shown.get(), DockedDoc::Viewer));
         let rect = self
             .viewer_float_rect
             .get()
@@ -2708,38 +3208,59 @@ impl App {
         viewer.focus();
     }
 
-    /// Switches the main window between showing the docked viewer (host frame laid out, Image
-    /// menu merged in, "<title> - PhotoMatic" caption) and its normal content.
-    fn show_docked_viewer(&self, shown: bool) {
-        self.viewer_host_shown.set(shown);
+    /// Switches the main window between showing a docked document (host frame laid out, its
+    /// menu merged in, "<title> - PhotoMatic" caption) and, for `None`, its normal content.
+    fn show_docked(&self, doc: Option<DockedDoc>) {
+        self.docked_shown.set(doc);
         self.rebuild_body_layout();
-        self.set_image_menu_shown(shown);
-        let viewer_title = if shown { self.current_viewer().map(|v| v.window.text()) } else { None };
-        self.window.set_text(&docking::docked_window_title(viewer_title.as_deref().unwrap_or(""), APP_TITLE));
+        // Take a menu out before putting the other in, so "before Help" stays right for both.
+        for (menu, shown) in [(DockedDoc::Viewer, doc == Some(DockedDoc::Viewer)), (DockedDoc::Album, doc == Some(DockedDoc::Album))] {
+            if !shown {
+                self.set_merged_menu_shown(menu, false);
+            }
+        }
+        if let Some(doc) = doc {
+            self.set_merged_menu_shown(doc, true);
+        }
+        self.refresh_window_title();
         self.refresh_status_bar();
     }
 
-    /// Merges the Image menu into the menu bar before Help, or takes it out again (keeping the
-    /// menu itself, and with it NWG's item ids, intact).
-    fn set_image_menu_shown(&self, shown: bool) {
+    /// "<docked document's title> - PhotoMatic" while one is showing docked, else "PhotoMatic".
+    fn refresh_window_title(&self) {
+        let title = match self.docked_shown.get() {
+            Some(DockedDoc::Viewer) => self.current_viewer().map(|v| v.window.text()),
+            Some(DockedDoc::Album) => self.current_album().map(|a| a.window.text()),
+            None => None,
+        };
+        self.window.set_text(&docking::docked_window_title(title.as_deref().unwrap_or(""), APP_TITLE));
+    }
+
+    /// Merges `doc`'s menu (Image or Album) into the menu bar before Help, or takes it out again
+    /// (keeping the menu itself, and with it NWG's item ids, intact).
+    fn set_merged_menu_shown(&self, doc: DockedDoc, shown: bool) {
         use winapi::um::winuser::{
             DrawMenuBar, GetMenu, GetMenuItemCount, GetSubMenu, InsertMenuW, RemoveMenu, MF_BYPOSITION, MF_POPUP,
             MF_STRING,
         };
-        if self.image_menu_shown.get() == shown {
+        let (menu, label, flag) = match doc {
+            DockedDoc::Viewer => (&self.image_menu, ui_labels::IMAGE_MENU, &self.image_menu_shown),
+            DockedDoc::Album => (&self.album_menu, ui_labels::ALBUM_MENU, &self.album_menu_shown),
+        };
+        if flag.get() == shown {
             return;
         }
-        let (Some(window), Some((_, submenu))) = (self.window.handle.hwnd(), self.image_menu.handle.hmenu()) else {
+        let (Some(window), Some((_, submenu))) = (self.window.handle.hwnd(), menu.handle.hmenu()) else {
             return;
         };
         unsafe {
             let bar = GetMenu(window);
             let count = GetMenuItemCount(bar).max(0);
             if shown {
-                let text: Vec<u16> = ui_labels::IMAGE_MENU.encode_utf16().chain(std::iter::once(0)).collect();
+                let text: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
                 InsertMenuW(
                     bar,
-                    docking::image_menu_position(count as u32),
+                    docking::document_menu_position(count as u32),
                     MF_BYPOSITION | MF_POPUP | MF_STRING,
                     submenu as usize,
                     text.as_ptr(),
@@ -2749,20 +3270,22 @@ impl App {
             }
             DrawMenuBar(window);
         }
-        self.image_menu_shown.set(shown);
+        flag.set(shown);
     }
 
-    /// Keeps the docked viewer filling `viewer_host_frame` whenever the layout resizes it.
-    fn bind_viewer_host_resize(&self) {
+    /// Keeps every docked document (shown or hidden) filling `dock_host_frame` whenever the
+    /// layout resizes it, so one shown again later is already the right size.
+    fn bind_dock_host_resize(&self) {
         use winapi::shared::minwindef::{HIWORD, LOWORD, TRUE};
-        use winapi::um::winuser::{GetWindow, MoveWindow, GW_CHILD, WM_SIZE};
+        use winapi::um::winuser::{GetWindow, MoveWindow, GW_CHILD, GW_HWNDNEXT, WM_SIZE};
         const HOST_RESIZE_HANDLER_ID: usize = 0x5054_0003;
-        let _ = nwg::bind_raw_event_handler(&self.viewer_host_frame.handle, HOST_RESIZE_HANDLER_ID, |hwnd, msg, _w, l| {
+        let _ = nwg::bind_raw_event_handler(&self.dock_host_frame.handle, HOST_RESIZE_HANDLER_ID, |hwnd, msg, _w, l| {
             if msg == WM_SIZE {
                 unsafe {
-                    let child = GetWindow(hwnd, GW_CHILD);
-                    if !child.is_null() {
+                    let mut child = GetWindow(hwnd, GW_CHILD);
+                    while !child.is_null() {
                         MoveWindow(child, 0, 0, LOWORD(l as u32) as i32, HIWORD(l as u32) as i32, TRUE);
+                        child = GetWindow(child, GW_HWNDNEXT);
                     }
                 }
             }
@@ -2828,6 +3351,37 @@ impl App {
     fn image_menu_close(&self) {
         if let Some(viewer) = self.current_viewer() {
             viewer.close();
+        }
+    }
+
+    // ---- Album menu (merged while an album is docked) ----
+
+    fn album_menu_previous(&self) {
+        if let Some(album) = self.current_album() {
+            album.previous_pages();
+        }
+    }
+
+    fn album_menu_next(&self) {
+        if let Some(album) = self.current_album() {
+            album.next_pages();
+        }
+    }
+
+    fn album_menu_properties_pane(&self) {
+        if let Some(album) = self.current_album() {
+            album.toggle_properties_pane();
+            self.album_properties_pane.set_checked(album.properties_pane_shown());
+        }
+    }
+
+    fn album_menu_pop_out(&self) {
+        self.pop_out_album();
+    }
+
+    fn album_menu_close(&self) {
+        if let Some(album) = self.current_album() {
+            album.close();
         }
     }
 
@@ -3664,6 +4218,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_collection_prompt_names_the_albums_that_go_with_it() {
+        assert_eq!(delete_collection_prompt(0), "Delete this collection? This cannot be undone.");
+        assert!(delete_collection_prompt(1).contains("the album made from it"));
+        assert!(delete_collection_prompt(3).contains("the 3 albums made from it"));
+    }
 
     #[test]
     fn library_pane_takes_a_fifth_of_the_width_and_properties_a_fixed_column() {

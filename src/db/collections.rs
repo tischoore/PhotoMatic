@@ -90,10 +90,12 @@ pub fn update_collection(conn: &Connection, id: i64, name: &str, description: &s
     Ok(())
 }
 
-/// Deletes a collection and every `collection_images` row that referenced it, in one
-/// transaction — backs the tree view's Delete context menu item.
+/// Deletes a collection, every `collection_images` row that referenced it, and every album
+/// made from it (`album_settings`), in one transaction — backs the tree view's Delete context
+/// menu item.
 pub fn delete_collection(conn: &mut Connection, id: i64) -> Result<(), DbError> {
     let tx = conn.transaction().map_err(DbError::Sqlite)?;
+    tx.execute("DELETE FROM album_settings WHERE collection_id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
     tx.execute("DELETE FROM collection_images WHERE collection_id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
     tx.execute("DELETE FROM collections WHERE id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
     tx.commit().map_err(DbError::Sqlite)
@@ -454,6 +456,20 @@ mod tests {
         let link_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM collection_images WHERE collection_id = ?1", rusqlite::params![id], |row| row.get(0)).unwrap();
         assert_eq!(link_count, 0);
+    }
+
+    #[test]
+    fn delete_collection_also_deletes_its_albums_but_not_other_collections_albums() {
+        let mut conn = migrated_conn();
+        let doomed = create_collection(&conn, "Trip A", "", "a").unwrap();
+        let kept = create_collection(&conn, "Trip B", "", "b").unwrap();
+        crate::db::albums::create_album(&conn, doomed, "A album").unwrap();
+        let kept_album = crate::db::albums::create_album(&conn, kept, "B album").unwrap();
+
+        delete_collection(&mut conn, doomed).unwrap();
+
+        let remaining: Vec<i64> = crate::db::albums::list_albums(&conn).unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(remaining, vec![kept_album]);
     }
 
     #[test]

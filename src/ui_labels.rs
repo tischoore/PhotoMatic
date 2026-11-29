@@ -44,6 +44,13 @@ pub const IMAGE_MENU: &str = "&Image";
 pub const IMAGE_POP_OUT: &str = "Pop &Out";
 pub const IMAGE_CLOSE: &str = "Clos&e Viewer\tCtrl+W";
 
+// ---- Main window: Album menu ----
+// Merged into the menu bar (before Help) only while an Album is docked, the same way the Image
+// menu is for the Image Viewer; only one of the two is ever docked and showing at a time.
+pub const ALBUM_MENU: &str = "&Album";
+pub const ALBUM_POP_OUT: &str = "Pop &Out";
+pub const ALBUM_CLOSE: &str = "Clos&e Album\tCtrl+W";
+
 // ---- Main window: Help menu ----
 pub const HELP_ABOUT: &str = "&About";
 
@@ -82,6 +89,21 @@ pub const COLLECTION_PAGE_DELETE: &str = "De&lete";
 
 pub const EVENTS_PAGE_GENERATE: &str = "&Generate Events";
 pub const COLLECTIONS_PAGE_ADD: &str = "&Add Collection...";
+
+pub const ALBUM_PAGE_OPEN: &str = "&Open Album";
+pub const ALBUM_PAGE_DELETE: &str = "De&lete";
+
+// ---- Main window: Library tree context menus ----
+pub const COLLECTION_MENU_EDIT: &str = "&Edit";
+pub const COLLECTION_MENU_VIEW: &str = "&View";
+pub const COLLECTION_MENU_DELETE: &str = "&Delete";
+// "Ex&port", not "&Export": "&Edit" already claims E within this same menu.
+pub const COLLECTION_MENU_EXPORT: &str = "Ex&port...";
+pub const COLLECTION_MENU_CREATE_ALBUM: &str = "Create &Album";
+
+pub const ALBUM_MENU_OPEN: &str = "&Open";
+pub const ALBUM_MENU_RENAME: &str = "&Rename";
+pub const ALBUM_MENU_DELETE: &str = "&Delete";
 
 /// The Project menu's Generate/Update MetaData item: "Generate MetaData" until the project's
 /// default collection has been created for the first time, then "Update MetaData", reflecting
@@ -123,6 +145,29 @@ pub const VIEWER_VIEW_PROPERTIES_PANE: &str = "&Properties Pane";
 pub const VIEWER_VIEW_DOCK: &str = "&Dock";
 
 pub const VIEWER_HELP_ABOUT: &str = "&About";
+
+// ---- Album window: menu bar ----
+pub const ALBUM_FILE_MENU: &str = "&File";
+pub const ALBUM_VIEW_MENU: &str = "&View";
+pub const ALBUM_HELP_MENU: &str = "&Help";
+
+pub const ALBUM_FILE_CLOSE: &str = "&Close\tCtrl+W";
+pub const ALBUM_VIEW_PREVIOUS: &str = "Pre&vious Pages\tPgUp";
+pub const ALBUM_VIEW_NEXT: &str = "&Next Pages\tPgDn";
+pub const ALBUM_VIEW_PROPERTIES_PANE: &str = "&Properties Pane";
+pub const ALBUM_VIEW_DOCK: &str = "&Dock";
+pub const ALBUM_HELP_ABOUT: &str = "&About";
+
+// ---- Album window: toolbar and Properties pane controls ----
+// Like the viewer's, these must not collide with the main window's menu bar (with the Album
+// menu merged in) while docked: F/E/V/P/A/H are taken there.
+pub const ALBUM_PREVIOUS: &str = "\u{25C0} Previo&us";
+pub const ALBUM_NEXT: &str = "Ne&xt \u{25B6}";
+/// The forward control on the last spread of an album without a page limit: the "+".
+pub const ALBUM_ADD_PAGES: &str = "+ Add Pa&ges";
+pub const ALBUM_PORTRAIT: &str = "Portrai&t";
+pub const ALBUM_LANDSCAPE: &str = "&Landscape";
+pub const ALBUM_DOUBLE_SIDED: &str = "&Double-sided";
 
 // ---- Image Viewer: toolbar and Properties pane controls ----
 // Not "&Prev": while docked, the viewer's controls share Alt+letters with the main window's
@@ -256,6 +301,56 @@ mod tests {
             IMAGE_CLOSE,
         ];
         assert!(duplicates(&items).is_empty(), "duplicate mnemonic in {items:?}");
+    }
+
+    const ALBUM_CONTROLS: [&str; 7] =
+        [ALBUM_PREVIOUS, ALBUM_NEXT, ALBUM_ADD_PAGES, ALBUM_PORTRAIT, ALBUM_LANDSCAPE, ALBUM_DOUBLE_SIDED, ALBUM_MENU];
+
+    #[test]
+    fn floating_album_menu_bar_and_controls_have_unique_mnemonics() {
+        let labels = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &ALBUM_CONTROLS[..6]);
+        assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
+    }
+
+    /// Docked, the album's controls sit under the main window's menu bar with the Album menu
+    /// merged in (`ALBUM_CONTROLS` ends with it).
+    #[test]
+    fn docked_album_controls_are_unique_against_the_merged_menu_bar() {
+        let labels = with_menu_bar(&MAIN_MENU_BAR, &ALBUM_CONTROLS);
+        assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
+    }
+
+    #[test]
+    fn every_album_menu_has_unique_item_mnemonics() {
+        for items in [
+            &[ALBUM_FILE_CLOSE][..],
+            &[ALBUM_VIEW_PREVIOUS, ALBUM_VIEW_NEXT, ALBUM_VIEW_PROPERTIES_PANE, ALBUM_VIEW_DOCK][..],
+            &[ALBUM_HELP_ABOUT][..],
+            &[ALBUM_VIEW_PREVIOUS, ALBUM_VIEW_NEXT, ALBUM_VIEW_PROPERTIES_PANE, ALBUM_POP_OUT, ALBUM_CLOSE][..],
+        ] {
+            assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");
+        }
+    }
+
+    #[test]
+    fn the_image_and_album_menus_have_distinct_mnemonics() {
+        assert!(duplicates(&[FILE_MENU, EDIT_MENU, VIEW_MENU, PROJECT_MENU, IMAGE_MENU, ALBUM_MENU, HELP_MENU]).is_empty());
+    }
+
+    #[test]
+    fn library_tree_context_menus_have_unique_item_mnemonics() {
+        for items in [
+            &[COLLECTION_MENU_EDIT, COLLECTION_MENU_VIEW, COLLECTION_MENU_DELETE, COLLECTION_MENU_EXPORT, COLLECTION_MENU_CREATE_ALBUM][..],
+            &[ALBUM_MENU_OPEN, ALBUM_MENU_RENAME, ALBUM_MENU_DELETE][..],
+        ] {
+            assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");
+        }
+    }
+
+    #[test]
+    fn album_properties_page_is_unique_against_the_menu_bar() {
+        let labels = with_menu_bar(&MAIN_MENU_BAR, &[ALBUM_PAGE_OPEN, ALBUM_PAGE_DELETE]);
+        assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
     }
 
     #[test]

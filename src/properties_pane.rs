@@ -1,7 +1,7 @@
 use chrono::NaiveDateTime;
 
 use crate::collection_tree::TreeNodeKind;
-use crate::db::models::{CollectionRecord, EventSummary, EventType, ImageRecord};
+use crate::db::models::{AlbumRecord, CollectionRecord, EventSummary, EventType, ImageRecord};
 
 /// Which page the main window's right-hand Properties pane shows. Exactly one is visible at a
 /// time, chosen from the Library tree's current selection by `page_for`.
@@ -20,18 +20,24 @@ pub enum PropertiesPage {
     EventsSummary,
     /// The Collections root: collection count plus Add Collection.
     CollectionsSummary,
+    /// One album: its collection and settings plus Open Album/Delete.
+    Album,
+    /// The Albums root: album count plus how to create one.
+    AlbumsSummary,
 }
 
 impl PropertiesPage {
     /// Every page, in the order they're built — `App::show_properties_page` hides every entry
     /// here except the one being shown.
-    pub const ALL: [PropertiesPage; 6] = [
+    pub const ALL: [PropertiesPage; 8] = [
         PropertiesPage::Project,
         PropertiesPage::Directory,
         PropertiesPage::Event,
         PropertiesPage::Collection,
         PropertiesPage::EventsSummary,
         PropertiesPage::CollectionsSummary,
+        PropertiesPage::Album,
+        PropertiesPage::AlbumsSummary,
     ];
 }
 
@@ -45,6 +51,8 @@ pub fn page_for(kind: TreeNodeKind) -> PropertiesPage {
         TreeNodeKind::Collection(_) => PropertiesPage::Collection,
         TreeNodeKind::EventsRoot | TreeNodeKind::EventType => PropertiesPage::EventsSummary,
         TreeNodeKind::CollectionsRoot => PropertiesPage::CollectionsSummary,
+        TreeNodeKind::Album(_) => PropertiesPage::Album,
+        TreeNodeKind::AlbumsRoot => PropertiesPage::AlbumsSummary,
     }
 }
 
@@ -144,6 +152,35 @@ pub fn collections_summary(collection_count: usize) -> String {
     }
 }
 
+/// The Album page's details: the collection it was made from and its page settings.
+pub fn album_details(album: &AlbumRecord, collection_name: &str) -> String {
+    use crate::album_layout::{format_margin, paper_size, Orientation};
+    let paper = paper_size(&album.paper_size);
+    let orientation = match Orientation::from_key(&album.orientation) {
+        Orientation::Landscape => "Landscape",
+        Orientation::Portrait => "Portrait",
+    };
+    let pages = if album.page_count == 1 { "1 page".to_string() } else { format!("{} pages", album.page_count) };
+    let limit = if album.page_limit.is_none() { " (no limit)" } else { "" };
+    let sides = if album.double_sided { "Double-sided" } else { "Single-sided" };
+    [
+        format!("Collection: {collection_name}"),
+        format!("Paper: {}, {orientation}", paper.label),
+        format!("Safe margin: {} mm", format_margin(album.margin_mm)),
+        format!("{pages}{limit}, {sides}"),
+    ]
+    .join("\r\n")
+}
+
+/// The Albums page's details: how many albums exist, or how to create one.
+pub fn albums_summary(album_count: usize) -> String {
+    match album_count {
+        0 => "No albums yet. Right-click a collection and choose Create Album.".to_string(),
+        1 => "1 album".to_string(),
+        n => format!("{n} albums"),
+    }
+}
+
 /// The main window's status bar text: what's running in the background when something is
 /// (a scan or metadata read has the database checked out, so counts aren't available then),
 /// otherwise the open project's photo/event/collection counts, or "Ready" with no database.
@@ -166,6 +203,49 @@ pub fn status_text(counts: Option<(i64, usize, usize)>, activity: Option<&str>) 
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+
+    fn album() -> AlbumRecord {
+        AlbumRecord {
+            id: 1,
+            guid: "g".to_string(),
+            collection_id: 1,
+            name: "Trip".to_string(),
+            paper_size: "A4".to_string(),
+            orientation: "portrait".to_string(),
+            margin_mm: 10.0,
+            page_count: 3,
+            page_limit: None,
+            double_sided: true,
+            current_page: 1,
+        }
+    }
+
+    #[test]
+    fn album_details_list_the_collection_and_page_settings() {
+        assert_eq!(
+            album_details(&album(), "Rome"),
+            "Collection: Rome\r\nPaper: A4 (210 \u{d7} 297 mm), Portrait\r\nSafe margin: 10 mm\r\n3 pages (no limit), Double-sided"
+        );
+    }
+
+    #[test]
+    fn album_details_show_a_fixed_page_count_and_single_sided() {
+        let fixed = AlbumRecord {
+            page_limit: Some(1),
+            page_count: 1,
+            double_sided: false,
+            orientation: "landscape".to_string(),
+            ..album()
+        };
+        assert!(album_details(&fixed, "Rome").ends_with("Landscape\r\nSafe margin: 10 mm\r\n1 page, Single-sided"));
+    }
+
+    #[test]
+    fn albums_summary_counts_or_hints() {
+        assert_eq!(albums_summary(0), "No albums yet. Right-click a collection and choose Create Album.");
+        assert_eq!(albums_summary(1), "1 album");
+        assert_eq!(albums_summary(4), "4 albums");
+    }
 
     #[test]
     fn status_text_prefers_the_running_activity() {
@@ -197,6 +277,8 @@ mod tests {
         assert_eq!(page_for(TreeNodeKind::EventsRoot), PropertiesPage::EventsSummary);
         assert_eq!(page_for(TreeNodeKind::EventType), PropertiesPage::EventsSummary);
         assert_eq!(page_for(TreeNodeKind::CollectionsRoot), PropertiesPage::CollectionsSummary);
+        assert_eq!(page_for(TreeNodeKind::Album(4)), PropertiesPage::Album);
+        assert_eq!(page_for(TreeNodeKind::AlbumsRoot), PropertiesPage::AlbumsSummary);
     }
 
     #[test]

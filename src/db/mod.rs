@@ -1,3 +1,4 @@
+mod albums;
 mod collections;
 mod directories;
 mod events;
@@ -272,10 +273,41 @@ impl ProjectDb {
         collections::update_collection(&self.conn, id, name, description, shortcut)
     }
 
-    /// Deletes a collection and every `collection_images` row that referenced it — backs
-    /// the Left Navigation tree's Delete context menu item.
+    /// Deletes a collection, every `collection_images` row that referenced it and every
+    /// album made from it — backs the Left Navigation tree's Delete context menu item.
     pub fn delete_collection(&mut self, id: i64) -> Result<(), DbError> {
         collections::delete_collection(&mut self.conn, id)
+    }
+
+    /// Creates an album for `collection_id` with default settings and a new GUID — backs the
+    /// collection context menu's Create Album. Returns its new id.
+    pub fn create_album(&self, collection_id: i64, name: &str) -> Result<i64, DbError> {
+        albums::create_album(&self.conn, collection_id, name)
+    }
+
+    /// A single album by id.
+    pub fn get_album(&self, id: i64) -> Result<Option<models::AlbumRecord>, DbError> {
+        albums::get_album(&self.conn, id)
+    }
+
+    /// Every album, ordered by id ascending — backs the Library tree's Albums node.
+    pub fn list_albums(&self) -> Result<Vec<models::AlbumRecord>, DbError> {
+        albums::list_albums(&self.conn)
+    }
+
+    /// Every album made from `collection_id` — counted in the collection Delete confirmation.
+    pub fn list_albums_for_collection(&self, collection_id: i64) -> Result<Vec<models::AlbumRecord>, DbError> {
+        albums::list_albums_for_collection(&self.conn, collection_id)
+    }
+
+    /// Saves an album's editable settings — backs the Album window's Properties pane.
+    pub fn update_album(&self, album: &models::AlbumRecord) -> Result<(), DbError> {
+        albums::update_album(&self.conn, album)
+    }
+
+    /// Deletes one album — backs the Albums tree node's Delete context menu item.
+    pub fn delete_album(&self, id: i64) -> Result<(), DbError> {
+        albums::delete_album(&self.conn, id)
     }
 
     /// Every collection, ordered by id ascending — backs the Left Navigation tree's
@@ -450,7 +482,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 15);
+        assert_eq!(db.schema_version().unwrap(), 16);
 
         std::fs::remove_file(&path).ok();
     }

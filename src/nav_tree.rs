@@ -141,6 +141,8 @@ pub fn node_icon(kind: TreeNodeKind) -> NodeIcon {
         TreeNodeKind::Event(_) => NodeIcon::Files,
         TreeNodeKind::CollectionsRoot => NodeIcon::StuffedFolder,
         TreeNodeKind::Collection(_) => NodeIcon::Pictures,
+        TreeNodeKind::AlbumsRoot => NodeIcon::StuffedFolder,
+        TreeNodeKind::Album(_) => NodeIcon::Document,
     }
 }
 
@@ -243,6 +245,8 @@ mod tests {
         assert_eq!(node_icon(TreeNodeKind::Event(4)), NodeIcon::Files);
         assert_eq!(node_icon(TreeNodeKind::CollectionsRoot), NodeIcon::StuffedFolder);
         assert_eq!(node_icon(TreeNodeKind::Collection(2)), NodeIcon::Pictures);
+        assert_eq!(node_icon(TreeNodeKind::AlbumsRoot), NodeIcon::StuffedFolder);
+        assert_eq!(node_icon(TreeNodeKind::Album(2)), NodeIcon::Document);
     }
 
     #[test]

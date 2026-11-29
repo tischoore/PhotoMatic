@@ -21,7 +21,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0013_add_image_color_correction.sql")),
             M::up(include_str!("migrations/0014_add_image_corrected_date_taken.sql")),
             M::up(include_str!("migrations/0015_add_image_color_blend.sql")),
-            // M::up(include_str!("migrations/0016_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0016_add_album_settings.sql")),
+            // M::up(include_str!("migrations/0017_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -177,5 +178,23 @@ mod tests {
         let color_blend: Option<f64> =
             conn.query_row("SELECT color_blend FROM images WHERE key = 'a'", [], |row| row.get(0)).unwrap();
         assert_eq!(color_blend, None);
+    }
+
+    /// A database at schema version 15 (everything before albums existed) gains an empty
+    /// `album_settings` table, and its existing collections are untouched.
+    #[test]
+    fn upgrading_a_pre_album_database_adds_an_empty_album_settings_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations_through_0013().to_latest(&mut conn).unwrap();
+        conn.execute_batch(include_str!("migrations/0014_add_image_corrected_date_taken.sql")).unwrap();
+        conn.execute_batch(include_str!("migrations/0015_add_image_color_blend.sql")).unwrap();
+        conn.pragma_update(None, "user_version", 15).unwrap();
+        conn.execute("INSERT INTO collections (name, description, shortcut) VALUES ('Trip', '', 't')", []).unwrap();
+
+        apply(&mut conn).unwrap();
+
+        let albums: i64 = conn.query_row("SELECT COUNT(*) FROM album_settings", [], |row| row.get(0)).unwrap();
+        let collections: i64 = conn.query_row("SELECT COUNT(*) FROM collections", [], |row| row.get(0)).unwrap();
+        assert_eq!((albums, collections), (0, 1));
     }
 }

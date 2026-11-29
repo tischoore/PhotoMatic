@@ -2038,13 +2038,13 @@ const POP_OUT_GLYPH: &str = "\u{E740}";
 const DOCK_GLYPH: &str = "\u{E73F}";
 
 /// The first installed system icon font from `ICON_FONT_FAMILIES`, if any.
-fn icon_font_family(installed: &[String]) -> Option<&'static str> {
+pub fn icon_font_family(installed: &[String]) -> Option<&'static str> {
     ICON_FONT_FAMILIES.iter().copied().find(|family| installed.iter().any(|f| f.eq_ignore_ascii_case(family)))
 }
 
 /// The Pop Out/Dock button's face: a full-screen glyph while docked (pop out), a back-to-window
 /// glyph while floating (dock), or plain words when no icon font is installed.
-fn dock_button_text(docked: bool, has_icon_font: bool) -> &'static str {
+pub fn dock_button_text(docked: bool, has_icon_font: bool) -> &'static str {
     match (docked, has_icon_font) {
         (true, true) => POP_OUT_GLYPH,
         (false, true) => DOCK_GLYPH,
@@ -2054,7 +2054,7 @@ fn dock_button_text(docked: bool, has_icon_font: bool) -> &'static str {
 }
 
 /// The Pop Out/Dock button's tooltip, naming the action and its menu twin.
-fn dock_button_tooltip(docked: bool) -> &'static str {
+pub fn dock_button_tooltip(docked: bool) -> &'static str {
     if docked {
         "Pop Out into its own window (Image > Pop Out)"
     } else {

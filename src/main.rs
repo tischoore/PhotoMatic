@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about_modal;
+mod album_layout;
+mod album_shortcuts;
+mod album_view;
 mod app;
 mod collection_modal;
 mod collection_tree;

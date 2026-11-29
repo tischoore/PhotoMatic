@@ -17,6 +17,8 @@ pub enum TreeNodeKind {
     Event(i64),
     CollectionsRoot,
     Collection(i64),
+    AlbumsRoot,
+    Album(i64),
 }
 
 /// `lParam` of the single Project root node every other node hangs off.
@@ -27,6 +29,9 @@ pub const EVENTS_ROOT_PARAM: isize = isize::MIN + 1;
 pub const COLLECTIONS_ROOT_PARAM: isize = isize::MIN + 2;
 /// `lParam` of every event-type node (Tight Burst/Session/Multi-hour) under the Events root.
 pub const EVENT_TYPE_PARAM: isize = isize::MIN + 3;
+/// `lParam` of the fixed "Albums" root node. Its album leaves carry their (positive) album id,
+/// told apart from an event leaf's positive id by this parent — see `classify`.
+pub const ALBUMS_ROOT_PARAM: isize = isize::MIN + 4;
 
 /// Encodes a collection id as a tree item's `lParam`. `collections.id` (an `INTEGER PRIMARY
 /// KEY`) is always >= 1, so this can never produce `0` and collide with a node that carries
@@ -44,6 +49,9 @@ pub fn classify(param: isize, parent_param: Option<isize>) -> TreeNodeKind {
         EVENTS_ROOT_PARAM => TreeNodeKind::EventsRoot,
         COLLECTIONS_ROOT_PARAM => TreeNodeKind::CollectionsRoot,
         EVENT_TYPE_PARAM => TreeNodeKind::EventType,
+        ALBUMS_ROOT_PARAM => TreeNodeKind::AlbumsRoot,
+        // Checked before the event arm: an album leaf's id is positive too.
+        p if p > 0 && parent_param == Some(ALBUMS_ROOT_PARAM) => TreeNodeKind::Album(p as i64),
         p if p > 0 => TreeNodeKind::Event(p as i64),
         p if p < 0 => TreeNodeKind::Collection(-p as i64),
         _ if parent_param == Some(PROJECT_PARAM) || parent_param.is_none() => TreeNodeKind::Directory,
@@ -86,6 +94,17 @@ mod tests {
     #[test]
     fn zero_param_under_a_directory_is_a_file_type() {
         assert_eq!(classify(0, Some(0)), TreeNodeKind::FileType);
+    }
+
+    #[test]
+    fn a_positive_param_under_the_albums_root_is_an_album_not_an_event() {
+        assert_eq!(classify(7, Some(ALBUMS_ROOT_PARAM)), TreeNodeKind::Album(7));
+        assert_eq!(classify(7, Some(EVENT_TYPE_PARAM)), TreeNodeKind::Event(7));
+    }
+
+    #[test]
+    fn the_albums_root_sentinel_decodes_as_the_albums_root() {
+        assert_eq!(classify(ALBUMS_ROOT_PARAM, Some(PROJECT_PARAM)), TreeNodeKind::AlbumsRoot);
     }
 
     #[test]
