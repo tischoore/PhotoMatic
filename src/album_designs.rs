@@ -426,6 +426,22 @@ pub fn rescale(area: &DesignAreaRecord, kind: DesignKind, old_page_mm: (f64, f64
     with_geom(&scaled_record, fit_into(&scaled, design_extent(kind, new_page_mm)))
 }
 
+// ---- Paint order ----
+
+/// What the canvas and the Designs strip thumbnails draw, bottom to top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasLayer {
+    /// The white pages and their frames.
+    Pages,
+    /// The photo areas: placed photos, borders, outlines and letters.
+    Areas,
+    /// The red safe-margin lines, always on top so they stay visible over photos and borders.
+    SafeMargin,
+}
+
+/// The order `CanvasLayer`s are drawn in.
+pub const CANVAS_PAINT_ORDER: [CanvasLayer; 3] = [CanvasLayer::Pages, CanvasLayer::Areas, CanvasLayer::SafeMargin];
+
 // ---- Rounded corners ----
 
 /// The largest corner radius an area of `size` (mm) can take: half its shorter side, where
@@ -1664,6 +1680,13 @@ mod tests {
 
     fn rect(center: Point, size: (f64, f64), rotation_deg: f64) -> Geom {
         Geom { center, size, rotation_deg }
+    }
+
+    #[test]
+    fn the_safe_margin_is_drawn_on_top_of_everything() {
+        assert_eq!(CANVAS_PAINT_ORDER.last(), Some(&CanvasLayer::SafeMargin));
+        let at = |layer| CANVAS_PAINT_ORDER.iter().position(|l| *l == layer).unwrap();
+        assert!(at(CanvasLayer::Pages) < at(CanvasLayer::Areas));
     }
 
     #[test]

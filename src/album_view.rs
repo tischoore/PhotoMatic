@@ -17,7 +17,7 @@ use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 use nwg::NativeUi;
 use winapi::shared::windef::{HDC, HWND};
 
-use crate::album_designs::{self, AlbumMode, Context, DesignForward, DesignKind, Effect, Geom, Tool};
+use crate::album_designs::{self, AlbumMode, CanvasLayer, Context, DesignForward, DesignKind, Effect, Geom, Tool};
 use crate::album_layout::{self, CanvasLayout, Forward, Orientation, PxRect, Spread, TickKind};
 use crate::album_shortcuts::{self, AlbumAction};
 use crate::db;
@@ -1937,19 +1937,28 @@ impl AlbumView {
         let page_mm = here.page_mm;
         let layout = album_layout::canvas_layout((w, h), page_mm, here.spread, here.double_sided);
 
-        for (_, page) in &layout.pages {
-            fill(dc, *page, sys_brush(COLOR_WINDOW));
-            frame(dc, *page, sys_brush(COLOR_BTNSHADOW));
-            let safe = album_layout::margin_rect(*page, album.margin_mm, layout.scale);
-            with_pen(dc, MARGIN_COLOR, || {
-                line(dc, (page.left, safe.top), (page.right, safe.top));
-                line(dc, (page.left, safe.bottom), (page.right, safe.bottom));
-                line(dc, (safe.left, page.top), (safe.left, page.bottom));
-                line(dc, (safe.right, page.top), (safe.right, page.bottom));
-            });
+        for layer in album_designs::CANVAS_PAINT_ORDER {
+            match layer {
+                CanvasLayer::Pages => {
+                    for (_, page) in &layout.pages {
+                        fill(dc, *page, sys_brush(COLOR_WINDOW));
+                        frame(dc, *page, sys_brush(COLOR_BTNSHADOW));
+                    }
+                }
+                CanvasLayer::Areas => self.draw_areas(dc, &layout, (!design_mode).then_some(here.first_page)),
+                CanvasLayer::SafeMargin => {
+                    for (_, page) in &layout.pages {
+                        let safe = album_layout::margin_rect(*page, album.margin_mm, layout.scale);
+                        with_pen(dc, MARGIN_COLOR, || {
+                            line(dc, (page.left, safe.top), (page.right, safe.top));
+                            line(dc, (page.left, safe.bottom), (page.right, safe.bottom));
+                            line(dc, (safe.left, page.top), (safe.left, page.bottom));
+                            line(dc, (safe.right, page.top), (safe.right, page.bottom));
+                        });
+                    }
+                }
+            }
         }
-
-        self.draw_areas(dc, &layout, (!design_mode).then_some(here.first_page));
         if !design_mode {
             draw_page_numbers(dc, &layout, here.double_sided);
             if here.design.is_none() {
@@ -2540,18 +2549,39 @@ fn render_thumbnail(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas
         let old = SelectObject(mem, bitmap as _);
         fill(mem, PxRect { left: 0, top: 0, right: THUMB_W, bottom: THUMB_H }, sys_brush(COLOR_APPWORKSPACE));
         let (scale, pages) = album_designs::thumbnail_layout(kind, page_mm, (THUMB_W, THUMB_H));
-        for page in &pages {
-            fill(mem, *page, sys_brush(COLOR_WINDOW));
-            let safe = album_layout::margin_rect(*page, margin_mm, scale);
-            with_pen_style(mem, MARGIN_COLOR, 1, PS_SOLID as i32, || {
-                line(mem, (page.left, safe.top), (page.right, safe.top));
-                line(mem, (page.left, safe.bottom - 1), (page.right, safe.bottom - 1));
-                line(mem, (safe.left, page.top), (safe.left, page.bottom));
-                line(mem, (safe.right - 1, page.top), (safe.right - 1, page.bottom));
-            });
-            frame(mem, *page, sys_brush(COLOR_BTNSHADOW));
-        }
         let origin = pages.first().map_or((0.0, 0.0), |p| (p.left as f64, p.top as f64));
+        for layer in album_designs::CANVAS_PAINT_ORDER {
+            match layer {
+                CanvasLayer::Pages => {
+                    for page in &pages {
+                        fill(mem, *page, sys_brush(COLOR_WINDOW));
+                        frame(mem, *page, sys_brush(COLOR_BTNSHADOW));
+                    }
+                }
+                CanvasLayer::Areas => draw_thumbnail_areas(mem, origin, scale, areas, is_new),
+                CanvasLayer::SafeMargin => {
+                    for page in &pages {
+                        let safe = album_layout::margin_rect(*page, margin_mm, scale);
+                        with_pen_style(mem, MARGIN_COLOR, 1, PS_SOLID as i32, || {
+                            line(mem, (page.left, safe.top), (page.right, safe.top));
+                            line(mem, (page.left, safe.bottom - 1), (page.right, safe.bottom - 1));
+                            line(mem, (safe.left, page.top), (safe.left, page.bottom));
+                            line(mem, (safe.right - 1, page.top), (safe.right - 1, page.bottom));
+                        });
+                    }
+                }
+            }
+        }
+        SelectObject(mem, old);
+        DeleteDC(mem);
+        bitmap
+    }
+}
+
+/// A thumbnail's areas (borders and outlines), or the "+" of New Design.
+fn draw_thumbnail_areas(mem: HDC, origin: album_designs::Point, scale: f64, areas: &[DesignAreaRecord], is_new: bool) {
+    use winapi::um::wingdi::PS_SOLID;
+    unsafe {
         if is_new {
             let (cx, cy) = (THUMB_W / 2, THUMB_H / 2);
             let text_color = winapi::um::winuser::GetSysColor(winapi::um::winuser::COLOR_BTNTEXT);
@@ -2583,9 +2613,6 @@ fn render_thumbnail(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas
                 }
             });
         }
-        SelectObject(mem, old);
-        DeleteDC(mem);
-        bitmap
     }
 }
 
