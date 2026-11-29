@@ -12,7 +12,7 @@ use super::models::{AreaPhotoRecord, DesignAreaRecord, DesignRecord};
 use super::DbError;
 
 const AREA_COLUMNS: &str =
-    "id, guid, design_id, center_x_mm, center_y_mm, width_mm, height_mm, rotation_deg, layer, letter_order";
+    "id, guid, design_id, center_x_mm, center_y_mm, width_mm, height_mm, rotation_deg, layer, letter_order, corner_radius_mm";
 
 fn map_area_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DesignAreaRecord> {
     Ok(DesignAreaRecord {
@@ -26,6 +26,7 @@ fn map_area_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DesignAreaRecord> {
         rotation_deg: row.get(7)?,
         layer: row.get(8)?,
         letter_order: row.get(9)?,
+        corner_radius_mm: row.get(10)?,
     })
 }
 
@@ -119,7 +120,7 @@ pub fn get_area(conn: &Connection, id: i64) -> Result<Option<DesignAreaRecord>, 
 pub fn create_area(conn: &Connection, area: &DesignAreaRecord) -> Result<i64, DbError> {
     conn.execute(
         "INSERT INTO album_design_areas (guid, design_id, center_x_mm, center_y_mm, width_mm, height_mm, \
-         rotation_deg, layer, letter_order, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         rotation_deg, layer, letter_order, created_at, corner_radius_mm) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         rusqlite::params![
             new_guid(),
             area.design_id,
@@ -130,7 +131,8 @@ pub fn create_area(conn: &Connection, area: &DesignAreaRecord) -> Result<i64, Db
             area.rotation_deg,
             area.layer,
             area.letter_order,
-            chrono::Utc::now()
+            chrono::Utc::now(),
+            area.corner_radius_mm
         ],
     )
     .map_err(DbError::Sqlite)?;
@@ -140,7 +142,7 @@ pub fn create_area(conn: &Connection, area: &DesignAreaRecord) -> Result<i64, Db
 fn write_area(conn: &Connection, area: &DesignAreaRecord) -> Result<(), DbError> {
     conn.execute(
         "UPDATE album_design_areas SET center_x_mm = ?2, center_y_mm = ?3, width_mm = ?4, height_mm = ?5, \
-         rotation_deg = ?6, layer = ?7, letter_order = ?8 WHERE id = ?1",
+         rotation_deg = ?6, layer = ?7, letter_order = ?8, corner_radius_mm = ?9 WHERE id = ?1",
         rusqlite::params![
             area.id,
             area.center_x_mm,
@@ -149,7 +151,8 @@ fn write_area(conn: &Connection, area: &DesignAreaRecord) -> Result<(), DbError>
             area.height_mm,
             area.rotation_deg,
             area.layer,
-            area.letter_order
+            area.letter_order,
+            area.corner_radius_mm
         ],
     )
     .map_err(DbError::Sqlite)?;
@@ -292,6 +295,7 @@ mod tests {
             rotation_deg: 0.0,
             layer: 1,
             letter_order: letter,
+            corner_radius_mm: 0.0,
         }
     }
 
@@ -335,6 +339,7 @@ mod tests {
             rotation_deg: 45.0,
             layer: 7,
             letter_order: 2,
+            corner_radius_mm: 4.5,
             ..original.clone()
         };
 

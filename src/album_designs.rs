@@ -417,7 +417,59 @@ pub fn rescale(area: &DesignAreaRecord, kind: DesignKind, old_page_mm: (f64, f64
     let (sx, sy) = (new_page_mm.0 / old_page_mm.0.max(EPSILON), new_page_mm.1 / old_page_mm.1.max(EPSILON));
     let g = geom(area);
     let scaled = Geom { center: (g.center.0 * sx, g.center.1 * sy), size: (g.size.0 * sx, g.size.1 * sy), ..g };
-    with_geom(area, fit_into(&scaled, design_extent(kind, new_page_mm)))
+    // A rounded corner stays round: its radius follows the smaller of the two scalings.
+    let radius = area.corner_radius_mm * sx.min(sy);
+    with_geom(&DesignAreaRecord { corner_radius_mm: radius, ..area.clone() }, fit_into(&scaled, design_extent(kind, new_page_mm)))
+}
+
+// ---- Rounded corners ----
+
+/// The largest corner radius an area of `size` (mm) can take: half its shorter side, where
+/// the short ends become semicircles.
+pub fn max_corner_radius(size: (f64, f64)) -> f64 {
+    (size.0.min(size.1) / 2.0).max(0.0)
+}
+
+/// Parses the popup's Corner radius box: a number of mm, 0 or more (`.` or `,` as the decimal
+/// separator), capped at `max_corner_radius(size)`.
+pub fn parse_corner_radius(text: &str, size: (f64, f64)) -> Result<f64, ()> {
+    match text.trim().replace(',', ".").parse::<f64>() {
+        Ok(mm) if mm.is_finite() && mm >= 0.0 => Ok(mm.min(max_corner_radius(size))),
+        _ => Err(()),
+    }
+}
+
+/// A corner radius as the popup shows it: "0", "3", "2.5" (at most two decimals).
+pub fn format_corner_radius(mm: f64) -> String {
+    let text = format!("{:.2}", (mm * 100.0).round() / 100.0);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Segments per rounded corner in `rounded_outline`.
+const CORNER_SEGMENTS: usize = 8;
+
+/// Area `g`'s outline in design mm with its corners rounded by `radius` (capped at
+/// `max_corner_radius`), turned with the area: clockwise from the top-left corner, each corner
+/// a quarter circle. A radius of (nearly) 0 gives just `g.corners()`.
+pub fn rounded_outline(g: &Geom, radius: f64) -> Vec<Point> {
+    let r = radius.min(max_corner_radius(g.size));
+    if r < 0.01 {
+        return g.corners().to_vec();
+    }
+    let (hw, hh) = (g.size.0 / 2.0, g.size.1 / 2.0);
+    // Each corner's arc centre (in the area's own frame) and the angle its arc starts at,
+    // going clockwise on screen (y down): top-left, top-right, bottom-right, bottom-left.
+    let corners = [((-hw + r, -hh + r), 180.0f64), ((hw - r, -hh + r), 270.0), ((hw - r, hh - r), 0.0), ((-hw + r, hh - r), 90.0)];
+    let (sin, cos) = g.rotation_deg.to_radians().sin_cos();
+    let mut points = Vec::with_capacity(4 * (CORNER_SEGMENTS + 1));
+    for ((cx, cy), start) in corners {
+        for i in 0..=CORNER_SEGMENTS {
+            let a = (start + 90.0 * i as f64 / CORNER_SEGMENTS as f64).to_radians();
+            let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+            points.push((g.center.0 + x * cos - y * sin, g.center.1 + x * sin + y * cos));
+        }
+    }
+    points
 }
 
 // ---- Which design a page/spread uses ----
@@ -889,6 +941,7 @@ mod tests {
             rotation_deg: 0.0,
             layer,
             letter_order: letter,
+            corner_radius_mm: 0.0,
         }
     }
 
@@ -1461,6 +1514,64 @@ mod tests {
 
     const PHOTO: (u32, u32) = (4000, 3000);
     const SQUARE: (f64, f64) = (50.0, 50.0);
+
+    #[test]
+    fn a_corner_radius_is_a_non_negative_number_capped_at_half_the_short_side() {
+        assert_eq!(parse_corner_radius(" 3 ", (40.0, 20.0)), Ok(3.0));
+        assert_eq!(parse_corner_radius("2,5", (40.0, 20.0)), Ok(2.5));
+        assert_eq!(parse_corner_radius("0", (40.0, 20.0)), Ok(0.0));
+        assert_eq!(parse_corner_radius("50", (40.0, 20.0)), Ok(10.0));
+        assert!(parse_corner_radius("-1", (40.0, 20.0)).is_err());
+        assert!(parse_corner_radius("abc", (40.0, 20.0)).is_err());
+        assert_eq!(max_corner_radius((40.0, 20.0)), 10.0);
+    }
+
+    #[test]
+    fn corner_radii_are_shown_without_trailing_zeros() {
+        assert_eq!(format_corner_radius(0.0), "0");
+        assert_eq!(format_corner_radius(3.0), "3");
+        assert_eq!(format_corner_radius(2.5), "2.5");
+        assert_eq!(format_corner_radius(1.234), "1.23");
+    }
+
+    #[test]
+    fn square_corners_are_just_the_corners() {
+        let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 30.0 };
+        assert_eq!(rounded_outline(&g, 0.0), g.corners().to_vec());
+    }
+
+    #[test]
+    fn a_rounded_outline_stays_inside_the_area_and_touches_its_edges() {
+        let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
+        let outline = rounded_outline(&g, 5.0);
+        assert_eq!(outline.len(), 4 * (CORNER_SEGMENTS + 1));
+        assert!(outline.iter().all(|p| (30.0 - 1e-9..=70.0 + 1e-9).contains(&p.0) && (40.0 - 1e-9..=60.0 + 1e-9).contains(&p.1)));
+        // The corner itself is cut off: no point at (30, 40).
+        assert!(outline.iter().all(|p| !close(*p, (30.0, 40.0))));
+        // The straight edges are reached: the top edge runs from x 35 to 65.
+        assert!(outline.iter().any(|p| close(*p, (35.0, 40.0))) && outline.iter().any(|p| close(*p, (65.0, 40.0))));
+    }
+
+    #[test]
+    fn a_rounded_outline_turns_with_its_area() {
+        let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 90.0 };
+        // Every point lies inside the turned area.
+        let inside = Geom { size: (40.0 + 1e-6, 20.0 + 1e-6), ..g };
+        assert!(rounded_outline(&g, 6.0).iter().all(|p| inside.contains_point(*p)));
+        // An oversized radius is capped at half the short side.
+        assert_eq!(rounded_outline(&g, 100.0), rounded_outline(&g, 10.0));
+    }
+
+    #[test]
+    fn rescaling_keeps_a_rounded_corner_round() {
+        let a = DesignAreaRecord { corner_radius_mm: 4.0, ..area(1, (50.0, 50.0), (20.0, 20.0), 1, 0) };
+        // A4 to A3: both sides scale by about 1.414; the height (420/297) slightly less.
+        let scaled = rescale(&a, DesignKind::Page, A4, (297.0, 420.0));
+        assert!((scaled.corner_radius_mm - 4.0 * 420.0 / 297.0).abs() < 1e-9);
+        // Portrait to landscape: the smaller scaling wins.
+        let turned = rescale(&a, DesignKind::Page, A4, (297.0, 210.0));
+        assert!((turned.corner_radius_mm - 4.0 * 210.0 / 297.0).abs() < 1e-9);
+    }
 
     #[test]
     fn the_default_crop_is_the_cover_crop() {

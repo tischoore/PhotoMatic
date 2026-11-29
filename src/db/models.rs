@@ -175,6 +175,8 @@ pub struct DesignAreaRecord {
     pub rotation_deg: f64,
     pub layer: i64,
     pub letter_order: i64,
+    /// How far the area's corners are rounded, in mm (0 = square corners).
+    pub corner_radius_mm: f64,
 }
 
 /// A row in the `album_settings` table: one photo album laid out from a collection's photos.

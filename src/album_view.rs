@@ -408,7 +408,7 @@ pub struct AlbumView {
     // ---- The photo-area popup: a small tool window shown beside a clicked area ----
     #[nwg_control(
         parent: Some(&data.window),
-        size: (250, 180),
+        size: (292, 215),
         position: (0, 0),
         title: "Photo Area",
         flags: "WINDOW",
@@ -417,24 +417,32 @@ pub struct AlbumView {
     #[nwg_events(OnWindowClose: [AlbumView::hide_popup])]
     area_popup: nwg::Window,
 
-    #[nwg_control(parent: area_popup, text: "", position: (12, 10), size: (220, 22), font: Some(&data.header_font))]
+    #[nwg_control(parent: area_popup, text: "", position: (12, 10), size: (250, 22), font: Some(&data.header_font))]
     popup_title: nwg::Label,
 
-    #[nwg_control(parent: area_popup, text: "Letter order:", position: (12, 44), size: (100, 22))]
+    #[nwg_control(parent: area_popup, text: "Letter order:", position: (12, 44), size: (128, 22))]
     popup_letter_caption: nwg::Label,
 
-    #[nwg_control(parent: area_popup, position: (116, 41), size: (110, 24))]
+    #[nwg_control(parent: area_popup, position: (144, 41), size: (120, 24))]
     #[nwg_events(OnComboxBoxSelection: [AlbumView::popup_letter_changed])]
     popup_letter_combo: nwg::ComboBox<String>,
 
-    #[nwg_control(parent: area_popup, text: "Layer (1\u{2013}100):", position: (12, 76), size: (100, 22))]
+    #[nwg_control(parent: area_popup, text: "Layer (1\u{2013}100):", position: (12, 76), size: (128, 22))]
     popup_layer_caption: nwg::Label,
 
     /// Saved on Enter or when focus leaves it (`commit_layer`); an invalid layer reverts.
-    #[nwg_control(parent: area_popup, text: "", position: (116, 73), size: (110, 24))]
+    #[nwg_control(parent: area_popup, text: "", position: (144, 73), size: (120, 24))]
     popup_layer_input: nwg::TextInput,
 
-    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_DELETE, position: (116, 108), size: (110, 28))]
+    #[nwg_control(parent: area_popup, text: "Corner radius (mm):", position: (12, 108), size: (128, 22))]
+    popup_radius_caption: nwg::Label,
+
+    /// Rounds the area's corners; saved on Enter or when focus leaves it
+    /// (`commit_corner_radius`); an invalid radius reverts.
+    #[nwg_control(parent: area_popup, text: "", position: (144, 105), size: (120, 24))]
+    popup_radius_input: nwg::TextInput,
+
+    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_DELETE, position: (154, 142), size: (110, 28))]
     #[nwg_events(OnButtonClick: [AlbumView::delete_popup_area])]
     popup_delete_button: nwg::Button,
 
@@ -789,6 +797,7 @@ impl AlbumView {
                 rotation_deg: 0.0,
                 layer: album_designs::next_layer(&others),
                 letter_order: album_designs::next_letter(&others),
+                corner_radius_mm: 0.0,
             };
             db.create_area(&album_designs::with_geom(&blank, g)).map(|_| ())
         });
@@ -1052,6 +1061,7 @@ impl AlbumView {
         self.popup_letter_combo.set_collection((0..areas.len() as i64).map(album_designs::order_letter).collect());
         self.popup_letter_combo.set_selection(Some(area.letter_order as usize));
         self.popup_layer_input.set_text(&area.layer.to_string());
+        self.popup_radius_input.set_text(&album_designs::format_corner_radius(area.corner_radius_mm));
         self.filling.set(false);
     }
 
@@ -1101,6 +1111,29 @@ impl AlbumView {
             }
             _ => self.fill_popup(id),
         }
+    }
+
+    /// Commits the popup's Corner radius box (Enter, or focus leaving it): a radius of 0 mm or
+    /// more is saved (capped at half the area's shorter side), anything else is put back.
+    fn commit_corner_radius(&self) {
+        let Some(id) = self.popup_area.get() else { return };
+        if self.filling.get() {
+            return;
+        }
+        let Some(area) = self.areas.borrow().iter().find(|a| a.id == id).cloned() else { return };
+        let size = (area.width_mm, area.height_mm);
+        match album_designs::parse_corner_radius(&self.popup_radius_input.text(), size) {
+            Ok(radius) if (radius - area.corner_radius_mm).abs() > 1e-9 => {
+                self.change_designs(|db, _| db.update_area(&DesignAreaRecord { corner_radius_mm: radius, ..area.clone() }));
+            }
+            _ => self.fill_popup(id),
+        }
+    }
+
+    /// Enter in the popup, or the popup losing activation: both its boxes are committed.
+    fn commit_popup_boxes(&self) {
+        self.commit_layer();
+        self.commit_corner_radius();
     }
 
     /// The popup's Delete button (and the Delete key while the popup is open): deletes the area
@@ -1680,9 +1713,13 @@ impl AlbumView {
             let album = weak.upgrade()?;
             match msg {
                 WM_COMMAND if l == 0 && LOWORD(w as u32) as i32 == IDCANCEL => album.hide_popup(),
-                WM_COMMAND if l == 0 && LOWORD(w as u32) as i32 == IDOK => album.commit_layer(),
+                WM_COMMAND if l == 0 && LOWORD(w as u32) as i32 == IDOK => album.commit_popup_boxes(),
                 WM_COMMAND if HIWORD(w as u32) == EN_KILLFOCUS && album.popup_layer_input.handle.hwnd() == Some(l as HWND) => {
                     album.commit_layer();
+                    return None;
+                }
+                WM_COMMAND if HIWORD(w as u32) == EN_KILLFOCUS && album.popup_radius_input.handle.hwnd() == Some(l as HWND) => {
+                    album.commit_corner_radius();
                     return None;
                 }
                 // Losing activation (a click elsewhere) closes the popup, but not from inside
@@ -1691,7 +1728,7 @@ impl AlbumView {
                 // The hide is posted, and skipped if the popup is active again by then (the
                 // click reopened it on another area).
                 WM_ACTIVATE if LOWORD(w as u32) == WA_INACTIVE => {
-                    album.commit_layer();
+                    album.commit_popup_boxes();
                     if let Some(popup) = album.area_popup.handle.hwnd() {
                         unsafe {
                             winapi::um::winuser::PostMessageW(popup, WM_HIDE_POPUP, 0, 0);
@@ -1874,16 +1911,18 @@ impl AlbumView {
                 _ => (album_designs::geom(area), false),
             };
             if let Some(photo) = fill_page.and_then(|page| album_designs::photo_for(&self.photos.borrow(), page, area.id).cloned()) {
-                self.draw_photo(dc, &photo, &g, origin, layout.scale);
+                self.draw_photo(dc, &photo, &g, area.corner_radius_mm, origin, layout.scale);
             }
             let picking = self.pending_pick.get().map(|(id, _)| id) == Some(area.id);
             let width = if editing || picking || self.popup_area.get() == Some(area.id) { 2 } else { 1 };
-            let corners = g.corners().map(to_px);
-            with_pen_style(dc, AREA_COLOR, width, PS_SOLID as i32, || polygon(dc, &corners));
+            let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&g, area.corner_radius_mm).into_iter().map(to_px).collect();
+            with_pen_style(dc, AREA_COLOR, width, PS_SOLID as i32, || polygon(dc, &outline));
             let (cx, cy) = to_px(g.center);
-            let (x0, y0) = corners[0];
+            let (x0, y0) = to_px(g.corners()[0]);
             let dist = (((cx - x0).pow(2) + (cy - y0).pow(2)) as f64).sqrt().max(1.0);
-            let t = (14.0 / dist).min(0.5);
+            // The letter sits inside the top-left corner, further in when the corner is rounded.
+            let radius_px = area.corner_radius_mm.min(album_designs::max_corner_radius(g.size)) * layout.scale;
+            let t = ((14.0 + radius_px * 0.45) / dist).min(0.5);
             let label = album_designs::order_letter(area.letter_order);
             let at = (x0 as f64 + (cx - x0) as f64 * t, y0 as f64 + (cy - y0) as f64 * t);
             text(dc, at.0.round() as i32 - 3, at.1.round() as i32 - 7, &label);
@@ -2189,7 +2228,7 @@ impl AlbumView {
 
     /// Draws photo `key` into area `g` (cropped to fill it, turned with it); a photo that can't
     /// be decoded (e.g. RAW) shows as a grey hatch with its file name instead.
-    fn draw_photo(&self, dc: HDC, photo: &AreaPhotoRecord, g: &Geom, origin: album_designs::Point, scale: f64) {
+    fn draw_photo(&self, dc: HDC, photo: &AreaPhotoRecord, g: &Geom, radius_mm: f64, origin: album_designs::Point, scale: f64) {
         let key = photo.image_key.as_str();
         use winapi::um::wingdi::{CreateCompatibleDC, DeleteDC, GetObjectW, PlgBlt, SelectObject, SetBrushOrgEx, SetStretchBltMode, BITMAP, HALFTONE};
         let to_px = |p: album_designs::Point| {
@@ -2204,6 +2243,10 @@ impl AlbumView {
                 let image = (info.bmWidth.max(1) as u32, info.bmHeight.max(1) as u32);
                 let (sx, sy, sw, sh) = album_designs::crop_rect(image, g.size, album_designs::photo_crop(photo));
                 let points = album_designs::placed_corners(g).map(to_px);
+                // Clipped to the area's (possibly rounded) outline.
+                let outline: Vec<winapi::shared::windef::POINT> = album_designs::rounded_outline(g, radius_mm).into_iter().map(to_px).collect();
+                let region = winapi::um::wingdi::CreatePolygonRgn(outline.as_ptr(), outline.len() as i32, winapi::um::wingdi::WINDING as i32);
+                winapi::um::wingdi::SelectClipRgn(dc, region);
                 let src = CreateCompatibleDC(dc);
                 let old = SelectObject(src, bitmap as _);
                 SetStretchBltMode(dc, HALFTONE as i32);
@@ -2211,10 +2254,12 @@ impl AlbumView {
                 PlgBlt(dc, points.as_ptr(), src, sx, sy, sw, sh, std::ptr::null_mut(), 0, 0);
                 SelectObject(src, old);
                 DeleteDC(src);
+                winapi::um::wingdi::SelectClipRgn(dc, std::ptr::null_mut());
+                winapi::um::wingdi::DeleteObject(region as _);
             },
             None => {
-                let corners = g.corners().map(to_px);
-                fill_polygon_hatched(dc, &corners);
+                let outline: Vec<winapi::shared::windef::POINT> = album_designs::rounded_outline(g, radius_mm).into_iter().map(to_px).collect();
+                fill_polygon_hatched(dc, &outline);
                 let name = self.photo_images.borrow().get(key).map(|r| file_name(&r.path)).unwrap_or_else(|| key.to_string());
                 let c = to_px(g.center);
                 draw_centered_text(dc, c.x, c.y, &name);
@@ -2350,11 +2395,14 @@ fn render_thumbnail(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas
         } else {
             with_pen_style(mem, AREA_COLOR, 1, PS_SOLID as i32, || {
                 for area in album_designs::paint_order(areas) {
-                    let corners = album_designs::geom(area).corners().map(|p| {
-                        let (x, y) = album_designs::mm_to_px(origin, scale, p);
-                        (x.round() as i32, y.round() as i32)
-                    });
-                    polygon(mem, &corners);
+                    let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&album_designs::geom(area), area.corner_radius_mm)
+                        .into_iter()
+                        .map(|p| {
+                            let (x, y) = album_designs::mm_to_px(origin, scale, p);
+                            (x.round() as i32, y.round() as i32)
+                        })
+                        .collect();
+                    polygon(mem, &outline);
                 }
             });
         }
