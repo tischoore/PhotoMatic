@@ -8,6 +8,7 @@ mod color_correction;
 mod context_tabs;
 mod dark_mode;
 mod db;
+mod docking;
 mod event_tree;
 mod events;
 mod exif;
@@ -19,7 +20,6 @@ mod image_cache;
 mod image_viewer;
 mod image_viewer_shortcuts;
 mod keyboard;
-#[cfg(test)]
 mod mnemonics;
 mod nav_tree;
 mod panel_background;
@@ -59,5 +59,5 @@ fn main() {
     let app = app::App::build_ui(Default::default()).expect("Failed to build UI");
     app.init(config);
 
-    nwg::dispatch_thread_events();
+    keyboard::run_message_loop();
 }

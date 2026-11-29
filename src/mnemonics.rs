@@ -21,6 +21,7 @@ pub fn mnemonic(label: &str) -> Option<char> {
 /// Callers pass every label that is reachable by Alt+letter at the same time (a window's menu
 /// bar plus its visible controls, or one menu's items), since CLAUDE.md requires mnemonics to
 /// be unique among siblings. Labels without a mnemonic are ignored.
+#[cfg(test)]
 pub fn duplicates(labels: &[&str]) -> Vec<char> {
     let mut seen = Vec::new();
     let mut dupes = Vec::new();
@@ -34,6 +35,13 @@ pub fn duplicates(labels: &[&str]) -> Vec<char> {
         }
     }
     dupes
+}
+
+/// Which of `labels` (e.g. a menu bar's top-level items) Alt+`key` selects, if any — matched
+/// case-insensitively against each label's `&` mnemonic.
+pub fn find(labels: &[String], key: char) -> Option<usize> {
+    let key = key.to_lowercase().next()?;
+    labels.iter().position(|label| mnemonic(label) == Some(key))
 }
 
 #[cfg(test)]
@@ -62,6 +70,14 @@ mod tests {
     fn label_without_ampersand_has_no_mnemonic() {
         assert_eq!(mnemonic("Plain"), None);
         assert_eq!(mnemonic("Trailing&"), None);
+    }
+
+    #[test]
+    fn find_matches_a_label_by_its_mnemonic_case_insensitively() {
+        let bar: Vec<String> = ["&File", "&Edit", "&Image", "&Help"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(find(&bar, 'i'), Some(2));
+        assert_eq!(find(&bar, 'H'), Some(3));
+        assert_eq!(find(&bar, 'x'), None);
     }
 
     #[test]

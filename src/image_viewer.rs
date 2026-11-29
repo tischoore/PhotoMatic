@@ -21,7 +21,7 @@ use crate::image_viewer_shortcuts::{self, ViewerAction};
 use crate::keyboard;
 use crate::panel_background;
 use crate::ui_labels;
-use crate::ui_layout::{after, below, set_multiline_text, status_bar_height, system_face_color, uniform};
+use crate::ui_layout::{after, below, set_multiline_text, set_status_bar_visible, system_face_color, uniform};
 
 /// How many decoded/fitted bitmaps the Image Viewer keeps around at once: the current photo
 /// plus every photo `prefetch_targets` looks ahead/behind to. Sized to exactly fit that set (see
@@ -43,6 +43,8 @@ const TOGGLE_RAW_BUTTON_WIDTH: f32 = 100.0;
 const COMMAND_BUTTON_WIDTH: f32 = 80.0;
 /// Width of the "Image Nr:" label, next to Prev/Next.
 const IMAGE_NR_LABEL_WIDTH: f32 = 80.0;
+/// Width of the square-ish Pop Out/Dock icon button at the toolbar's right end.
+const DOCK_BUTTON_WIDTH: f32 = 32.0;
 /// Width of the Image Nr input box — just enough digits for a large project's photo count.
 const IMAGE_NR_INPUT_WIDTH: f32 = 56.0;
 
@@ -61,94 +63,83 @@ const PHOTO_INFO_HEIGHT: f32 = 140.0;
 const BLEND_LABEL_WIDTH: f32 = 42.0;
 const BLEND_VALUE_LABEL_WIDTH: f32 = 40.0;
 
-/// Opens the Image Viewer on its own thread for one event's or collection's photos, starting
-/// at `start_index`. The window's title is a snapshot of `title` at open time — unlike an
-/// event tab's live title input, it's never re-synced if the title is edited afterwards.
-/// `linked_images` maps a displayed photo's own `key` to its linked RAW/compressed counterpart
-/// `ImageRecord` (when "Link RAW and compressed images" has paired it) — the Toggle RAW
-/// button's data source, see `record_to_display`. `collections` is every collection in the
-/// project (for one toggle button each) and `membership` maps a displayed photo's own `key` to
-/// the collection ids it currently belongs to — both preloaded once, the same way
-/// `linked_images` is. `db_path` is the project database's absolute path, used only when a
-/// collection toggle button is actually clicked (see `toggle_collection`) — the viewer
-/// otherwise never touches the database itself. `viewing_collection` is `Some(collection_id)`
-/// when this session was opened on one particular collection (`App::open_collection_viewer`),
-/// `None` for an event-scoped session (`App::open_image_viewer`) — it gates
-/// `persist_current_image`, since `collections.current_img` only makes sense for a
-/// collection-scoped session.
+/// Everything one viewing session needs, preloaded by `App::open_viewer_with_images` and handed
+/// to `ImageViewer::load`. `linked_images` maps a displayed photo's own `key` to its linked
+/// RAW/compressed counterpart (the Toggle RAW button's data source, see `record_to_display`);
+/// `collections` is every collection in the project (one toggle button each) and `membership`
+/// maps a displayed photo's `key` to the collection ids it belongs to. `db_path` is used only
+/// when a collection toggle is clicked (see `toggle_collection`). `viewing_collection` is
+/// `Some(collection_id)` for a collection-scoped session (`App::open_collection_viewer`), which
+/// gates `persist_current_image`.
+pub struct ViewerSession {
+    pub title: String,
+    pub images: Vec<ImageRecord>,
+    pub linked_images: HashMap<String, ImageRecord>,
+    pub start_index: usize,
+    pub source_dir: PathBuf,
+    pub collections: Vec<CollectionRecord>,
+    pub membership: HashMap<String, HashSet<i64>>,
+    pub db_path: PathBuf,
+    pub viewing_collection: Option<i64>,
+}
+
+/// What the viewer tells its owner (`App`), which owns docking: the viewer only reports, and
+/// `App` moves it in or out of the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerEvent {
+    /// File > Close / Ctrl+W / the floating window's close box: the viewer has hidden itself.
+    Closed,
+    /// The Pop Out / Dock button, or the Image menu's Pop Out / the viewer's View > Dock.
+    ToggleDock,
+    /// The floating window is being dragged (`WM_MOVING`) — time to show/hide the dock preview.
+    Moving,
+    /// The drag ended (`WM_EXITSIZEMOVE`) — dock if it was released over the dock area.
+    MoveEnded,
+    /// A key the viewer has no use for (e.g. Ctrl+S), forwarded so the main window's own
+    /// accelerators still work while the docked viewer has focus.
+    UnhandledKey(u32),
+    /// The status line (`status_line`) changed — a docked viewer has no status bar of its own,
+    /// so the main window shows it instead.
+    StatusChanged,
+}
+
+/// The callback `create` installs; an `Rc` so it can be cloned out of its `RefCell` before
+/// being called (the owner may call straight back into the viewer).
+pub type ViewerListener = Rc<dyn Fn(ViewerEvent)>;
+
+pub use image_viewer_ui::ImageViewerUi;
+
+thread_local! {
+    /// The viewer window's handle once `create` has built it — read by the main message loop
+    /// (`keyboard::run_message_loop`) to scope dialog navigation to the viewer.
+    static VIEWER_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The viewer's window, if it has been created on this thread.
+pub fn viewer_hwnd() -> Option<winapi::shared::windef::HWND> {
+    let raw = VIEWER_HWND.with(|cell| cell.get());
+    (raw != 0).then_some(raw as winapi::shared::windef::HWND)
+}
+
+/// Builds the (single, reused) Image Viewer on the calling (main) thread, hidden and floating.
+/// `App` then docks it and `load`s a session into it. `owner` becomes its owner window, so a
+/// floating viewer stays above the main window and minimizes with it.
 ///
-/// Runs on its own thread rather than a separate process (see `CLAUDE.md`/the design plan):
-/// NWG requires one message loop per thread, so a second *window* already can't share the main
-/// thread's loop — `settings_modal.rs` established this same thread-per-window pattern. All the
-/// data the viewer needs (the event's `ImageRecord`s, already carrying every EXIF field the
-/// metadata dialog shows, plus the project's Source Directory) is already loaded, `Clone`-able
-/// Rust data, so a thread closure can just take ownership of it — no IPC a separate process
-/// would need is involved. Unlike the Settings dialog, nothing needs to flow back to `App` when
-/// this window closes, so it's fire-and-forget: no `nwg::Notice`/`JoinHandle` bookkeeping.
-pub fn open(
-    title: String,
-    images: Vec<ImageRecord>,
-    linked_images: HashMap<String, ImageRecord>,
-    start_index: usize,
-    source_dir: PathBuf,
-    collections: Vec<CollectionRecord>,
-    membership: HashMap<String, HashSet<i64>>,
-    db_path: PathBuf,
-    viewing_collection: Option<i64>,
-) {
-    thread::spawn(move || {
-        // `nwg::ImageDecoder` creates its WIC factory via `CoCreateInstance`, which requires COM
-        // initialized on the calling thread. `nwg::init()` (main thread only) initializes COM as
-        // a side effect, but this is a *different* thread, so it needs its own initialization —
-        // the same call `main.rs` makes before building the main window.
+/// Runs on the main thread, not its own: a docked viewer is a child window of the main window,
+/// which a cross-thread parent/child pair would make fragile (attached input queues). The
+/// viewer's own message-loop needs (Left/Right/Enter reaching `OnKeyPress`) are handled by the
+/// shared `keyboard::run_message_loop`.
+pub fn create(owner: &nwg::Window, listener: ViewerListener) -> Rc<ImageViewerUi> {
+    let viewer = Rc::new(ImageViewer::build_ui(Default::default()).expect("Failed to build the Image Viewer window"));
+    *viewer.listener.borrow_mut() = Some(listener);
+    if let (Some(hwnd), Some(owner)) = (viewer.window.handle.hwnd(), owner.handle.hwnd()) {
         unsafe {
-            winapi::um::combaseapi::CoInitializeEx(
-                std::ptr::null_mut(),
-                winapi::um::objbase::COINIT_APARTMENTTHREADED,
-            );
+            winapi::um::winuser::SetWindowLongPtrW(hwnd, winapi::um::winuser::GWLP_HWNDPARENT, owner as isize);
         }
-
-        let viewer =
-            ImageViewer::build_ui(Default::default()).expect("Failed to build the Image Viewer window");
-        viewer.window.set_text(&title);
-        *viewer.images.borrow_mut() = images;
-        *viewer.linked_images.borrow_mut() = linked_images;
-        *viewer.source_dir.borrow_mut() = source_dir;
-        *viewer.current_index.borrow_mut() = start_index;
-        *viewer.collections.borrow_mut() = collections;
-        *viewer.membership.borrow_mut() = membership;
-        *viewer.db_path.borrow_mut() = db_path;
-        *viewer.viewing_collection.borrow_mut() = viewing_collection;
-        *viewer.image_cache.borrow_mut() = ImageCache::new(IMAGE_CACHE_CAPACITY);
-
-        // Not a plain `nwg::dispatch_thread_events()`: that call routes every message through
-        // `IsDialogMessageW`, Win32's dialog-navigation helper, which consumes Left/Right
-        // arrow key-downs (to cycle keyboard focus between this window's buttons/checkboxes)
-        // and Return key-downs (there's no default pushbutton configured, so with no button to
-        // simulate a click on, `IsDialogMessageW` just swallows Enter when a non-button control
-        // like the Image Nr box has focus) before they ever reach `OnKeyPress` — so neither
-        // `image_viewer_shortcuts::resolve` nor `jump_to_image_number` ever saw them, no matter
-        // how the event handler was wired. Those key-downs are diverted straight to dispatch
-        // instead; every other message (Tab/Esc, etc.) still goes through `IsDialogMessageW`
-        // exactly as before, so normal dialog-style focus navigation between controls is
-        // unaffected.
-        unsafe {
-            let mut msg: winapi::um::winuser::MSG = std::mem::zeroed();
-            while winapi::um::winuser::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) != 0 {
-                let consumed_by_dialog_navigation = !image_viewer_shortcuts::bypasses_dialog_navigation(
-                    msg.message,
-                    msg.wParam,
-                ) && winapi::um::winuser::IsDialogMessageW(
-                    winapi::um::winuser::GetAncestor(msg.hwnd, winapi::um::winuser::GA_ROOT),
-                    &mut msg,
-                ) != 0;
-                if !consumed_by_dialog_navigation {
-                    winapi::um::winuser::TranslateMessage(&msg);
-                    winapi::um::winuser::DispatchMessageW(&msg);
-                }
-            }
-        }
-    });
+        VIEWER_HWND.with(|cell| cell.set(hwnd as usize));
+    }
+    ImageViewer::setup(&viewer);
+    viewer
 }
 
 #[derive(Default, NwgUi)]
@@ -215,6 +206,19 @@ pub struct ImageViewer {
     /// this to know which collection to toggle, and `refresh_collection_buttons` iterates it
     /// to redraw checked state for the current photo.
     collection_buttons: RefCell<Vec<(nwg::CheckBox, i64)>>,
+    /// The owner's callback (see `ViewerEvent`), installed once by `create`.
+    listener: RefCell<Option<ViewerListener>>,
+    /// The viewer's own UI wrapper, weakly — what `bind_key_handler`'s closure captures, so the
+    /// hook can be re-bound by `load` (whose `&self` has no `Rc` to clone).
+    self_weak: RefCell<std::rc::Weak<ImageViewerUi>>,
+    /// Whether the viewer is currently docked in the main window (set by `App` via
+    /// `set_docked`) — picks the Pop Out/Dock button's glyph and tooltip.
+    docked: std::cell::Cell<bool>,
+    /// The system icon font for `dock_button`'s glyph (`icon_font_family`), when installed.
+    icon_font: RefCell<Option<nwg::Font>>,
+    /// The current photo's status line (`status_text`) — shown in the viewer's own status bar
+    /// while floating, and in the main window's while docked (`status_line`).
+    status_line: RefCell<String>,
 
     #[nwg_resource]
     decoder: nwg::ImageDecoder,
@@ -222,21 +226,26 @@ pub struct ImageViewer {
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
     header_font: nwg::Font,
 
+    /// Declared before `window`: native-windows-derive would otherwise pass `window` as a
+    /// `.parent(...)`, which `TooltipBuilder` doesn't have (see `App::tooltip`).
+    #[nwg_control]
+    tooltip: nwg::Tooltip,
+
+    /// Built hidden and floating; `App` docks it into the main window and shows it. Its
+    /// `WM_MOVING`/`WM_EXITSIZEMOVE` are watched by `bind_drag_handler` for drag-to-dock.
     #[nwg_control(size: (1000, 750), position: (250, 120), title: "", flags: "MAIN_WINDOW")]
     #[nwg_events(
-        OnInit: [ImageViewer::setup(RC_SELF)],
         OnWindowClose: [ImageViewer::close],
         OnResize: [ImageViewer::on_resize],
     )]
-    window: nwg::Window,
+    pub(crate) window: nwg::Window,
 
     /// Fires once per background prefetch decode that lands — see `schedule_prefetch`/
     /// `apply_prefetch_results`. Must be declared after `window`: native-windows-derive's
     /// auto-parent detection only looks *backward* through already-declared controls for one
     /// that can parent a child (see `AUTO_PARENT` in native-windows-derive's `ui.rs`), and a
-    /// `Notice` with no parent found fails to build at all — `open`'s `.expect(...)` on
-    /// `build_ui` would then panic on every single open, silently killing the viewer's thread
-    /// before its window ever appears.
+    /// `Notice` with no parent found fails to build at all — `create`'s `.expect(...)` on
+    /// `build_ui` would then panic the first time the viewer is opened.
     #[nwg_control]
     #[nwg_events(OnNotice: [ImageViewer::apply_prefetch_results])]
     prefetch_notice: nwg::Notice,
@@ -312,6 +321,17 @@ pub struct ImageViewer {
     #[nwg_events(OnMenuItemSelected: [ImageViewer::toggle_properties_pane])]
     view_properties_pane: nwg::MenuItem,
 
+    #[nwg_control(parent: view_menu)]
+    view_menu_dock_sep: nwg::MenuSeparator,
+
+    /// Docks the floating viewer back into the main window — the menu twin of the Dock button,
+    /// for keyboard access. Only reachable while floating, since a docked viewer has no menu bar
+    /// (its commands then live in the main window's Image menu, which has Pop Out instead).
+    /// Mnemonic only: Windows has no standard accelerator for docking.
+    #[nwg_control(parent: view_menu, text: ui_labels::VIEWER_VIEW_DOCK)]
+    #[nwg_events(OnMenuItemSelected: [ImageViewer::request_dock_toggle])]
+    view_dock: nwg::MenuItem,
+
     #[nwg_control(parent: window, text: ui_labels::VIEWER_HELP_MENU)]
     help_menu: nwg::Menu,
 
@@ -368,6 +388,19 @@ pub struct ImageViewer {
     #[nwg_control(parent: window, text: ui_labels::VIEWER_DELETE)]
     #[nwg_events(OnButtonClick: [ImageViewer::delete_current_image])]
     delete_button: nwg::Button,
+
+    /// Pops the docked viewer out into its own window, or docks the floating one back — a
+    /// full-screen glyph while docked, a back-to-window glyph while floating, from the system
+    /// icon font (`dock_button_text`). No mnemonic, like a toolbar button: its menu twins
+    /// (Image > Pop Out while docked, View > Dock while floating) carry the keyboard access,
+    /// and its tooltip names the action.
+    #[nwg_control(parent: window, text: "")]
+    #[nwg_events(OnButtonClick: [ImageViewer::request_dock_toggle])]
+    dock_button: nwg::Button,
+
+    /// Fills the toolbar row's free space so `dock_button` sits at its right end.
+    #[nwg_control(parent: window, text: "")]
+    toolbar_spacer: nwg::Label,
 
     // ---- Body: photo | Properties pane ----
     #[nwg_control(parent: window, flags: "VISIBLE")]
@@ -439,64 +472,176 @@ pub struct ImageViewer {
 }
 
 impl ImageViewer {
-    /// Fired once via `OnInit`, after `open` has already populated `images`/`source_dir`/
-    /// `current_index` (posted, so it only runs once `nwg::dispatch_thread_events` starts
-    /// pumping messages — by then that state is already set).
-    ///
-    /// Builds the layout, shows the first image, then makes the window visible — avoiding a
-    /// flash of unlaid-out controls, the same "build while hidden, `set_visible(true)` last"
-    /// order `App::init` uses for the main window.
-    ///
-    /// Also binds the one `OnKeyPress` hook that makes Left/Right/Ctrl+W, and each collection's
-    /// shortcut letter, work no matter which control has keyboard focus. A plain
-    /// `#[nwg_events(OnKeyPress: ...)]` on `window` (as
-    /// `App` uses for its own window) only fires when `window`'s own `HWND` has focus — the
-    /// moment the user clicks Prev/Next, focus moves to that button and stops working. Dynamic
-    /// Context Window tabs hit the same problem (see `app.rs`'s `build_event_tab_entry`) and
-    /// solve it the same way: `full_bind_event_handler` recursively subclasses `window` and
-    /// every control under it, and matching on the event alone (no handle check) means it
-    /// fires regardless of which of those controls is focused. Needs `&Rc<Self>` (via
-    /// `RC_SELF`) for the closure to stay `'static`.
-    fn setup(app: &Rc<ImageViewer>) {
-        crate::dark_mode::apply_title_bar(&app.window, crate::dark_mode::apps_use_dark_theme());
-        crate::ui_layout::fix_text_input_frames(&app.window.handle);
-        app.build_collection_buttons();
-        app.build_layout();
-        panel_background::paint(&app.properties_frame, system_face_color());
+    /// One-time setup right after `create` builds the (hidden) window: layout, the Pop Out/Dock
+    /// button, the background-result channels, and the subclass hooks. Data arrives later, per
+    /// session, through `load`.
+    fn setup(viewer: &Rc<ImageViewerUi>) {
+        crate::dark_mode::apply_title_bar(&viewer.window, crate::dark_mode::apps_use_dark_theme());
+        crate::ui_layout::fix_text_input_frames(&viewer.window.handle);
+        *viewer.self_weak.borrow_mut() = Rc::downgrade(viewer);
+        // Layout first: `setup_dock_button` -> `set_docked` rebuilds the root layout, which
+        // nests the toolbar row `build_layout` creates.
+        viewer.build_layout();
+        viewer.setup_dock_button();
+        panel_background::paint(&viewer.properties_frame, system_face_color());
 
-        let (tx, rx) = mpsc::channel();
-        *app.prefetch_tx.borrow_mut() = Some(tx);
-        *app.prefetch_rx.borrow_mut() = Some(rx);
-
+        viewer.reset_prefetch_channel();
         let (auto_correct_tx, auto_correct_rx) = mpsc::channel();
-        *app.auto_correct_tx.borrow_mut() = Some(auto_correct_tx);
-        *app.auto_correct_rx.borrow_mut() = Some(auto_correct_rx);
+        *viewer.auto_correct_tx.borrow_mut() = Some(auto_correct_tx);
+        *viewer.auto_correct_rx.borrow_mut() = Some(auto_correct_rx);
 
-        // One shared hook for both `OnKeyPress` (Left/Right/Ctrl+W, see this method's doc
-        // comment above) and `OnButtonClick` on the collection toggle buttons — the latter are
-        // built at runtime in `build_collection_buttons`, so (like the dynamic tabs in
-        // `app.rs`'s `build_event_tab_entry`) they're invisible to `native_windows_derive`'s
-        // one-time `#[nwg_events(...)]` dispatch and need their own subclass hook, matched by
-        // handle against `collection_buttons` rather than declared per-control.
-        let app_weak = Rc::downgrade(app);
-        let handler = nwg::full_bind_event_handler(&app.window.handle, move |evt, evt_data, handle| {
-            let Some(app) = app_weak.upgrade() else { return };
+        viewer.bind_key_handler();
+        viewer.bind_drag_handler();
+    }
+
+    /// Starts a viewing session: replaces every photo/collection the previous session had,
+    /// rebuilds the COLLECTIONS checkboxes, and shows `session.start_index`. The single viewer
+    /// is reused for every session (docked or floating), so everything per-session is reset
+    /// here. Doesn't show the window: `App` docks or raises it.
+    pub fn load(&self, session: ViewerSession) {
+        // Unhook before the old checkboxes are destroyed: NWG's `unbind_event_handler` panics
+        // on a handle that no longer exists.
+        self.unbind_key_handler();
+        self.collection_buttons.borrow_mut().clear();
+
+        self.window.set_text(&session.title);
+        *self.images.borrow_mut() = session.images;
+        *self.linked_images.borrow_mut() = session.linked_images;
+        *self.source_dir.borrow_mut() = session.source_dir;
+        *self.current_index.borrow_mut() = session.start_index;
+        *self.collections.borrow_mut() = session.collections;
+        *self.membership.borrow_mut() = session.membership;
+        *self.db_path.borrow_mut() = session.db_path;
+        *self.viewing_collection.borrow_mut() = session.viewing_collection;
+        *self.showing_counterpart.borrow_mut() = false;
+        *self.image_cache.borrow_mut() = ImageCache::new(IMAGE_CACHE_CAPACITY);
+        self.prefetch_in_flight.borrow_mut().clear();
+        // A decode still in flight from the previous session sends into the dropped receiver
+        // and is discarded, so it can never land in this session's cache under a stale index.
+        self.reset_prefetch_channel();
+
+        self.build_collection_buttons();
+        self.build_properties_layout();
+        self.bind_key_handler();
+        self.show_current_image();
+    }
+
+    /// A fresh prefetch result channel (see `load` for why it's replaced per session).
+    fn reset_prefetch_channel(&self) {
+        let (tx, rx) = mpsc::channel();
+        *self.prefetch_tx.borrow_mut() = Some(tx);
+        *self.prefetch_rx.borrow_mut() = Some(rx);
+    }
+
+    /// The one hook that makes Left/Right/Ctrl+W, and each collection's shortcut letter, work no
+    /// matter which control has keyboard focus, and that dispatches the collection checkboxes'
+    /// clicks. A plain `#[nwg_events(OnKeyPress: ...)]` on `window` only fires while `window`'s
+    /// own `HWND` has focus, so `full_bind_event_handler` subclasses `window` and every control
+    /// under it instead. The collection checkboxes are built at runtime (invisible to
+    /// native-windows-derive's one-time dispatch), so this is re-bound by `load` after it
+    /// rebuilds them: `full_bind_event_handler` only hooks the children existing at bind time.
+    fn bind_key_handler(&self) {
+        let weak = self.self_weak.borrow().clone();
+        let handler = nwg::full_bind_event_handler(&self.window.handle, move |evt, evt_data, handle| {
+            let Some(viewer) = weak.upgrade() else { return };
             match evt {
-                nwg::Event::OnKeyPress => app.on_key_press(&evt_data, handle),
+                nwg::Event::OnKeyPress => viewer.on_key_press(&evt_data, handle),
                 nwg::Event::OnButtonClick => {
                     let collection_id =
-                        app.collection_buttons.borrow().iter().find(|(cb, _)| cb.handle == handle).map(|(_, id)| *id);
+                        viewer.collection_buttons.borrow().iter().find(|(cb, _)| cb.handle == handle).map(|(_, id)| *id);
                     if let Some(collection_id) = collection_id {
-                        app.toggle_collection(collection_id);
+                        viewer.toggle_collection(collection_id);
                     }
                 }
                 _ => {}
             }
         });
-        *app.key_press_handler.borrow_mut() = Some(handler);
+        *self.key_press_handler.borrow_mut() = Some(handler);
+    }
 
-        app.show_current_image();
-        app.window.set_visible(true);
+    fn unbind_key_handler(&self) {
+        if let Some(handler) = self.key_press_handler.borrow_mut().take() {
+            nwg::unbind_event_handler(&handler);
+        }
+    }
+
+    /// Reports a floating viewer's drag (`WM_MOVING`) and its end (`WM_EXITSIZEMOVE`) to the
+    /// owner, which shows the dock preview and docks on release (`docking::is_dock_target`).
+    /// A docked viewer has no caption to drag, so these only ever fire while floating.
+    fn bind_drag_handler(&self) {
+        use winapi::um::winuser::{WM_EXITSIZEMOVE, WM_MOVING};
+        const DRAG_HANDLER_ID: usize = 0x5054_0002;
+
+        let weak = self.self_weak.borrow().clone();
+        let _ = nwg::bind_raw_event_handler(&self.window.handle, DRAG_HANDLER_ID, move |_hwnd, msg, _w, _l| {
+            let event = match msg {
+                WM_MOVING => ViewerEvent::Moving,
+                WM_EXITSIZEMOVE => ViewerEvent::MoveEnded,
+                _ => return None,
+            };
+            if let Some(viewer) = weak.upgrade() {
+                if !viewer.docked.get() {
+                    viewer.emit(event);
+                }
+            }
+            None
+        });
+    }
+
+    /// Calls the owner's listener. The `Rc` is cloned out first so the listener may call
+    /// straight back into the viewer.
+    fn emit(&self, event: ViewerEvent) {
+        let listener = self.listener.borrow().clone();
+        if let Some(listener) = listener {
+            listener(event);
+        }
+    }
+
+    /// Picks the system icon font for the Pop Out/Dock button (falling back to plain text if
+    /// neither icon font is installed) and registers its tooltip.
+    fn setup_dock_button(&self) {
+        let families = nwg::Font::families();
+        if let Some(family) = icon_font_family(&families) {
+            let mut font = nwg::Font::default();
+            if nwg::Font::builder().family(family).size_absolute(12).build(&mut font).is_ok() {
+                self.dock_button.set_font(Some(&font));
+                *self.icon_font.borrow_mut() = Some(font);
+            }
+        }
+        self.tooltip.register(&self.dock_button, dock_button_tooltip(false));
+        self.set_docked(false);
+    }
+
+    /// Called by `App` whenever it docks or floats the viewer: updates the Pop Out/Dock button's
+    /// glyph and tooltip, View > Dock (meaningless while already docked), and its own status bar
+    /// (hidden while docked, where the main window's status bar shows `status_line` instead).
+    pub fn set_docked(&self, docked: bool) {
+        self.docked.set(docked);
+        set_status_bar_visible(&self.status_bar, !docked);
+        self.rebuild_root_layout();
+        self.dock_button.set_text(dock_button_text(docked, self.icon_font.borrow().is_some()));
+        self.tooltip.set_text(&self.dock_button.handle, dock_button_tooltip(docked));
+        self.view_dock.set_enabled(!docked);
+    }
+
+    /// The current photo's position and path, for the main window's status bar while docked.
+    pub fn status_line(&self) -> String {
+        self.status_line.borrow().clone()
+    }
+
+    /// Whether View > Properties Pane is on (mirrored by the main window's Image menu).
+    pub fn properties_pane_shown(&self) -> bool {
+        self.view_properties_pane.checked()
+    }
+
+    /// The Pop Out/Dock button, Image > Pop Out, and View > Dock: asks the owner to switch.
+    pub fn request_dock_toggle(&self) {
+        self.emit(ViewerEvent::ToggleDock);
+    }
+
+    /// Gives the viewer keyboard focus (after docking or raising it), so its shortcuts work.
+    pub fn focus(&self) {
+        self.window.set_focus();
     }
 
     /// Builds one `nwg::CheckBox` per collection in the Properties pane's COLLECTIONS section,
@@ -557,6 +702,12 @@ impl ImageViewer {
             .child_margin(after(TOOLBAR_GAP))
             .child(&self.delete_button)
             .child_size(button(COMMAND_BUTTON_WIDTH))
+            .child(&self.toolbar_spacer)
+            .child_size(Size { width: D::Auto, height: D::Points(TOOLBAR_BUTTON_HEIGHT) })
+            .child_flex_grow(1.0)
+            .child(&self.dock_button)
+            .child_size(button(DOCK_BUTTON_WIDTH))
+            .child_flex_shrink(0.0)
             .build_partial(&self.toolbar_layout)
             .expect("Failed to build the Image Viewer's toolbar layout");
 
@@ -575,6 +726,41 @@ impl ImageViewer {
             .build_partial(&self.blend_row_layout)
             .expect("Failed to build the Image Viewer's Blend row layout");
 
+        self.build_properties_layout();
+        self.rebuild_body_layout();
+
+        self.rebuild_root_layout();
+    }
+
+    /// The window's column: toolbar row, then the body; the status bar's height is reserved
+    /// at the bottom only while floating (docked, it is hidden — see `set_docked`).
+    fn rebuild_root_layout(&self) {
+        // Measured from the window rect rather than `ui_layout::status_bar_height`, which reads 0
+        // while the viewer (and so its status bar) is still hidden.
+        let status_height = if self.docked.get() {
+            0.0
+        } else {
+            self.status_bar.handle.hwnd().map(|h| {
+                let r = crate::docking::window_rect(h);
+                (r.bottom - r.top).max(0) as f32
+            }).unwrap_or(0.0)
+        };
+        nwg::FlexboxLayout::builder()
+            .parent(&self.window)
+            .flex_direction(FlexDirection::Column)
+            .padding(Rect { start: D::Points(0.0), end: D::Points(0.0), top: D::Points(0.0), bottom: D::Points(status_height) })
+            .child_layout(&self.toolbar_layout)
+            .child_size(Size { width: D::Percent(1.0), height: D::Points(TOOLBAR_HEIGHT) })
+            .child(&self.body_frame)
+            .child_size(Size { width: D::Percent(1.0), height: D::Auto })
+            .child_flex_grow(1.0)
+            .build(&self.root_layout)
+            .expect("Failed to build the Image Viewer's root layout");
+    }
+
+    /// The Properties pane's column: PHOTO, ADJUST, then one row per collection checkbox,
+    /// rebuilt by `load` whenever the checkboxes are.
+    fn build_properties_layout(&self) {
         let full_row = |height: f32| Size { width: D::Percent(1.0), height: D::Points(height) };
         let mut builder = nwg::FlexboxLayout::builder()
             .parent(&self.properties_frame)
@@ -600,20 +786,6 @@ impl ImageViewer {
         }
         builder.build(&self.properties_layout).expect("Failed to build the Image Viewer's Properties pane layout");
 
-        self.rebuild_body_layout();
-
-        let status_height = status_bar_height(&self.status_bar);
-        nwg::FlexboxLayout::builder()
-            .parent(&self.window)
-            .flex_direction(FlexDirection::Column)
-            .padding(Rect { start: D::Points(0.0), end: D::Points(0.0), top: D::Points(0.0), bottom: D::Points(status_height) })
-            .child_layout(&self.toolbar_layout)
-            .child_size(Size { width: D::Percent(1.0), height: D::Points(TOOLBAR_HEIGHT) })
-            .child(&self.body_frame)
-            .child_size(Size { width: D::Percent(1.0), height: D::Auto })
-            .child_flex_grow(1.0)
-            .build(&self.root_layout)
-            .expect("Failed to build the Image Viewer's root layout");
     }
 
     /// The photo, flex-growing, beside the fixed-width Properties pane — or the photo alone
@@ -639,7 +811,7 @@ impl ImageViewer {
     }
 
     /// View > Properties Pane: shows/hides the pane, then refits the photo to its new area.
-    fn toggle_properties_pane(&self) {
+    pub fn toggle_properties_pane(&self) {
         self.view_properties_pane.set_checked(!self.view_properties_pane.checked());
         self.rebuild_body_layout();
         self.on_resize();
@@ -647,13 +819,20 @@ impl ImageViewer {
 
     /// View > Go To Image... (Ctrl+G): focuses the Image Nr box with its text selected, so a
     /// photo number can be typed straight away and committed with Enter.
-    fn go_to_image(&self) {
+    pub fn go_to_image(&self) {
         self.image_nr_input.set_focus();
         self.image_nr_input.set_selection(0..self.image_nr_input.len());
     }
 
-    fn close(&self) {
-        nwg::stop_thread_dispatch();
+    /// File > Close, Ctrl+W, the floating window's close box, or deleting the last photo: hides
+    /// the viewer, drops its bitmaps, and tells the owner, which restores the main window's
+    /// layout if it was docked. The viewer itself is kept for the next session.
+    pub fn close(&self) {
+        self.window.set_visible(false);
+        self.image_frame.set_bitmap(None);
+        self.image_cache.borrow_mut().clear();
+        self.prefetch_in_flight.borrow_mut().clear();
+        self.emit(ViewerEvent::Closed);
     }
 
     /// Re-fits the current image whenever the window is resized — `ImageFrame::set_bitmap`
@@ -702,13 +881,16 @@ impl ImageViewer {
             .collect();
         if let Some(collection_id) = image_viewer_shortcuts::resolve_collection_shortcut(key, ctrl, &shortcuts) {
             self.toggle_collection(collection_id);
+        } else if ctrl {
+            // e.g. Ctrl+S: the main window's accelerators keep working while the viewer has focus.
+            self.emit(ViewerEvent::UnhandledKey(key));
         }
     }
 
     /// No wraparound, unlike an event tab's looping Prev/Next — a no-op on the first image.
     /// The button being disabled already prevents a click here, but the Left-arrow path needs
     /// the same guard.
-    fn prev(&self) {
+    pub fn prev(&self) {
         let mut index = self.current_index.borrow_mut();
         if *index == 0 {
             return;
@@ -720,7 +902,7 @@ impl ImageViewer {
     }
 
     /// A no-op on the last image — see `prev`.
-    fn next(&self) {
+    pub fn next(&self) {
         let len = self.images.borrow().len();
         let mut index = self.current_index.borrow_mut();
         if *index + 1 >= len {
@@ -791,7 +973,12 @@ impl ImageViewer {
         }
         let bitmap = cache.get(cache_key);
 
-        self.status_bar.set_text(0, &status_text(&record.path, index, images.len(), bitmap.is_some()));
+        let line = status_text(&record.path, index, images.len(), bitmap.is_some());
+        self.status_bar.set_text(0, &line);
+        *self.status_line.borrow_mut() = line;
+        if self.docked.get() {
+            self.emit(ViewerEvent::StatusChanged);
+        }
         set_multiline_text(&self.photo_info, &photo_summary(record));
         self.image_nr_input.set_text(&(index + 1).to_string());
         self.image_frame.set_bitmap(bitmap);
@@ -861,8 +1048,8 @@ impl ImageViewer {
             let notice = self.prefetch_notice.sender();
 
             thread::spawn(move || {
-                // Same reasoning as `image_viewer::open`'s own thread: WIC decoding needs COM
-                // initialized on the calling thread, and this is a fresh one.
+                // WIC decoding needs COM initialized on the calling thread, and this is a fresh
+                // one (the UI thread's own COM is initialized in `main`).
                 unsafe {
                     winapi::um::combaseapi::CoInitializeEx(
                         std::ptr::null_mut(),
@@ -967,7 +1154,7 @@ impl ImageViewer {
     /// be a plain `images` entry or a `linked_images` counterpart) and redraws. Every
     /// cached/in-flight bitmap was fit *and rotated* for the old value, so both are dropped
     /// first, same as `delete_current_image`/`on_resize`.
-    fn rotate_current_image(&self) {
+    pub fn rotate_current_image(&self) {
         let index = *self.current_index.borrow();
         let showing_counterpart = *self.showing_counterpart.borrow();
 
@@ -1011,7 +1198,7 @@ impl ImageViewer {
     /// there's nothing destructive enough to warrant asking first. No bitmap is affected, so unlike
     /// `rotate_current_image` there's no cache to invalidate or redraw to trigger; only the
     /// in-memory record is kept in sync so a subsequently opened Meta Data dialog reflects it.
-    fn clear_time_correction(&self) {
+    pub fn clear_time_correction(&self) {
         let index = *self.current_index.borrow();
         let showing_counterpart = *self.showing_counterpart.borrow();
 
@@ -1306,7 +1493,7 @@ impl ImageViewer {
     /// without closing and reopening the viewer. Acts on the *native* record at
     /// `current_index` regardless of whether Toggle RAW is currently showing the counterpart,
     /// so a delete always targets the pair anchored to the current navigation slot.
-    fn delete_current_image(&self) {
+    pub fn delete_current_image(&self) {
         let index = *self.current_index.borrow();
         let native_key = {
             let images = self.images.borrow();
@@ -1388,7 +1575,7 @@ impl ImageViewer {
     /// this window (`nwg::modal_info_message`, unlike `nwg::simple_message`, takes a parent and
     /// disables it for the duration — a genuine modal). All of it is already sitting in the
     /// `ImageRecord` fetched when the viewer opened, so this needs no new database query.
-    fn show_metadata(&self) {
+    pub fn show_metadata(&self) {
         let images = self.images.borrow();
         let index = *self.current_index.borrow();
         let linked_images = self.linked_images.borrow();
@@ -1415,8 +1602,7 @@ struct PrefetchResult {
 /// thread back to the UI thread. Safe because a GDI bitmap handle (`HBITMAP`), unlike a window
 /// handle, has no thread affinity — Windows allows using or deleting it from any thread. Only the
 /// *decoding* that produces it (WIC, backed by COM) needs its own apartment-threaded COM per
-/// thread, which `schedule_prefetch`'s spawned closure already sets up the same way
-/// `image_viewer::open`'s own thread does.
+/// thread, which `schedule_prefetch`'s spawned closure sets up itself.
 struct SendBitmap(nwg::Bitmap);
 unsafe impl Send for SendBitmap {}
 
@@ -1844,6 +2030,38 @@ fn parse_target_image_number(text: &str, image_count: usize) -> Option<usize> {
     Some(number - 1)
 }
 
+/// The system icon fonts, newest first: Windows 11's Segoe Fluent Icons, then Windows 10's
+/// Segoe MDL2 Assets (same code points for the glyphs used here).
+const ICON_FONT_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
+/// Segoe icon-font glyphs: "FullScreen" (pop out) and "BackToWindow" (dock).
+const POP_OUT_GLYPH: &str = "\u{E740}";
+const DOCK_GLYPH: &str = "\u{E73F}";
+
+/// The first installed system icon font from `ICON_FONT_FAMILIES`, if any.
+fn icon_font_family(installed: &[String]) -> Option<&'static str> {
+    ICON_FONT_FAMILIES.iter().copied().find(|family| installed.iter().any(|f| f.eq_ignore_ascii_case(family)))
+}
+
+/// The Pop Out/Dock button's face: a full-screen glyph while docked (pop out), a back-to-window
+/// glyph while floating (dock), or plain words when no icon font is installed.
+fn dock_button_text(docked: bool, has_icon_font: bool) -> &'static str {
+    match (docked, has_icon_font) {
+        (true, true) => POP_OUT_GLYPH,
+        (false, true) => DOCK_GLYPH,
+        (true, false) => "Pop Out",
+        (false, false) => "Dock",
+    }
+}
+
+/// The Pop Out/Dock button's tooltip, naming the action and its menu twin.
+fn dock_button_tooltip(docked: bool) -> &'static str {
+    if docked {
+        "Pop Out into its own window (Image > Pop Out)"
+    } else {
+        "Dock into the main window (View > Dock), or drag the window onto it"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2086,5 +2304,24 @@ mod tests {
     #[test]
     fn fitted_target_size_is_none_for_a_zero_sized_frame() {
         assert!(fitted_target_size((0, 100), (200, 100)).is_none());
+    }
+
+    #[test]
+    fn icon_font_prefers_fluent_then_mdl2() {
+        let both = vec!["Arial".to_string(), "Segoe MDL2 Assets".to_string(), "segoe fluent icons".to_string()];
+        assert_eq!(icon_font_family(&both), Some("Segoe Fluent Icons"));
+        let mdl2 = vec!["Segoe MDL2 Assets".to_string()];
+        assert_eq!(icon_font_family(&mdl2), Some("Segoe MDL2 Assets"));
+        assert_eq!(icon_font_family(&["Arial".to_string()]), None);
+    }
+
+    #[test]
+    fn dock_button_shows_pop_out_while_docked_and_dock_while_floating() {
+        assert_eq!(dock_button_text(true, true), POP_OUT_GLYPH);
+        assert_eq!(dock_button_text(false, true), DOCK_GLYPH);
+        assert_eq!(dock_button_text(true, false), "Pop Out");
+        assert_eq!(dock_button_text(false, false), "Dock");
+        assert!(dock_button_tooltip(true).starts_with("Pop Out"));
+        assert!(dock_button_tooltip(false).starts_with("Dock"));
     }
 }

@@ -36,6 +36,14 @@ pub const PROJECT_GENERATE_EVENTS: &str = "Generate &Events";
 pub const PROJECT_SET_TIME_CORRECTION: &str = "Set &Time Correction...";
 pub const PROJECT_CLEAR_ALL_TIME_CORRECTION: &str = "Clear &All Time Correction";
 
+// ---- Main window: Image menu ----
+// Merged into the menu bar (before Help) only while the Image Viewer is docked, since a docked
+// viewer is a child window and has no menu bar of its own. Its items repeat the viewer's own
+// Edit/View/File items, plus Pop Out.
+pub const IMAGE_MENU: &str = "&Image";
+pub const IMAGE_POP_OUT: &str = "Pop &Out";
+pub const IMAGE_CLOSE: &str = "Clos&e Viewer\tCtrl+W";
+
 // ---- Main window: Help menu ----
 pub const HELP_ABOUT: &str = "&About";
 
@@ -112,11 +120,14 @@ pub const VIEWER_VIEW_PREVIOUS: &str = "Pre&vious\tLeft";
 pub const VIEWER_VIEW_NEXT: &str = "&Next\tRight";
 pub const VIEWER_VIEW_GO_TO: &str = "&Go To Image...\tCtrl+G";
 pub const VIEWER_VIEW_PROPERTIES_PANE: &str = "&Properties Pane";
+pub const VIEWER_VIEW_DOCK: &str = "&Dock";
 
 pub const VIEWER_HELP_ABOUT: &str = "&About";
 
 // ---- Image Viewer: toolbar and Properties pane controls ----
-pub const VIEWER_PREV: &str = "&Prev";
+// Not "&Prev": while docked, the viewer's controls share Alt+letters with the main window's
+// menu bar, where Alt+P is &Project (and V/E/R are taken too).
+pub const VIEWER_PREV: &str = "Previo&us";
 pub const VIEWER_NEXT: &str = "Ne&xt";
 pub const VIEWER_TOGGLE_RAW: &str = "Toggle RA&W";
 pub const VIEWER_DELETE: &str = "De&lete";
@@ -218,12 +229,41 @@ mod tests {
         assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
     }
 
+    /// Docked, the viewer's controls sit under the main window's menu bar with the Image menu
+    /// merged in, so their Alt+letters must not collide with it.
+    #[test]
+    fn docked_viewer_controls_are_unique_against_the_merged_menu_bar() {
+        let bar = [FILE_MENU, EDIT_MENU, VIEW_MENU, PROJECT_MENU, IMAGE_MENU, HELP_MENU];
+        let labels = with_menu_bar(
+            &bar,
+            &[VIEWER_PREV, VIEWER_NEXT, VIEWER_TOGGLE_RAW, VIEWER_DELETE, VIEWER_ROTATE, VIEWER_AUTO_CORRECT],
+        );
+        assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
+    }
+
+    #[test]
+    fn image_menu_has_unique_item_mnemonics() {
+        let items = [
+            VIEWER_EDIT_METADATA,
+            VIEWER_EDIT_CLEAR_TIME_CORRECTION,
+            VIEWER_EDIT_ROTATE,
+            VIEWER_EDIT_DELETE,
+            VIEWER_VIEW_PREVIOUS,
+            VIEWER_VIEW_NEXT,
+            VIEWER_VIEW_GO_TO,
+            VIEWER_VIEW_PROPERTIES_PANE,
+            IMAGE_POP_OUT,
+            IMAGE_CLOSE,
+        ];
+        assert!(duplicates(&items).is_empty(), "duplicate mnemonic in {items:?}");
+    }
+
     #[test]
     fn every_viewer_menu_has_unique_item_mnemonics() {
         for items in [
             &[VIEWER_FILE_CLOSE][..],
             &[VIEWER_EDIT_METADATA, VIEWER_EDIT_CLEAR_TIME_CORRECTION, VIEWER_EDIT_ROTATE, VIEWER_EDIT_DELETE][..],
-            &[VIEWER_VIEW_PREVIOUS, VIEWER_VIEW_NEXT, VIEWER_VIEW_GO_TO, VIEWER_VIEW_PROPERTIES_PANE][..],
+            &[VIEWER_VIEW_PREVIOUS, VIEWER_VIEW_NEXT, VIEWER_VIEW_GO_TO, VIEWER_VIEW_PROPERTIES_PANE, VIEWER_VIEW_DOCK][..],
             &[VIEWER_HELP_ABOUT][..],
         ] {
             assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");

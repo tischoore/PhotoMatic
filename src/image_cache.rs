@@ -50,9 +50,9 @@ impl<K: PartialEq + Copy, T> ImageCache<K, T> {
 }
 
 impl<K, T> Default for ImageCache<K, T> {
-    /// Capacity 0 — a placeholder until `ImageViewer::open` sets the real capacity, the same
-    /// "Default now, real value assigned once the thread starts" pattern already used for its
-    /// other `RefCell` fields (`images`, `source_dir`, ...).
+    /// Capacity 0 — a placeholder until `ImageViewer::load` sets the real capacity, the same
+    /// "Default now, real value assigned per session" pattern already used for its other
+    /// `RefCell` fields (`images`, `source_dir`, ...).
     fn default() -> Self {
         Self { capacity: 0, entries: VecDeque::new() }
     }

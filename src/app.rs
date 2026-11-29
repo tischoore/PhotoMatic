@@ -14,6 +14,7 @@ use crate::collection_modal;
 use crate::collection_tree::{self, TreeNodeKind};
 use crate::context_tabs;
 use crate::dark_mode;
+use crate::docking;
 use crate::db;
 use crate::event_tree;
 use crate::exif;
@@ -48,6 +49,10 @@ const PROPERTIES_WIDTH: f32 = 300.0;
 
 /// Background color of the Context Window (the content area between the two panes).
 const LIGHT_PANEL_COLOR: [u8; 3] = [245, 245, 245];
+
+/// The main window's caption; while the Image Viewer is docked it becomes
+/// "<viewer title> - PhotoMatic" (`docking::docked_window_title`).
+const APP_TITLE: &str = "PhotoMatic";
 
 /// Height of the toolbar strip below the menu bar, and of the buttons inside it.
 const TOOLBAR_HEIGHT: f32 = 36.0;
@@ -246,6 +251,26 @@ struct ContextTabEntry {
 
 #[derive(Default, NwgUi)]
 pub struct App {
+    /// The single, reused Image Viewer (`image_viewer::create`), built on first use. Declared
+    /// first on purpose: fields drop in declaration order, and the viewer must unhook its
+    /// handlers before the main window (its parent while docked) is destroyed.
+    viewer: RefCell<Option<Rc<image_viewer::ImageViewerUi>>>,
+    /// `App` itself, weakly, set once by `on_init` — what the viewer's listener closure captures.
+    self_weak: RefCell<std::rc::Weak<App>>,
+    /// Whether the viewer window is currently a child of `viewer_host_frame` (docked), whether
+    /// or not it is showing. Only `dock_viewer`/`pop_out_viewer` change it.
+    viewer_docked: Cell<bool>,
+    /// Whether the docked viewer is showing — i.e. `viewer_host_frame` replaces the Context
+    /// Window and Properties pane in `rebuild_body_layout`.
+    viewer_host_shown: Cell<bool>,
+    /// The viewer's menu bar, detached while docked (`docking::dock`) and put back on pop-out.
+    viewer_menu: Cell<usize>,
+    /// Where the viewer floated last, so popping out again puts it back there.
+    viewer_float_rect: Cell<Option<winapi::shared::windef::RECT>>,
+    /// Whether the merged Image menu is currently in the menu bar (`set_image_menu_shown`).
+    image_menu_shown: Cell<bool>,
+    /// The drop preview shown while the floating viewer is dragged over the dock area.
+    dock_preview: RefCell<Option<docking::DockPreview>>,
     config: RefCell<AppConfig>,
     settings_thread: RefCell<Option<thread::JoinHandle<Option<bool>>>>,
     project: RefCell<ProjectFile>,
@@ -293,8 +318,7 @@ pub struct App {
     event_tree_items: RefCell<HashMap<i64, nwg::TreeItem>>,
     /// The absolute path to the currently open project database, if any — set by
     /// `start_db_open`/`ensure_database_provisioned`, cleared by `file_new`. Needed so the
-    /// Image Viewer (which runs on its own thread/window) can be handed the database's
-    /// location for its own toggle-write connection.
+    /// Image Viewer can be handed the database's location for its own toggle-write connection.
     current_db_path: RefCell<Option<PathBuf>>,
     /// Maps a collection id to its `nav_tree` leaf node under the Collections root, rebuilt
     /// every `refresh_nav_tree` — mirrors `event_tree_items`.
@@ -349,8 +373,8 @@ pub struct App {
     #[nwg_control]
     tooltip: nwg::Tooltip,
 
-    #[nwg_control(title: "PhotoMatic", flags: "MAIN_WINDOW")]
-    #[nwg_events(OnWindowClose: [App::exit], OnKeyPress: [App::on_key_press(SELF, EVT_DATA)])]
+    #[nwg_control(title: APP_TITLE, flags: "MAIN_WINDOW")]
+    #[nwg_events(OnInit: [App::on_init(RC_SELF)], OnWindowClose: [App::exit], OnKeyPress: [App::on_key_press(SELF, EVT_DATA)])]
     window: nwg::Window,
 
     #[nwg_control]
@@ -384,6 +408,12 @@ pub struct App {
     #[nwg_control]
     #[nwg_events(OnNotice: [App::db_open_finished])]
     db_notice: nwg::Notice,
+
+    /// Posted by `dock_viewer` so the docked viewer gets keyboard focus only after Windows has
+    /// finished re-activating the main window (which restores the main window's last focus).
+    #[nwg_control]
+    #[nwg_events(OnNotice: [App::focus_docked_viewer])]
+    viewer_focus_notice: nwg::Notice,
 
     // ---- Menu bar ----
     #[nwg_control(parent: window, text: ui_labels::FILE_MENU)]
@@ -482,6 +512,64 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::clear_all_time_correction])]
     project_clear_all_time_correction: nwg::MenuItem,
 
+    /// The Image Viewer's commands while it is docked (a docked viewer is a child window, so it
+    /// has no menu bar of its own) — merged into the menu bar before Help by
+    /// `set_image_menu_shown`, and taken out again in `init` and whenever the viewer floats or
+    /// closes. Same labels, mnemonics and accelerators as the viewer's own Edit/View/File items;
+    /// the accelerators are handled by the viewer's own `OnKeyPress`.
+    #[nwg_control(parent: window, text: ui_labels::IMAGE_MENU)]
+    image_menu: nwg::Menu,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_EDIT_METADATA)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_metadata])]
+    image_metadata: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_EDIT_CLEAR_TIME_CORRECTION)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_clear_time_correction])]
+    image_clear_time_correction: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu)]
+    image_menu_sep_edit: nwg::MenuSeparator,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_EDIT_ROTATE)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_rotate])]
+    image_rotate: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_EDIT_DELETE)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_delete])]
+    image_delete: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu)]
+    image_menu_sep_view: nwg::MenuSeparator,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_VIEW_PREVIOUS)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_previous])]
+    image_previous: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_VIEW_NEXT)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_next])]
+    image_next: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_VIEW_GO_TO)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_go_to])]
+    image_go_to: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_VIEW_PROPERTIES_PANE, check: true)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_properties_pane])]
+    image_properties_pane: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu)]
+    image_menu_sep_window: nwg::MenuSeparator,
+
+    /// Mnemonic only: Windows has no standard accelerator for floating a docked window.
+    #[nwg_control(parent: image_menu, text: ui_labels::IMAGE_POP_OUT)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_pop_out])]
+    image_pop_out: nwg::MenuItem,
+
+    #[nwg_control(parent: image_menu, text: ui_labels::IMAGE_CLOSE)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_close])]
+    image_close: nwg::MenuItem,
+
     #[nwg_control(parent: window, text: ui_labels::HELP_MENU)]
     help_menu: nwg::Menu,
 
@@ -543,6 +631,11 @@ pub struct App {
 
     #[nwg_control(parent: body_frame, flags: "VISIBLE")]
     properties_frame: nwg::Frame,
+
+    /// Holds the docked Image Viewer, filling the space of the Context Window and the
+    /// Properties pane (both hidden meanwhile) — see `rebuild_body_layout`. Hidden otherwise.
+    #[nwg_control(parent: body_frame, flags: "VISIBLE")]
+    viewer_host_frame: nwg::Frame,
 
     #[nwg_control(parent: nav_frame, text: "LIBRARY", font: Some(&data.header_font))]
     library_header: nwg::Label,
@@ -829,6 +922,9 @@ impl App {
         tree_icons::install(&self.nav_tree);
         self.build_layout();
         crate::ui_layout::fix_text_input_frames(&self.window.handle);
+        self.bind_viewer_host_resize();
+        self.image_menu_shown.set(true);
+        self.set_image_menu_shown(false);
 
         let face = system_face_color();
         for frame in [
@@ -996,11 +1092,17 @@ impl App {
     /// The body row: Library pane, content area (flex-growing), Properties pane — each side
     /// pane only while its View menu toggle is checked. A hidden pane is left out of the layout
     /// entirely (and its frame hidden), so the content area takes its width.
+    ///
+    /// While the docked Image Viewer is showing, `viewer_host_frame` takes the place of both
+    /// the content area and the Properties pane (the viewer brings its own Properties pane).
     fn rebuild_body_layout(&self) {
         let show_library = self.view_library_pane.checked();
-        let show_properties = self.view_properties_pane.checked();
+        let show_viewer = self.viewer_host_shown.get();
+        let show_properties = self.view_properties_pane.checked() && !show_viewer;
         self.nav_frame.set_visible(show_library);
         self.properties_frame.set_visible(show_properties);
+        self.context_frame.set_visible(!show_viewer);
+        self.viewer_host_frame.set_visible(show_viewer);
 
         let mut builder = nwg::FlexboxLayout::builder()
             .parent(&self.body_frame)
@@ -1012,10 +1114,8 @@ impl App {
                 .child_size(Size { width: D::Percent(NAV_WIDTH_PERCENT), height: D::Auto })
                 .child_flex_shrink(0.0);
         }
-        builder = builder
-            .child(&self.context_frame)
-            .child_size(Size { width: D::Auto, height: D::Auto })
-            .child_flex_grow(1.0);
+        let content: &nwg::Frame = if show_viewer { &self.viewer_host_frame } else { &self.context_frame };
+        builder = builder.child(content).child_size(Size { width: D::Auto, height: D::Auto }).child_flex_grow(1.0);
         if show_properties {
             builder = builder
                 .child(&self.properties_frame)
@@ -1308,14 +1408,23 @@ impl App {
     /// The virtual-key code comes from the event; modifier state isn't part of `OnKeyPress`, so
     /// it's read directly from Win32.
     fn on_key_press(&self, data: &nwg::EventData) {
+        self.run_shortcut(data.on_key());
+    }
+
+    /// Runs the accelerator `key` (plus the live Ctrl/Shift state) stands for, if any. Also
+    /// called for Ctrl keys the docked Image Viewer doesn't use (`ViewerEvent::UnhandledKey`).
+    fn run_shortcut(&self, key: u32) {
         let ctrl = keyboard::key_down(winapi::um::winuser::VK_CONTROL);
         let shift = keyboard::key_down(winapi::um::winuser::VK_SHIFT);
 
-        match shortcuts::resolve(data.on_key(), ctrl, shift) {
+        match shortcuts::resolve(key, ctrl, shift) {
             Some(ShortcutAction::New) => self.file_new(),
             Some(ShortcutAction::Open) => self.file_load(),
             Some(ShortcutAction::Save) => self.file_save(),
             Some(ShortcutAction::SaveAs) => self.file_save_as(),
+            // While the docked Image Viewer is what's showing, Ctrl+W closes it (as Ctrl+F4 closes
+            // the active document in Visual Studio), wherever keyboard focus happens to be.
+            Some(ShortcutAction::CloseTab) if self.viewer_host_shown.get() => self.image_menu_close(),
             Some(ShortcutAction::CloseTab) => self.close_active_tab(),
             None => {}
         }
@@ -1703,6 +1812,13 @@ impl App {
     /// Updates the status bar: the project's photo/event/collection counts, or what's running
     /// in the background while a scan or metadata read has the database checked out.
     fn refresh_status_bar(&self) {
+        // The docked Image Viewer has no status bar of its own; its photo/position line shows here.
+        if self.viewer_host_shown.get() {
+            if let Some(viewer) = self.current_viewer() {
+                self.status_bar.set_text(0, &viewer.status_line());
+                return;
+            }
+        }
         let activity = if self.scan_thread.borrow().is_some() {
             Some("Scanning\u{2026}")
         } else if self.metadata_thread.borrow().is_some() {
@@ -2162,8 +2278,7 @@ impl App {
     /// query `open_image_list_tab` uses to populate its table (`list_images_by_directory`), and
     /// the same title (`context_tabs::tab_title`), so the two entry points agree on which photos
     /// and in what order. A plain `&self` method like `open_image_viewer`/`open_collection_viewer`:
-    /// it only reads the database and spawns the viewer's own thread, it never touches `App`'s
-    /// own controls.
+    /// it only reads the database and hands the session to the (single, reused) Image Viewer.
     fn open_directory_image_viewer(&self) {
         let Some(dir_name) = self.nav_tree_context_dir.borrow_mut().take() else { return };
         let image_type = self.nav_tree_context_type.borrow_mut().take();
@@ -2333,8 +2448,8 @@ impl App {
         Self::open_event_tab(app, target);
     }
 
-    /// Opens the Image Viewer (`image_viewer::open`, its own thread — see that function's doc
-    /// comment) for `event_id`'s photos, starting at `start_index`. The event tab's View Images
+    /// Opens the Image Viewer (docked by default, see `open_viewer_with_images`) for
+    /// `event_id`'s photos, starting at `start_index`. The event tab's View Images
     /// button and the Left Navigation tree's event context menu both funnel through here. Reuses
     /// the same `get_event`/`event_images` queries `open_event_tab` uses, so no new database
     /// query is introduced — `event_images` already orders photos the same way the event tab's
@@ -2380,9 +2495,11 @@ impl App {
     /// Shared by `open_image_viewer` and `open_collection_viewer`: batch-fetches every
     /// displayed photo's linked RAW/compressed counterpart (`list_images_by_keys`) and every
     /// collection each currently belongs to (`collections_for_images`), loads the full list of
-    /// collections (for the viewer's per-collection toggle buttons), and opens the viewer
-    /// window/thread with all of it preloaded. `viewing_collection` is `Some(collection_id)` for
-    /// `open_collection_viewer`, `None` for `open_image_viewer` — see `image_viewer::open`.
+    /// collections (for the viewer's per-collection toggle buttons), and loads all of it into the
+    /// single Image Viewer as one `ViewerSession`. The viewer docks into the main window by
+    /// default; if it is currently floating (popped out) and open, it reloads in place instead.
+    /// `viewing_collection` is `Some(collection_id)` for `open_collection_viewer`, `None` for
+    /// `open_image_viewer` — see `image_viewer::ViewerSession`.
     fn open_viewer_with_images(
         &self,
         title: String,
@@ -2418,7 +2535,7 @@ impl App {
         };
         let (Some(source_dir), Some(db_path)) = (source_dir, db_path) else { return };
         let start_index = start_index.min(images.len() - 1);
-        image_viewer::open(
+        let session = image_viewer::ViewerSession {
             title,
             images,
             linked_images,
@@ -2428,7 +2545,290 @@ impl App {
             membership,
             db_path,
             viewing_collection,
-        );
+        };
+        let Some(viewer) = self.ensure_viewer() else { return };
+        viewer.load(session);
+        if !self.viewer_docked.get() && viewer.window.visible() {
+            // A floating viewer that's already open reloads in place.
+            self.raise_floating_viewer(&viewer);
+        } else {
+            self.dock_viewer();
+        }
+    }
+
+    // ---- Image Viewer: docking (see `docking.rs`) ----
+
+    /// Fired once when the message loop starts: remembers `App`'s own `Rc` weakly, for the
+    /// Image Viewer's listener (`ensure_viewer`).
+    fn on_init(app: &Rc<App>) {
+        *app.self_weak.borrow_mut() = Rc::downgrade(app);
+    }
+
+    /// The Image Viewer, built on first use with a listener that routes its `ViewerEvent`s here.
+    fn ensure_viewer(&self) -> Option<Rc<image_viewer::ImageViewerUi>> {
+        if let Some(viewer) = self.viewer.borrow().as_ref() {
+            return Some(viewer.clone());
+        }
+        let weak = self.self_weak.borrow().clone();
+        weak.upgrade()?;
+        let listener: image_viewer::ViewerListener = Rc::new(move |event| {
+            if let Some(app) = weak.upgrade() {
+                app.on_viewer_event(event);
+            }
+        });
+        let viewer = image_viewer::create(&self.window, listener);
+        *self.viewer.borrow_mut() = Some(viewer.clone());
+        Some(viewer)
+    }
+
+    /// The viewer, if it exists — cloned out so no borrow is held while calling into it.
+    fn current_viewer(&self) -> Option<Rc<image_viewer::ImageViewerUi>> {
+        self.viewer.borrow().clone()
+    }
+
+    fn on_viewer_event(&self, event: image_viewer::ViewerEvent) {
+        use image_viewer::ViewerEvent;
+        match event {
+            ViewerEvent::Closed => {
+                if self.viewer_docked.get() {
+                    self.show_docked_viewer(false);
+                }
+            }
+            ViewerEvent::ToggleDock => {
+                if self.viewer_docked.get() {
+                    self.pop_out_viewer();
+                } else {
+                    self.dock_viewer();
+                }
+            }
+            ViewerEvent::Moving => {
+                let target = self.drag_dock_target();
+                let mut preview = self.dock_preview.borrow_mut();
+                if preview.is_none() && target.is_some() {
+                    *preview = docking::DockPreview::new();
+                }
+                let dragged = self.current_viewer().and_then(|v| v.window.handle.hwnd());
+                if let (Some(preview), Some(dragged)) = (preview.as_ref(), dragged) {
+                    preview.show(target, dragged);
+                }
+            }
+            ViewerEvent::MoveEnded => {
+                if let Some(preview) = self.dock_preview.borrow().as_ref() {
+                    preview.show(None, std::ptr::null_mut());
+                }
+                if self.drag_dock_target().is_some() {
+                    self.dock_viewer();
+                }
+            }
+            ViewerEvent::UnhandledKey(key) => self.run_shortcut(key),
+            ViewerEvent::StatusChanged => self.refresh_status_bar(),
+        }
+    }
+
+    /// The dock area's screen rectangle if the cursor is over it right now (and Ctrl isn't held,
+    /// which suppresses docking) — `None` otherwise.
+    fn drag_dock_target(&self) -> Option<winapi::shared::windef::RECT> {
+        let body = docking::window_rect(self.body_frame.handle.hwnd()?);
+        let library = if self.view_library_pane.checked() {
+            self.nav_frame.handle.hwnd().map(docking::window_rect)
+        } else {
+            None
+        };
+        let area = docking::dock_rect(body, library);
+        let mut cursor = winapi::shared::windef::POINT { x: 0, y: 0 };
+        unsafe {
+            winapi::um::winuser::GetCursorPos(&mut cursor);
+        }
+        let ctrl = keyboard::key_down(winapi::um::winuser::VK_CONTROL);
+        docking::is_dock_target((cursor.x, cursor.y), area, ctrl).then_some(area)
+    }
+
+    /// Docks the viewer into `viewer_host_frame` (if it isn't already its child) and shows it
+    /// there, replacing the Context Window and Properties pane.
+    fn dock_viewer(&self) {
+        let Some(viewer) = self.current_viewer() else { return };
+        let (Some(viewer_hwnd), Some(host)) = (viewer.window.handle.hwnd(), self.viewer_host_frame.handle.hwnd()) else {
+            return;
+        };
+        if !self.viewer_docked.get() {
+            if viewer.window.visible() {
+                self.viewer_float_rect.set(Some(docking::window_rect(viewer_hwnd)));
+            }
+            // The host must be laid out (visible) before the viewer is sized to fill it.
+            self.viewer_host_shown.set(true);
+            self.rebuild_body_layout();
+            let menu = docking::dock(viewer_hwnd, host);
+            self.viewer_menu.set(menu as usize);
+            self.viewer_docked.set(true);
+            viewer.set_docked(true);
+        }
+        viewer.window.set_visible(true);
+        self.show_docked_viewer(true);
+        viewer.focus();
+        // Docking by drag happens inside the drag's `WM_EXITSIZEMOVE`; the main window is
+        // re-activated afterwards and restores its own last focus, so focus again once that's done.
+        self.viewer_focus_notice.sender().notice();
+    }
+
+    fn focus_docked_viewer(&self) {
+        if self.viewer_host_shown.get() {
+            if let Some(viewer) = self.current_viewer() {
+                viewer.focus();
+            }
+        }
+    }
+
+    /// Pops the docked viewer out into its own window, owned by the main window, where it last
+    /// floated (or centered over the main window the first time).
+    fn pop_out_viewer(&self) {
+        let Some(viewer) = self.current_viewer() else { return };
+        let (Some(viewer_hwnd), Some(owner)) = (viewer.window.handle.hwnd(), self.window.handle.hwnd()) else { return };
+        if !self.viewer_docked.get() {
+            return;
+        }
+        self.show_docked_viewer(false);
+        let rect = self
+            .viewer_float_rect
+            .get()
+            .unwrap_or_else(|| docking::centered_rect(docking::window_rect(owner), docking::DEFAULT_FLOAT_SIZE));
+        docking::float(viewer_hwnd, owner, self.viewer_menu.get() as winapi::shared::windef::HMENU, rect);
+        self.viewer_docked.set(false);
+        viewer.set_docked(false);
+        dark_mode::apply_title_bar(&viewer.window, self.dark.get());
+        viewer.focus();
+    }
+
+    /// Brings the already-floating viewer to the front after a reload.
+    fn raise_floating_viewer(&self, viewer: &image_viewer::ImageViewerUi) {
+        if let Some(hwnd) = viewer.window.handle.hwnd() {
+            unsafe {
+                winapi::um::winuser::SetForegroundWindow(hwnd);
+            }
+        }
+        viewer.focus();
+    }
+
+    /// Switches the main window between showing the docked viewer (host frame laid out, Image
+    /// menu merged in, "<title> - PhotoMatic" caption) and its normal content.
+    fn show_docked_viewer(&self, shown: bool) {
+        self.viewer_host_shown.set(shown);
+        self.rebuild_body_layout();
+        self.set_image_menu_shown(shown);
+        let viewer_title = if shown { self.current_viewer().map(|v| v.window.text()) } else { None };
+        self.window.set_text(&docking::docked_window_title(viewer_title.as_deref().unwrap_or(""), APP_TITLE));
+        self.refresh_status_bar();
+    }
+
+    /// Merges the Image menu into the menu bar before Help, or takes it out again (keeping the
+    /// menu itself, and with it NWG's item ids, intact).
+    fn set_image_menu_shown(&self, shown: bool) {
+        use winapi::um::winuser::{
+            DrawMenuBar, GetMenu, GetMenuItemCount, GetSubMenu, InsertMenuW, RemoveMenu, MF_BYPOSITION, MF_POPUP,
+            MF_STRING,
+        };
+        if self.image_menu_shown.get() == shown {
+            return;
+        }
+        let (Some(window), Some((_, submenu))) = (self.window.handle.hwnd(), self.image_menu.handle.hmenu()) else {
+            return;
+        };
+        unsafe {
+            let bar = GetMenu(window);
+            let count = GetMenuItemCount(bar).max(0);
+            if shown {
+                let text: Vec<u16> = ui_labels::IMAGE_MENU.encode_utf16().chain(std::iter::once(0)).collect();
+                InsertMenuW(
+                    bar,
+                    docking::image_menu_position(count as u32),
+                    MF_BYPOSITION | MF_POPUP | MF_STRING,
+                    submenu as usize,
+                    text.as_ptr(),
+                );
+            } else if let Some(index) = (0..count).find(|&i| GetSubMenu(bar, i) == submenu) {
+                RemoveMenu(bar, index as u32, MF_BYPOSITION);
+            }
+            DrawMenuBar(window);
+        }
+        self.image_menu_shown.set(shown);
+    }
+
+    /// Keeps the docked viewer filling `viewer_host_frame` whenever the layout resizes it.
+    fn bind_viewer_host_resize(&self) {
+        use winapi::shared::minwindef::{HIWORD, LOWORD, TRUE};
+        use winapi::um::winuser::{GetWindow, MoveWindow, GW_CHILD, WM_SIZE};
+        const HOST_RESIZE_HANDLER_ID: usize = 0x5054_0003;
+        let _ = nwg::bind_raw_event_handler(&self.viewer_host_frame.handle, HOST_RESIZE_HANDLER_ID, |hwnd, msg, _w, l| {
+            if msg == WM_SIZE {
+                unsafe {
+                    let child = GetWindow(hwnd, GW_CHILD);
+                    if !child.is_null() {
+                        MoveWindow(child, 0, 0, LOWORD(l as u32) as i32, HIWORD(l as u32) as i32, TRUE);
+                    }
+                }
+            }
+            None
+        });
+    }
+
+    // ---- Image menu (merged while the viewer is docked) ----
+
+    fn image_menu_metadata(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.show_metadata();
+        }
+    }
+
+    fn image_menu_clear_time_correction(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.clear_time_correction();
+        }
+    }
+
+    fn image_menu_rotate(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.rotate_current_image();
+        }
+    }
+
+    fn image_menu_delete(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.delete_current_image();
+        }
+    }
+
+    fn image_menu_previous(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.prev();
+        }
+    }
+
+    fn image_menu_next(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.next();
+        }
+    }
+
+    fn image_menu_go_to(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.go_to_image();
+        }
+    }
+
+    fn image_menu_properties_pane(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.toggle_properties_pane();
+            self.image_properties_pane.set_checked(viewer.properties_pane_shown());
+        }
+    }
+
+    fn image_menu_pop_out(&self) {
+        self.pop_out_viewer();
+    }
+
+    fn image_menu_close(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.close();
+        }
     }
 
     /// The Event page's Title input or Notes box firing `OnTextInput`: writes both controls'

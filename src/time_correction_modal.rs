@@ -362,7 +362,7 @@ pub struct TimeCorrectionDialog {
 impl TimeCorrectionDialog {
     /// Fired once via `OnInit`, after `open` has already populated `images`/`source_dir`
     /// (posted, so it only runs once the message loop starts pumping — see `dispatch`'s doc
-    /// comment and `image_viewer.rs`'s identical `setup`/`OnInit` ordering guarantee).
+    /// comment).
     ///
     /// `progress_window` is already visible by this point (its own `flags` include `VISIBLE`, so
     /// it appeared as soon as `dispatch`'s message loop started pumping paint messages — before

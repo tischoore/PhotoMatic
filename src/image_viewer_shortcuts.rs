@@ -31,15 +31,18 @@ pub fn resolve(key: u32, ctrl: bool) -> Option<ViewerAction> {
 
 /// Whether a raw Win32 message is a Left/Right-arrow or Return key-down that must bypass
 /// `IsDialogMessageW`'s dialog-navigation handling so it reaches `OnKeyPress` (see
-/// `ImageViewer::open`'s message loop) — `IsDialogMessageW` otherwise consumes arrow keys
+/// `keyboard::run_message_loop`) — `IsDialogMessageW` otherwise consumes arrow keys
 /// to cycle keyboard focus between the viewer's buttons/checkboxes before `resolve` ever
 /// sees them, which is why Left/Right silently did nothing despite `resolve` already
 /// mapping them correctly. Return needs the same treatment for the same reason: with no
 /// default pushbutton configured in this window, `IsDialogMessageW` simply swallows Enter
 /// when a non-button control (the Image Nr box) has focus instead of passing it through, so
-/// `ImageViewer::jump_to_image_number` never fired without this bypass.
-pub fn bypasses_dialog_navigation(message: u32, virtual_key: usize) -> bool {
-    message == winapi::um::winuser::WM_KEYDOWN
+/// `ImageViewer::jump_to_image_number` never fired without this bypass. Only messages aimed at
+/// the Image Viewer (`in_viewer`) bypass: the main window shares the same message loop and keeps
+/// standard dialog navigation.
+pub fn bypasses_dialog_navigation(message: u32, virtual_key: usize, in_viewer: bool) -> bool {
+    in_viewer
+        && message == winapi::um::winuser::WM_KEYDOWN
         && (virtual_key == nwg::keys::LEFT as usize
             || virtual_key == nwg::keys::RIGHT as usize
             || virtual_key == nwg::keys::RETURN as usize)
@@ -113,23 +116,29 @@ mod tests {
 
     #[test]
     fn left_and_right_arrow_keydown_bypass_dialog_navigation() {
-        assert!(bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::LEFT as usize));
-        assert!(bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::RIGHT as usize));
+        assert!(bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::LEFT as usize, true));
+        assert!(bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::RIGHT as usize, true));
+    }
+
+    #[test]
+    fn keys_outside_the_viewer_keep_dialog_navigation() {
+        assert!(!bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::LEFT as usize, false));
+        assert!(!bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::RETURN as usize, false));
     }
 
     #[test]
     fn return_keydown_bypasses_dialog_navigation() {
-        assert!(bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::RETURN as usize));
+        assert!(bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::RETURN as usize, true));
     }
 
     #[test]
     fn unrelated_keydown_does_not_bypass_dialog_navigation() {
-        assert!(!bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::_W as usize));
+        assert!(!bypasses_dialog_navigation(winapi::um::winuser::WM_KEYDOWN, nwg::keys::_W as usize, true));
     }
 
     #[test]
     fn non_keydown_message_does_not_bypass_dialog_navigation_even_for_arrow_keys() {
-        assert!(!bypasses_dialog_navigation(winapi::um::winuser::WM_CHAR, nwg::keys::LEFT as usize));
+        assert!(!bypasses_dialog_navigation(winapi::um::winuser::WM_CHAR, nwg::keys::LEFT as usize, true));
     }
 
     #[test]
