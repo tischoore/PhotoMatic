@@ -193,6 +193,9 @@ pub struct AlbumView {
     pending_pick: Cell<Option<(i64, i64)>>,
     /// The filled photo area the canvas's context menu (Remove Photo) was opened on.
     area_context: Cell<Option<i64>>,
+    /// Album mode: a Ctrl+drag moving a placed photo inside its area (the live crop is kept in
+    /// `photos`; `start` is put back on Esc).
+    photo_pan: Cell<Option<PhotoPan>>,
 
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
     header_font: nwg::Font,
@@ -838,6 +841,10 @@ impl AlbumView {
     /// Esc anywhere in the window (the dialog manager's `IDCANCEL`, or the key itself): abandons
     /// a draw/move/rotate, else switches Add Photo Area off, else closes the popup.
     fn cancel(&self) {
+        if self.photo_pan.get().is_some() {
+            self.end_photo_pan(false);
+            return;
+        }
         let tool = self.tool.get();
         if tool == Tool::Idle {
             self.hide_popup();
@@ -889,6 +896,17 @@ impl AlbumView {
             winapi::um::winuser::SetFocus(hwnd);
         }
         if self.mode.get() == AlbumMode::Album {
+            if ctrl {
+                // Ctrl+press on a filled area moves its photo; on an empty one it does nothing.
+                if let Some((area, here)) = self.filled_area_at(x, y) {
+                    let crop = album_designs::photo_crop(&self.photo_on(area, here.first_page).expect("filled"));
+                    self.photo_pan.set(Some(PhotoPan { area, first_page: here.first_page, start_px: (x, y), start: crop }));
+                    unsafe {
+                        winapi::um::winuser::SetCapture(hwnd);
+                    }
+                }
+                return;
+            }
             if let Some((id, here)) = self.area_at(x, y) {
                 self.pending_pick.set(Some((id, here.first_page)));
                 self.invalidate_canvas();
@@ -906,12 +924,24 @@ impl AlbumView {
     }
 
     fn canvas_mouse_move(&self, x: i32, y: i32) {
+        if let Some(pan) = self.photo_pan.get() {
+            if let Some((g, scale, image)) = self.photo_frame(pan.area, pan.first_page) {
+                let delta = ((x - pan.start_px.0) as f64, (y - pan.start_px.1) as f64);
+                let crop = album_designs::pan_crop(image, g.size, g.size.0 * scale, g.rotation_deg, pan.start, delta);
+                self.set_live_crop(pan.area, pan.first_page, crop);
+            }
+            return;
+        }
         if matches!(self.tool.get(), Tool::Drawing { .. } | Tool::Moving { .. } | Tool::Rotating { .. }) {
             self.canvas_step(x, y, album_designs::drag);
         }
     }
 
     fn canvas_mouse_up(&self) {
+        if self.photo_pan.get().is_some() {
+            self.end_photo_pan(true);
+            return;
+        }
         let tool = self.tool.get();
         if album_designs::is_dragging(tool) {
             self.release_capture();
@@ -923,6 +953,10 @@ impl AlbumView {
 
     /// Another window took the mouse mid-drag: the drag is abandoned, as with Esc.
     fn canvas_capture_lost(&self) {
+        if !self.releasing_capture.get() && self.photo_pan.get().is_some() {
+            self.end_photo_pan(false);
+            return;
+        }
         if !self.releasing_capture.get() && album_designs::is_dragging(self.tool.get()) {
             let (next, effect) = album_designs::escape(self.tool.get());
             self.tool.set(next);
@@ -941,11 +975,16 @@ impl AlbumView {
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
             }
-            if self.area_at(pt.x, pt.y).is_none() {
+            let ctrl = keyboard::key_down(winapi::um::winuser::VK_CONTROL);
+            let cursor = if self.photo_pan.get().is_some() || (ctrl && self.filled_area_at(pt.x, pt.y).is_some()) {
+                IDC_SIZEALL
+            } else if self.area_at(pt.x, pt.y).is_some() {
+                winapi::um::winuser::IDC_HAND
+            } else {
                 return false;
-            }
+            };
             unsafe {
-                SetCursor(LoadCursorW(std::ptr::null_mut(), winapi::um::winuser::IDC_HAND));
+                SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
             }
             return true;
         }
@@ -1313,7 +1352,8 @@ impl AlbumView {
             let label = here.design.as_ref().map(|d| design_label(&self.designs.borrow(), d.id));
             let areas = self.areas.borrow();
             let filled = album_designs::filled_count(&areas, &self.photos.borrow(), here.first_page);
-            return album_designs::fill_status_text(label.as_deref(), areas.len(), filled);
+            let text = album_designs::fill_status_text(label.as_deref(), areas.len(), filled);
+            return if filled > 0 { format!("{text} \u{2014} Ctrl+drag moves a photo, Ctrl+wheel zooms it") } else { text };
         }
         match here.design {
             None => "Click \u{201C}+ New Design\u{201D} to add a design".to_string(),
@@ -1500,7 +1540,7 @@ impl AlbumView {
     fn bind_canvas_painting(&self) {
         use winapi::um::winuser::{
             HTCLIENT, MK_CONTROL, MK_SHIFT, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
         };
         const CANVAS_HANDLER_ID: usize = 0x5054_0011;
         let weak = self.self_weak.borrow().clone();
@@ -1540,6 +1580,13 @@ impl AlbumView {
                     }
                 }
                 Some(0)
+            }
+            // Ctrl+wheel zooms the photo under the pointer (Album mode); anything else scrolls on.
+            WM_MOUSEWHEEL => {
+                let album = weak.upgrade()?;
+                let delta = ((w >> 16) & 0xFFFF) as u16 as i16 as i32;
+                let (x, y) = ((l & 0xFFFF) as u16 as i16 as i32, ((l >> 16) & 0xFFFF) as u16 as i16 as i32);
+                (w & MK_CONTROL != 0 && album.wheel_zoom(hwnd, (x, y), delta)).then_some(0)
             }
             WM_ERASEBKGND => Some(1),
             WM_SIZE => {
@@ -1827,7 +1874,7 @@ impl AlbumView {
                 _ => (album_designs::geom(area), false),
             };
             if let Some(photo) = fill_page.and_then(|page| album_designs::photo_for(&self.photos.borrow(), page, area.id).cloned()) {
-                self.draw_photo(dc, &photo.image_key, &g, origin, layout.scale);
+                self.draw_photo(dc, &photo, &g, origin, layout.scale);
             }
             let picking = self.pending_pick.get().map(|(id, _)| id) == Some(area.id);
             let width = if editing || picking || self.popup_area.get() == Some(area.id) { 2 } else { 1 };
@@ -2041,6 +2088,87 @@ impl AlbumView {
         self.refresh();
     }
 
+    /// The photo placed in area `area` on the page/spread starting at `first_page`.
+    fn photo_on(&self, area: i64, first_page: i64) -> Option<AreaPhotoRecord> {
+        album_designs::photo_for(&self.photos.borrow(), first_page, area).cloned()
+    }
+
+    /// The photo area under canvas pixel `(x, y)`, if it holds a photo on this page/spread.
+    fn filled_area_at(&self, x: i32, y: i32) -> Option<(i64, Here)> {
+        let (id, here) = self.area_at(x, y)?;
+        self.photo_on(id, here.first_page)?;
+        Some((id, here))
+    }
+
+    /// What panning/zooming area `area`'s photo needs: the area's geometry, the canvas scale
+    /// (pixels per mm) and the decoded photo's size in pixels (its aspect ratio is the photo's).
+    fn photo_frame(&self, area: i64, first_page: i64) -> Option<(Geom, f64, (u32, u32))> {
+        let (layout, _) = self.canvas_geometry()?;
+        let g = self.areas.borrow().iter().find(|a| a.id == area).map(album_designs::geom)?;
+        let photo = self.photo_on(area, first_page)?;
+        let bucket = album_designs::decode_bucket((g.size.0 * layout.scale, g.size.1 * layout.scale));
+        let bitmap = self.photo_bitmap(&photo.image_key, bucket)?;
+        let mut info: winapi::um::wingdi::BITMAP = unsafe { std::mem::zeroed() };
+        unsafe {
+            winapi::um::wingdi::GetObjectW(bitmap as _, std::mem::size_of::<winapi::um::wingdi::BITMAP>() as i32, &mut info as *mut _ as _);
+        }
+        Some((g, layout.scale, (info.bmWidth.max(1) as u32, info.bmHeight.max(1) as u32)))
+    }
+
+    /// Shows `crop` for the photo in `area` on `first_page` (not saved yet).
+    fn set_live_crop(&self, area: i64, first_page: i64, crop: album_designs::Crop) {
+        if let Some(photo) = self.photos.borrow_mut().iter_mut().find(|p| p.area_id == area && p.first_page == first_page) {
+            photo.crop_zoom = crop.zoom;
+            photo.crop_x = crop.center.0;
+            photo.crop_y = crop.center.1;
+        }
+        self.invalidate_canvas();
+    }
+
+    /// Saves the crop now shown for the photo in `area` on `first_page`.
+    fn save_crop(&self, area: i64, first_page: i64) {
+        let (Some(photo), Some(album)) = (self.photo_on(area, first_page), self.album.borrow().clone()) else { return };
+        if let Err(err) = self.open_db().and_then(|db| db.set_photo_crop(album.id, first_page, area, photo.crop_zoom, photo.crop_x, photo.crop_y)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to save the photo's position: {err}"));
+        }
+    }
+
+    /// Ends a Ctrl+drag of a photo: `keep` saves where it was moved to, otherwise (Esc, lost
+    /// capture) it goes back to where it was.
+    fn end_photo_pan(&self, keep: bool) {
+        let Some(pan) = self.photo_pan.take() else { return };
+        self.release_capture();
+        if keep {
+            self.save_crop(pan.area, pan.first_page);
+        } else {
+            self.set_live_crop(pan.area, pan.first_page, pan.start);
+        }
+    }
+
+    /// Ctrl+wheel at screen point `screen`: zooms the photo under it (in by `delta` > 0),
+    /// keeping the photo point under the pointer still. Returns whether a photo was zoomed.
+    fn wheel_zoom(&self, hwnd: HWND, screen: (i32, i32), delta: i32) -> bool {
+        if self.mode.get() != AlbumMode::Album || self.photo_pan.get().is_some() {
+            return false;
+        }
+        let mut pt = winapi::shared::windef::POINT { x: screen.0, y: screen.1 };
+        unsafe {
+            winapi::um::winuser::ScreenToClient(hwnd, &mut pt);
+        }
+        let Some((area, here)) = self.filled_area_at(pt.x, pt.y) else { return false };
+        let (Some((g, _, image)), Some((layout, _)), Some(photo)) =
+            (self.photo_frame(area, here.first_page), self.canvas_geometry(), self.photo_on(area, here.first_page))
+        else {
+            return false;
+        };
+        let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (pt.x as f64, pt.y as f64));
+        let factor = 1.15f64.powf(delta as f64 / 120.0);
+        let crop = album_designs::zoom_crop(image, g.size, album_designs::photo_crop(&photo), factor, album_designs::area_uv(&g, p));
+        self.set_live_crop(area, here.first_page, crop);
+        self.save_crop(area, here.first_page);
+        true
+    }
+
     /// The decoded photo `key` at `bucket` pixels (longest side), decoding it on first use.
     fn photo_bitmap(&self, key: &str, bucket: u32) -> Option<winapi::shared::windef::HBITMAP> {
         let cache_key = (key.to_string(), bucket);
@@ -2061,7 +2189,8 @@ impl AlbumView {
 
     /// Draws photo `key` into area `g` (cropped to fill it, turned with it); a photo that can't
     /// be decoded (e.g. RAW) shows as a grey hatch with its file name instead.
-    fn draw_photo(&self, dc: HDC, key: &str, g: &Geom, origin: album_designs::Point, scale: f64) {
+    fn draw_photo(&self, dc: HDC, photo: &AreaPhotoRecord, g: &Geom, origin: album_designs::Point, scale: f64) {
+        let key = photo.image_key.as_str();
         use winapi::um::wingdi::{CreateCompatibleDC, DeleteDC, GetObjectW, PlgBlt, SelectObject, SetBrushOrgEx, SetStretchBltMode, BITMAP, HALFTONE};
         let to_px = |p: album_designs::Point| {
             let (x, y) = album_designs::mm_to_px(origin, scale, p);
@@ -2072,7 +2201,8 @@ impl AlbumView {
             Some(bitmap) => unsafe {
                 let mut info: BITMAP = std::mem::zeroed();
                 GetObjectW(bitmap as _, std::mem::size_of::<BITMAP>() as i32, &mut info as *mut _ as _);
-                let (sx, sy, sw, sh) = album_designs::cover_source_rect((info.bmWidth.max(1) as u32, info.bmHeight.max(1) as u32), g.size);
+                let image = (info.bmWidth.max(1) as u32, info.bmHeight.max(1) as u32);
+                let (sx, sy, sw, sh) = album_designs::crop_rect(image, g.size, album_designs::photo_crop(photo));
                 let points = album_designs::placed_corners(g).map(to_px);
                 let src = CreateCompatibleDC(dc);
                 let old = SelectObject(src, bitmap as _);
@@ -2136,6 +2266,16 @@ fn fill_polygon_hatched(dc: HDC, points: &[winapi::shared::windef::POINT]) {
         SelectObject(dc, old_brush);
         DeleteObject(brush as _);
     }
+}
+
+/// A Ctrl+drag of a placed photo: its area and page/spread, where the drag began (canvas
+/// pixels) and the crop it began with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PhotoPan {
+    area: i64,
+    first_page: i64,
+    start_px: (i32, i32),
+    start: album_designs::Crop,
 }
 
 /// The shown page/spread, as `AlbumView::here` works it out.

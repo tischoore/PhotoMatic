@@ -24,7 +24,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0016_add_album_settings.sql")),
             M::up(include_str!("migrations/0017_add_album_designs.sql")),
             M::up(include_str!("migrations/0018_add_album_area_photos.sql")),
-            // M::up(include_str!("migrations/0019_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0019_add_area_photo_crop.sql")),
+            // M::up(include_str!("migrations/0020_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -248,5 +249,34 @@ mod tests {
 
         let photos: i64 = conn.query_row("SELECT COUNT(*) FROM album_area_photos", [], |r| r.get(0)).unwrap();
         assert_eq!(photos, 0);
+    }
+
+    #[test]
+    fn upgrading_adds_a_default_crop_to_placed_photos() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations_through_0013().to_latest(&mut conn).unwrap();
+        for sql in [
+            include_str!("migrations/0014_add_image_corrected_date_taken.sql"),
+            include_str!("migrations/0015_add_image_color_blend.sql"),
+            include_str!("migrations/0016_add_album_settings.sql"),
+            include_str!("migrations/0017_add_album_designs.sql"),
+            include_str!("migrations/0018_add_album_area_photos.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 18).unwrap();
+        // Only the placement row matters here, not the album and area it points at.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute(
+            "INSERT INTO album_area_photos (album_id, first_page, area_id, image_key, created_at) VALUES (1, 2, 3, 'k', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        apply(&mut conn).unwrap();
+
+        let crop: (f64, f64, f64) =
+            conn.query_row("SELECT crop_zoom, crop_x, crop_y FROM album_area_photos", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(crop, (1.0, 0.5, 0.5));
     }
 }

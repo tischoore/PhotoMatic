@@ -758,15 +758,103 @@ pub fn fill_press(areas: &[DesignAreaRecord], p: Point) -> Option<i64> {
     hit_test(areas, p)
 }
 
-/// The part of an `image` (width, height in pixels) that fills an area of `area` (width,
-/// height, any unit) without distortion: the image's centre, cropped to the area's aspect
-/// ratio. Returns (x, y, width, height) in image pixels.
-pub fn cover_source_rect(image: (u32, u32), area: (f64, f64)) -> (i32, i32, i32, i32) {
-    let (iw, ih) = (image.0.max(1) as f64, image.1.max(1) as f64);
-    let aspect = if area.1 > 0.0 { area.0 / area.1 } else { 1.0 };
+/// How far a placed photo can be zoomed in, relative to just covering its area.
+pub const MAX_ZOOM: f64 = 10.0;
+
+/// Which part of a placed photo shows in its area: `zoom` (1 = the whole area just covered,
+/// up to `MAX_ZOOM`) and the visible part's centre as fractions (0–1) of the photo's width and
+/// height — independent of the photo's resolution, so any decode size draws the same crop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crop {
+    pub zoom: f64,
+    pub center: Point,
+}
+
+impl Default for Crop {
+    fn default() -> Crop {
+        Crop { zoom: 1.0, center: (0.5, 0.5) }
+    }
+}
+
+/// The visible part's size in image pixels at `zoom`: the area's shape, just covering the
+/// image's shorter fit at zoom 1.
+fn visible_size(image: (f64, f64), area: (f64, f64), zoom: f64) -> (f64, f64) {
+    let (iw, ih) = image;
+    let aspect = if area.0 > 0.0 && area.1 > 0.0 { area.0 / area.1 } else { 1.0 };
     let (w, h) = if iw / ih > aspect { (ih * aspect, ih) } else { (iw, iw / aspect) };
+    (w / zoom, h / zoom)
+}
+
+fn image_f(image: (u32, u32)) -> (f64, f64) {
+    (image.0.max(1) as f64, image.1.max(1) as f64)
+}
+
+/// `crop` made valid: zoom within 1..=`MAX_ZOOM`, and the centre moved so the visible part
+/// lies wholly inside the photo — so the photo always fills its whole area.
+pub fn clamp_crop(image: (u32, u32), area: (f64, f64), crop: Crop) -> Crop {
+    let (iw, ih) = image_f(image);
+    let zoom = if crop.zoom.is_finite() { crop.zoom.clamp(1.0, MAX_ZOOM) } else { 1.0 };
+    let (w, h) = visible_size((iw, ih), area, zoom);
+    let cx = if crop.center.0.is_finite() { crop.center.0 } else { 0.5 };
+    let cy = if crop.center.1.is_finite() { crop.center.1 } else { 0.5 };
+    let cx = (cx * iw).clamp(w / 2.0, iw - w / 2.0) / iw;
+    let cy = (cy * ih).clamp(h / 2.0, ih - h / 2.0) / ih;
+    Crop { zoom, center: (cx, cy) }
+}
+
+/// The part of `image` (width, height in pixels) that `crop` shows in an area of `area`'s
+/// shape (width, height, any unit), without distortion: (x, y, width, height) in image pixels,
+/// always inside the image. The default crop is the image's centre, just covering the area.
+pub fn crop_rect(image: (u32, u32), area: (f64, f64), crop: Crop) -> (i32, i32, i32, i32) {
+    let (iw, ih) = image_f(image);
+    let c = clamp_crop(image, area, crop);
+    let (w, h) = visible_size((iw, ih), area, c.zoom);
     let (w, h) = (w.round().clamp(1.0, iw), h.round().clamp(1.0, ih));
-    (((iw - w) / 2.0).round() as i32, ((ih - h) / 2.0).round() as i32, w as i32, h as i32)
+    let x = (c.center.0 * iw - w / 2.0).round().clamp(0.0, iw - w);
+    let y = (c.center.1 * ih - h / 2.0).round().clamp(0.0, ih - h);
+    (x as i32, y as i32, w as i32, h as i32)
+}
+
+/// Ctrl+drag: `start` moved so the photo follows a drag of `delta_px` screen pixels across an
+/// area `area_px_width` pixels wide, turned `rotation_deg` (the drag is taken in the area's own
+/// frame), stopping where the photo's edge would come inside the area.
+pub fn pan_crop(image: (u32, u32), area: (f64, f64), area_px_width: f64, rotation_deg: f64, start: Crop, delta_px: Point) -> Crop {
+    let (iw, ih) = image_f(image);
+    let start = clamp_crop(image, area, start);
+    let (sin, cos) = rotation_deg.to_radians().sin_cos();
+    let (dx, dy) = (delta_px.0 * cos + delta_px.1 * sin, -delta_px.0 * sin + delta_px.1 * cos);
+    let (w, _) = visible_size((iw, ih), area, start.zoom);
+    let per_px = w / area_px_width.max(1e-9);
+    let center = (start.center.0 - dx * per_px / iw, start.center.1 - dy * per_px / ih);
+    clamp_crop(image, area, Crop { center, ..start })
+}
+
+/// Ctrl+wheel: `crop` zoomed by `factor`, keeping the photo point under `anchor` (a position
+/// in the area, as fractions of its width and height in its own frame) where it is.
+pub fn zoom_crop(image: (u32, u32), area: (f64, f64), crop: Crop, factor: f64, anchor: Point) -> Crop {
+    let (iw, ih) = image_f(image);
+    let c = clamp_crop(image, area, crop);
+    let (w, h) = visible_size((iw, ih), area, c.zoom);
+    let (u, v) = (anchor.0.clamp(0.0, 1.0), anchor.1.clamp(0.0, 1.0));
+    let point = (c.center.0 * iw - w / 2.0 + u * w, c.center.1 * ih - h / 2.0 + v * h);
+    let zoom = (c.zoom * factor).clamp(1.0, MAX_ZOOM);
+    let (w2, h2) = visible_size((iw, ih), area, zoom);
+    let center = ((point.0 - u * w2 + w2 / 2.0) / iw, (point.1 - v * h2 + h2 / 2.0) / ih);
+    clamp_crop(image, area, Crop { zoom, center })
+}
+
+/// Where design point `p` lies inside area `g`, in its own (rotated) frame: (0, 0) at its
+/// top-left corner, (1, 1) at its bottom-right.
+pub fn area_uv(g: &Geom, p: Point) -> Point {
+    let (sin, cos) = g.rotation_deg.to_radians().sin_cos();
+    let (dx, dy) = (p.0 - g.center.0, p.1 - g.center.1);
+    let (x, y) = (dx * cos + dy * sin, -dx * sin + dy * cos);
+    (x / g.size.0.max(1e-9) + 0.5, y / g.size.1.max(1e-9) + 0.5)
+}
+
+/// A placement's crop.
+pub fn photo_crop(photo: &AreaPhotoRecord) -> Crop {
+    Crop { zoom: photo.crop_zoom, center: (photo.crop_x, photo.crop_y) }
 }
 
 /// The three corners `PlgBlt` maps an image's top-left, top-right and bottom-left onto, for
@@ -1368,7 +1456,79 @@ mod tests {
     }
 
     fn photo(first_page: i64, area_id: i64) -> AreaPhotoRecord {
-        AreaPhotoRecord { first_page, area_id, image_key: format!("k{area_id}") }
+        AreaPhotoRecord { first_page, area_id, image_key: format!("k{area_id}"), crop_zoom: 1.0, crop_x: 0.5, crop_y: 0.5 }
+    }
+
+    const PHOTO: (u32, u32) = (4000, 3000);
+    const SQUARE: (f64, f64) = (50.0, 50.0);
+
+    #[test]
+    fn the_default_crop_is_the_cover_crop() {
+        assert_eq!(crop_rect(PHOTO, SQUARE, Crop::default()), (500, 0, 3000, 3000));
+    }
+
+    #[test]
+    fn zooming_in_shows_a_smaller_part_about_the_centre() {
+        assert_eq!(crop_rect(PHOTO, SQUARE, Crop { zoom: 2.0, center: (0.5, 0.5) }), (1250, 750, 1500, 1500));
+    }
+
+    #[test]
+    fn zoom_is_kept_between_cover_and_the_maximum() {
+        assert_eq!(clamp_crop(PHOTO, SQUARE, Crop { zoom: 0.3, center: (0.5, 0.5) }).zoom, 1.0);
+        assert_eq!(clamp_crop(PHOTO, SQUARE, Crop { zoom: 50.0, center: (0.5, 0.5) }).zoom, MAX_ZOOM);
+    }
+
+    #[test]
+    fn the_visible_part_never_leaves_the_photo() {
+        // At zoom 1 a square area can only slide sideways in a landscape photo.
+        let c = clamp_crop(PHOTO, SQUARE, Crop { zoom: 1.0, center: (0.0, 0.9) });
+        assert!(close(c.center, (0.375, 0.5)));
+        assert_eq!(crop_rect(PHOTO, SQUARE, Crop { zoom: 1.0, center: (1.0, 0.5) }), (1000, 0, 3000, 3000));
+    }
+
+    #[test]
+    fn panning_moves_the_photo_with_the_mouse_and_stops_at_its_edge() {
+        // 3000 image px shown over 300 screen px: 10 image px per screen px.
+        let start = Crop { zoom: 1.0, center: (0.5, 0.5) };
+        let moved = pan_crop(PHOTO, SQUARE, 300.0, 0.0, start, (40.0, 0.0));
+        assert!(close(moved.center, (0.5 - 400.0 / 4000.0, 0.5)));
+        let stopped = pan_crop(PHOTO, SQUARE, 300.0, 0.0, start, (1000.0, 1000.0));
+        assert!(close(stopped.center, (0.375, 0.5)));
+    }
+
+    #[test]
+    fn panning_a_turned_area_follows_its_frame() {
+        let start = Crop { zoom: 2.0, center: (0.5, 0.5) };
+        // Turned 90° clockwise, dragging down the screen is dragging right in the area's frame.
+        let turned = pan_crop(PHOTO, SQUARE, 300.0, 90.0, start, (0.0, 30.0));
+        let straight = pan_crop(PHOTO, SQUARE, 300.0, 0.0, start, (30.0, 0.0));
+        assert!(close(turned.center, straight.center));
+    }
+
+    #[test]
+    fn zooming_at_a_point_keeps_that_photo_point_still() {
+        let start = Crop::default();
+        let anchor = (0.25, 0.75);
+        let point_at = |c: Crop| {
+            let (x, y, w, h) = crop_rect(PHOTO, SQUARE, c);
+            (x as f64 + anchor.0 * w as f64, y as f64 + anchor.1 * h as f64)
+        };
+        let zoomed = zoom_crop(PHOTO, SQUARE, start, 2.0, anchor);
+        assert_eq!(zoomed.zoom, 2.0);
+        let (a, b) = (point_at(start), point_at(zoomed));
+        assert!((a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0);
+        assert_eq!(zoom_crop(PHOTO, SQUARE, zoomed, 0.1, anchor).zoom, 1.0);
+    }
+
+    #[test]
+    fn area_uv_measures_in_the_areas_own_frame() {
+        let g = Geom { center: (50.0, 50.0), size: (20.0, 10.0), rotation_deg: 0.0 };
+        assert!(close(area_uv(&g, (40.0, 45.0)), (0.0, 0.0)));
+        assert!(close(area_uv(&g, (50.0, 50.0)), (0.5, 0.5)));
+        assert!(close(area_uv(&g, (60.0, 55.0)), (1.0, 1.0)));
+        let turned = Geom { rotation_deg: 90.0, ..g };
+        // Its top-left corner is where `corners()` puts it.
+        assert!(close(area_uv(&turned, turned.corners()[0]), (0.0, 0.0)));
     }
 
     #[test]
@@ -1399,13 +1559,13 @@ mod tests {
     #[test]
     fn a_photo_is_cropped_to_the_areas_shape_about_its_centre() {
         // A 4000x3000 photo in a square area: the middle 3000x3000.
-        assert_eq!(cover_source_rect((4000, 3000), (50.0, 50.0)), (500, 0, 3000, 3000));
+        assert_eq!(crop_rect((4000, 3000), (50.0, 50.0), Crop::default()), (500, 0, 3000, 3000));
         // In a tall 1:2 area: 1500 wide, full height.
-        assert_eq!(cover_source_rect((4000, 3000), (20.0, 40.0)), (1250, 0, 1500, 3000));
+        assert_eq!(crop_rect((4000, 3000), (20.0, 40.0), Crop::default()), (1250, 0, 1500, 3000));
         // In a wide 2:1 area: full width, 2000 high.
-        assert_eq!(cover_source_rect((4000, 3000), (80.0, 40.0)), (0, 500, 4000, 2000));
+        assert_eq!(crop_rect((4000, 3000), (80.0, 40.0), Crop::default()), (0, 500, 4000, 2000));
         // Same shape: the whole photo.
-        assert_eq!(cover_source_rect((400, 300), (40.0, 30.0)), (0, 0, 400, 300));
+        assert_eq!(crop_rect((400, 300), (40.0, 30.0), Crop::default()), (0, 0, 400, 300));
     }
 
     #[test]

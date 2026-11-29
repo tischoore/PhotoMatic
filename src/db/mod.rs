@@ -379,6 +379,10 @@ impl ProjectDb {
         designs::remove_photo(&self.conn, album_id, first_page, area_id)
     }
 
+    pub fn set_photo_crop(&self, album_id: i64, first_page: i64, area_id: i64, zoom: f64, x: f64, y: f64) -> Result<(), DbError> {
+        designs::set_photo_crop(&self.conn, album_id, first_page, area_id, zoom, x, y)
+    }
+
     pub fn area_photos(&self, album_id: i64) -> Result<Vec<models::AreaPhotoRecord>, DbError> {
         designs::area_photos(&self.conn, album_id)
     }
@@ -555,7 +559,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 18);
+        assert_eq!(db.schema_version().unwrap(), 19);
 
         std::fs::remove_file(&path).ok();
     }

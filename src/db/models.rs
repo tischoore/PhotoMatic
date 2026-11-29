@@ -201,12 +201,17 @@ pub struct AlbumRecord {
 }
 
 /// A photo placed in a photo area on one page/spread (`album_area_photos`): the page/spread's
-/// first page, the area and the image (`images.key`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// first page, the area and the image (`images.key`), and which part of it shows: `crop_zoom`
+/// (1 = just covering the area) and the visible part's centre `crop_x`/`crop_y` as fractions
+/// of the photo's width and height.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AreaPhotoRecord {
     pub first_page: i64,
     pub area_id: i64,
     pub image_key: String,
+    pub crop_zoom: f64,
+    pub crop_x: f64,
+    pub crop_y: f64,
 }
 
 #[cfg(test)]

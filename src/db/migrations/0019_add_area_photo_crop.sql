@@ -1,0 +1,3 @@
+ALTER TABLE album_area_photos ADD COLUMN crop_zoom REAL NOT NULL DEFAULT 1;
+ALTER TABLE album_area_photos ADD COLUMN crop_x REAL NOT NULL DEFAULT 0.5;
+ALTER TABLE album_area_photos ADD COLUMN crop_y REAL NOT NULL DEFAULT 0.5;

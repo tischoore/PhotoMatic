@@ -211,11 +211,13 @@ pub fn clear_selections(conn: &Connection, album_id: i64, first_pages: &[i64]) -
 }
 
 /// Places the photo `image_key` in area `area_id` on the page/spread starting at `first_page`,
-/// replacing any photo already there: an area holds one photo per page/spread.
+/// replacing any photo already there (a new photo starts uncropped: centred, just covering the
+/// area): an area holds one photo per page/spread.
 pub fn place_photo(conn: &Connection, album_id: i64, first_page: i64, area_id: i64, image_key: &str) -> Result<(), DbError> {
     conn.execute(
         "INSERT INTO album_area_photos (album_id, first_page, area_id, image_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5) \
-         ON CONFLICT(album_id, first_page, area_id) DO UPDATE SET image_key = excluded.image_key, created_at = excluded.created_at",
+         ON CONFLICT(album_id, first_page, area_id) DO UPDATE SET image_key = excluded.image_key, created_at = excluded.created_at, \
+         crop_zoom = 1, crop_x = 0.5, crop_y = 0.5",
         rusqlite::params![album_id, first_page, area_id, image_key, chrono::Utc::now()],
     )
     .map_err(DbError::Sqlite)?;
@@ -232,13 +234,36 @@ pub fn remove_photo(conn: &Connection, album_id: i64, first_page: i64, area_id: 
     Ok(())
 }
 
+/// Saves which part of the photo in area `area_id` on the page/spread starting at `first_page`
+/// shows (see `AreaPhotoRecord`).
+pub fn set_photo_crop(conn: &Connection, album_id: i64, first_page: i64, area_id: i64, zoom: f64, x: f64, y: f64) -> Result<(), DbError> {
+    conn.execute(
+        "UPDATE album_area_photos SET crop_zoom = ?4, crop_x = ?5, crop_y = ?6 WHERE album_id = ?1 AND first_page = ?2 AND area_id = ?3",
+        rusqlite::params![album_id, first_page, area_id, zoom, x, y],
+    )
+    .map_err(DbError::Sqlite)?;
+    Ok(())
+}
+
 /// Every photo placed in `album_id`, by page then area.
 pub fn area_photos(conn: &Connection, album_id: i64) -> Result<Vec<AreaPhotoRecord>, DbError> {
     let mut stmt = conn
-        .prepare("SELECT first_page, area_id, image_key FROM album_area_photos WHERE album_id = ?1 ORDER BY first_page, area_id")
+        .prepare(
+            "SELECT first_page, area_id, image_key, crop_zoom, crop_x, crop_y FROM album_area_photos WHERE album_id = ?1 \
+             ORDER BY first_page, area_id",
+        )
         .map_err(DbError::Sqlite)?;
     let rows = stmt
-        .query_map(rusqlite::params![album_id], |row| Ok(AreaPhotoRecord { first_page: row.get(0)?, area_id: row.get(1)?, image_key: row.get(2)? }))
+        .query_map(rusqlite::params![album_id], |row| {
+            Ok(AreaPhotoRecord {
+                first_page: row.get(0)?,
+                area_id: row.get(1)?,
+                image_key: row.get(2)?,
+                crop_zoom: row.get(3)?,
+                crop_x: row.get(4)?,
+                crop_y: row.get(5)?,
+            })
+        })
         .map_err(DbError::Sqlite)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
 }
@@ -448,6 +473,21 @@ mod tests {
         place_photo(&conn, album, 2, a, "k3").unwrap();
 
         assert_eq!(photos(&conn, album), vec![(2, a, "k3".to_string()), (4, a, "k2".to_string())]);
+    }
+
+    #[test]
+    fn a_crop_is_saved_and_a_new_photo_starts_uncropped() {
+        let (conn, album) = album();
+        let d = create_design(&conn, album, "spread").unwrap();
+        let a = create_area(&conn, &area(d, 0)).unwrap();
+        place_photo(&conn, album, 2, a, "k1").unwrap();
+
+        set_photo_crop(&conn, album, 2, a, 2.5, 0.3, 0.6).unwrap();
+        let crop = |conn: &Connection| area_photos(conn, album).unwrap().iter().map(|p| (p.crop_zoom, p.crop_x, p.crop_y)).next();
+        assert_eq!(crop(&conn), Some((2.5, 0.3, 0.6)));
+
+        place_photo(&conn, album, 2, a, "k2").unwrap();
+        assert_eq!(crop(&conn), Some((1.0, 0.5, 0.5)));
     }
 
     #[test]
