@@ -23,7 +23,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0015_add_image_color_blend.sql")),
             M::up(include_str!("migrations/0016_add_album_settings.sql")),
             M::up(include_str!("migrations/0017_add_album_designs.sql")),
-            // M::up(include_str!("migrations/0018_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0018_add_album_area_photos.sql")),
+            // M::up(include_str!("migrations/0019_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -227,5 +228,25 @@ mod tests {
             (count("album_designs"), count("album_design_areas"), count("album_spread_designs"), count("album_settings")),
             (0, 0, 0, 1)
         );
+    }
+
+    #[test]
+    fn upgrading_a_pre_photo_database_adds_an_empty_area_photos_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations_through_0013().to_latest(&mut conn).unwrap();
+        for sql in [
+            include_str!("migrations/0014_add_image_corrected_date_taken.sql"),
+            include_str!("migrations/0015_add_image_color_blend.sql"),
+            include_str!("migrations/0016_add_album_settings.sql"),
+            include_str!("migrations/0017_add_album_designs.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 17).unwrap();
+
+        apply(&mut conn).unwrap();
+
+        let photos: i64 = conn.query_row("SELECT COUNT(*) FROM album_area_photos", [], |r| r.get(0)).unwrap();
+        assert_eq!(photos, 0);
     }
 }

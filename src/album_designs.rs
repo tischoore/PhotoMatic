@@ -8,7 +8,7 @@
 //! top-left corner, which is the top-left of its (left) page.
 
 use crate::album_layout::{self, CanvasLayout, PxRect, Spread};
-use crate::db::models::{DesignAreaRecord, DesignRecord};
+use crate::db::models::{AreaPhotoRecord, DesignAreaRecord, DesignRecord};
 
 /// A point in mm (or, for the pixel helpers, in canvas pixels).
 pub type Point = (f64, f64);
@@ -643,6 +643,146 @@ pub fn escape(tool: Tool) -> (Tool, Effect) {
     }
 }
 
+// ---- Design mode and Album mode ----
+
+/// What the Album window is for right now: making designs, or filling the album's pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlbumMode {
+    /// Designs are made and edited; Previous/Next step through them, "+" adds one, and the
+    /// album's pages aren't shown.
+    Design,
+    /// The album's pages: each page/spread chooses a design, and clicking a photo area picks
+    /// the photo for it. Designs can't be edited. Always the mode an album opens in.
+    #[default]
+    Album,
+}
+
+/// Design mode's position text, e.g. "Design 2 of 5 (spread)"; "No designs yet" without any.
+pub fn design_position_label(index: usize, designs: &[DesignRecord]) -> String {
+    match designs.get(index) {
+        None => "No designs yet".to_string(),
+        Some(design) => {
+            let kind = match DesignKind::from_key(&design.kind) {
+                DesignKind::Page => "one page",
+                DesignKind::Spread => "spread",
+            };
+            format!("Design {} of {} ({kind})", index + 1, designs.len())
+        }
+    }
+}
+
+/// What Design mode's forward control does on design `index` of `count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesignForward {
+    /// Show the next design.
+    Next,
+    /// The "+": add a design (on the last one, or when there are none).
+    AddDesign,
+}
+
+pub fn design_forward(index: usize, count: usize) -> DesignForward {
+    if index + 1 < count {
+        DesignForward::Next
+    } else {
+        DesignForward::AddDesign
+    }
+}
+
+/// The kinds of design an album can use: a single-sided album has only one-page designs.
+pub fn design_kinds_offered(double_sided: bool) -> Vec<DesignKind> {
+    if double_sided {
+        vec![DesignKind::Page, DesignKind::Spread]
+    } else {
+        vec![DesignKind::Page]
+    }
+}
+
+/// How Design mode lays a `kind` design out on the canvas: the `Spread` and double-sided flag
+/// to hand `album_layout::canvas_layout` (one page slot for a page design, two for a spread).
+pub fn design_canvas_spread(kind: DesignKind) -> (Spread, bool) {
+    match kind {
+        DesignKind::Page => (Spread { left: None, right: Some(1) }, false),
+        DesignKind::Spread => (Spread { left: Some(2), right: Some(3) }, true),
+    }
+}
+
+/// The design a new page/spread starting at `first_page` inherits: the one the nearest earlier
+/// page/spread of the same `kind` uses, if any.
+pub fn inherited_design(first_page: i64, kind: DesignKind, selections: &[(i64, i64)], designs: &[DesignRecord]) -> Option<i64> {
+    selections
+        .iter()
+        .filter(|(page, id)| *page < first_page && designs.iter().any(|d| d.id == *id && DesignKind::from_key(&d.kind) == kind))
+        .max_by_key(|(page, _)| *page)
+        .map(|(_, id)| *id)
+}
+
+/// The pages/spreads (first page, kind) that need a design after the album grew from
+/// `old_count` to `new_count` pages: every page/spread holding a new page (including a last
+/// spread that a new right-hand page completed) that has no fitting design yet.
+pub fn spreads_needing_design(
+    old_count: i64,
+    new_count: i64,
+    double_sided: bool,
+    selections: &[(i64, i64)],
+    designs: &[DesignRecord],
+) -> Vec<(i64, DesignKind)> {
+    (0..album_layout::spread_count(new_count, double_sided))
+        .map(|index| album_layout::spread_at(index, new_count, double_sided))
+        .filter(|spread| spread.left.max(spread.right).unwrap_or(0) > old_count)
+        .map(|spread| (album_layout::first_page(spread), kind_for(spread, double_sided)))
+        .filter(|(page, kind)| selected_design(*page, *kind, selections, designs).is_none())
+        .collect()
+}
+
+/// The photo placed in area `area_id` on the page/spread starting at `first_page`.
+pub fn photo_for(photos: &[AreaPhotoRecord], first_page: i64, area_id: i64) -> Option<&AreaPhotoRecord> {
+    photos.iter().find(|p| p.first_page == first_page && p.area_id == area_id)
+}
+
+/// How many of `areas` have a photo on the page/spread starting at `first_page`.
+pub fn filled_count(areas: &[DesignAreaRecord], photos: &[AreaPhotoRecord], first_page: i64) -> usize {
+    areas.iter().filter(|a| photo_for(photos, first_page, a.id).is_some()).count()
+}
+
+/// Album mode's status text for a page/spread, e.g. "Design 1, 2 of 3 photo areas filled".
+pub fn fill_status_text(design_label: Option<&str>, areas: usize, filled: usize) -> String {
+    match design_label {
+        None => "No design: choose one in the Designs strip".to_string(),
+        Some(label) if areas == 0 => format!("{label}, no photo areas"),
+        Some(label) => format!("{label}, {filled} of {areas} photo areas filled"),
+    }
+}
+
+/// Album mode's mouse press at `p`: the area clicked (topmost), whose photo is then picked.
+pub fn fill_press(areas: &[DesignAreaRecord], p: Point) -> Option<i64> {
+    hit_test(areas, p)
+}
+
+/// The part of an `image` (width, height in pixels) that fills an area of `area` (width,
+/// height, any unit) without distortion: the image's centre, cropped to the area's aspect
+/// ratio. Returns (x, y, width, height) in image pixels.
+pub fn cover_source_rect(image: (u32, u32), area: (f64, f64)) -> (i32, i32, i32, i32) {
+    let (iw, ih) = (image.0.max(1) as f64, image.1.max(1) as f64);
+    let aspect = if area.1 > 0.0 { area.0 / area.1 } else { 1.0 };
+    let (w, h) = if iw / ih > aspect { (ih * aspect, ih) } else { (iw, iw / aspect) };
+    let (w, h) = (w.round().clamp(1.0, iw), h.round().clamp(1.0, ih));
+    (((iw - w) / 2.0).round() as i32, ((ih - h) / 2.0).round() as i32, w as i32, h as i32)
+}
+
+/// The three corners `PlgBlt` maps an image's top-left, top-right and bottom-left onto, for
+/// drawing a photo into a (rotated) area.
+pub fn placed_corners(g: &Geom) -> [Point; 3] {
+    let c = g.corners();
+    [c[0], c[1], c[3]]
+}
+
+/// The pixel size to decode a photo at for an area `size_px` big on screen: rounded up to a
+/// power-of-two step so small zooms and resizes reuse the cached decode.
+pub fn decode_bucket(size_px: (f64, f64)) -> u32 {
+    let longest = size_px.0.max(size_px.1).max(16.0).min(4096.0);
+    longest.log2().ceil().exp2() as u32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1165,5 +1305,123 @@ mod tests {
         let (tool, _) = press(Tool::Idle, &c, (100.0, 100.0), true, false);
         let (tool, _) = drag(tool, &c, (150.0, 150.0));
         assert_eq!(escape(tool), (Tool::Idle, Effect::Cancel));
+    }
+
+    fn rec(id: i64, kind: &str) -> DesignRecord {
+        DesignRecord { id, guid: String::new(), album_id: 1, kind: kind.into() }
+    }
+
+    #[test]
+    fn an_album_opens_in_album_mode() {
+        assert_eq!(AlbumMode::default(), AlbumMode::Album);
+    }
+
+    #[test]
+    fn design_mode_names_the_design_shown_and_its_kind() {
+        let designs = vec![rec(4, "page"), rec(7, "spread")];
+        assert_eq!(design_position_label(0, &designs), "Design 1 of 2 (one page)");
+        assert_eq!(design_position_label(1, &designs), "Design 2 of 2 (spread)");
+        assert_eq!(design_position_label(0, &[]), "No designs yet");
+    }
+
+    #[test]
+    fn design_mode_steps_forward_until_the_last_design_then_adds_one() {
+        assert_eq!(design_forward(0, 3), DesignForward::Next);
+        assert_eq!(design_forward(2, 3), DesignForward::AddDesign);
+        assert_eq!(design_forward(0, 0), DesignForward::AddDesign);
+    }
+
+    #[test]
+    fn a_single_sided_album_offers_only_page_designs() {
+        assert_eq!(design_kinds_offered(true), vec![DesignKind::Page, DesignKind::Spread]);
+        assert_eq!(design_kinds_offered(false), vec![DesignKind::Page]);
+    }
+
+    #[test]
+    fn a_design_is_shown_on_one_slot_or_two() {
+        let (page, page_double) = design_canvas_spread(DesignKind::Page);
+        assert!(!page_double);
+        assert_eq!(kind_for(page, page_double), DesignKind::Page);
+        let (spread, spread_double) = design_canvas_spread(DesignKind::Spread);
+        assert_eq!(kind_for(spread, spread_double), DesignKind::Spread);
+    }
+
+    #[test]
+    fn a_new_page_inherits_the_nearest_earlier_design_of_its_kind() {
+        let designs = vec![rec(1, "page"), rec(2, "spread"), rec(3, "spread")];
+        let selections = vec![(1, 1), (2, 2), (4, 3)];
+        assert_eq!(inherited_design(6, DesignKind::Spread, &selections, &designs), Some(3));
+        assert_eq!(inherited_design(4, DesignKind::Spread, &selections, &designs), Some(2));
+        assert_eq!(inherited_design(6, DesignKind::Page, &selections, &designs), Some(1));
+        assert_eq!(inherited_design(1, DesignKind::Page, &selections, &designs), None);
+    }
+
+    #[test]
+    fn growing_the_album_lists_the_new_spreads_without_a_design() {
+        let designs = vec![rec(1, "page"), rec(2, "spread")];
+        // 3 pages (1 | 2-3) grow to 5 (1 | 2-3 | 4-5): only 4-5 is new.
+        assert_eq!(spreads_needing_design(3, 5, true, &[(2, 2)], &designs), vec![(4, DesignKind::Spread)]);
+        // 2 pages (1 | 2) grow to 3: page 2 became the spread 2-3 and needs a spread design.
+        assert_eq!(spreads_needing_design(2, 3, true, &[(1, 1), (2, 1)], &designs), vec![(2, DesignKind::Spread)]);
+        // Single-sided: every new page.
+        assert_eq!(spreads_needing_design(1, 3, false, &[], &designs), vec![(2, DesignKind::Page), (3, DesignKind::Page)]);
+    }
+
+    fn photo(first_page: i64, area_id: i64) -> AreaPhotoRecord {
+        AreaPhotoRecord { first_page, area_id, image_key: format!("k{area_id}") }
+    }
+
+    #[test]
+    fn photos_are_counted_per_page_or_spread() {
+        let areas = vec![area(1, (50.0, 50.0), (10.0, 10.0), 1, 0), area(2, (80.0, 50.0), (10.0, 10.0), 1, 1)];
+        let photos = vec![photo(2, 1), photo(4, 1), photo(4, 2)];
+        assert_eq!(filled_count(&areas, &photos, 2), 1);
+        assert_eq!(filled_count(&areas, &photos, 4), 2);
+        assert_eq!(photo_for(&photos, 4, 2).map(|p| p.image_key.as_str()), Some("k2"));
+        assert!(photo_for(&photos, 2, 2).is_none());
+    }
+
+    #[test]
+    fn the_fill_status_names_the_design_and_counts() {
+        assert_eq!(fill_status_text(Some("Design 1"), 3, 2), "Design 1, 2 of 3 photo areas filled");
+        assert_eq!(fill_status_text(Some("Design 1"), 0, 0), "Design 1, no photo areas");
+        assert!(fill_status_text(None, 0, 0).contains("choose one"));
+    }
+
+    #[test]
+    fn album_mode_clicks_pick_the_topmost_area() {
+        let areas = vec![area(1, (50.0, 50.0), (40.0, 40.0), 1, 0), area(2, (60.0, 60.0), (40.0, 40.0), 2, 1)];
+        assert_eq!(fill_press(&areas, (65.0, 65.0)), Some(2));
+        assert_eq!(fill_press(&areas, (35.0, 35.0)), Some(1));
+        assert_eq!(fill_press(&areas, (150.0, 150.0)), None);
+    }
+
+    #[test]
+    fn a_photo_is_cropped_to_the_areas_shape_about_its_centre() {
+        // A 4000x3000 photo in a square area: the middle 3000x3000.
+        assert_eq!(cover_source_rect((4000, 3000), (50.0, 50.0)), (500, 0, 3000, 3000));
+        // In a tall 1:2 area: 1500 wide, full height.
+        assert_eq!(cover_source_rect((4000, 3000), (20.0, 40.0)), (1250, 0, 1500, 3000));
+        // In a wide 2:1 area: full width, 2000 high.
+        assert_eq!(cover_source_rect((4000, 3000), (80.0, 40.0)), (0, 500, 4000, 2000));
+        // Same shape: the whole photo.
+        assert_eq!(cover_source_rect((400, 300), (40.0, 30.0)), (0, 0, 400, 300));
+    }
+
+    #[test]
+    fn placed_corners_follow_the_areas_rotation() {
+        let g = Geom { center: (50.0, 50.0), size: (20.0, 10.0), rotation_deg: 0.0 };
+        assert_eq!(placed_corners(&g), [(40.0, 45.0), (60.0, 45.0), (40.0, 55.0)]);
+        let turned = placed_corners(&Geom { rotation_deg: 90.0, ..g });
+        // Turned a quarter clockwise, the image's top-left lands at the right, above centre.
+        assert!((turned[0].0 - 55.0).abs() < 1e-9 && (turned[0].1 - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decodes_are_bucketed_to_powers_of_two() {
+        assert_eq!(decode_bucket((100.0, 60.0)), 128);
+        assert_eq!(decode_bucket((128.0, 10.0)), 128);
+        assert_eq!(decode_bucket((5.0, 5.0)), 16);
+        assert_eq!(decode_bucket((9000.0, 10.0)), 4096);
     }
 }

@@ -200,6 +200,15 @@ pub struct AlbumRecord {
     pub current_page: i64,
 }
 
+/// A photo placed in a photo area on one page/spread (`album_area_photos`): the page/spread's
+/// first page, the area and the image (`images.key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AreaPhotoRecord {
+    pub first_page: i64,
+    pub area_id: i64,
+    pub image_key: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

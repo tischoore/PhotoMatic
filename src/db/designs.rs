@@ -2,11 +2,13 @@
 //! design each page/spread selects (`album_spread_designs`). A design belongs to one album and
 //! is either a one-page or a two-page spread layout; any number of the album's pages/spreads
 //! may select the same design. Designs and areas carry a GUID, like albums, for later features.
+//! The photos placed in the areas (`album_area_photos`) belong to an area *on one page/spread*,
+//! since a design is shared by many.
 
 use rusqlite::Connection;
 
 use super::albums::new_guid;
-use super::models::{DesignAreaRecord, DesignRecord};
+use super::models::{AreaPhotoRecord, DesignAreaRecord, DesignRecord};
 use super::DbError;
 
 const AREA_COLUMNS: &str =
@@ -50,9 +52,15 @@ pub fn list_designs(conn: &Connection, album_id: i64) -> Result<Vec<DesignRecord
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
 }
 
-/// Deletes a design, its areas and every page/spread selection of it, in one transaction.
+/// Deletes a design, its areas (and the photos placed in them) and every page/spread selection
+/// of it, in one transaction.
 pub fn delete_design(conn: &Connection, design_id: i64) -> Result<(), DbError> {
     let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    tx.execute(
+        "DELETE FROM album_area_photos WHERE area_id IN (SELECT id FROM album_design_areas WHERE design_id = ?1)",
+        rusqlite::params![design_id],
+    )
+    .map_err(DbError::Sqlite)?;
     tx.execute("DELETE FROM album_spread_designs WHERE design_id = ?1", rusqlite::params![design_id]).map_err(DbError::Sqlite)?;
     tx.execute("DELETE FROM album_design_areas WHERE design_id = ?1", rusqlite::params![design_id]).map_err(DbError::Sqlite)?;
     tx.execute("DELETE FROM album_designs WHERE id = ?1", rusqlite::params![design_id]).map_err(DbError::Sqlite)?;
@@ -66,6 +74,7 @@ pub(crate) fn delete_for_albums(conn: &Connection, album_filter: &str, param: i6
     let albums = format!("SELECT id FROM album_settings WHERE {album_filter}");
     let designs = format!("SELECT id FROM album_designs WHERE album_id IN ({albums})");
     for sql in [
+        format!("DELETE FROM album_area_photos WHERE album_id IN ({albums})"),
         format!("DELETE FROM album_spread_designs WHERE album_id IN ({albums})"),
         format!("DELETE FROM album_design_areas WHERE design_id IN ({designs})"),
         format!("DELETE FROM album_designs WHERE album_id IN ({albums})"),
@@ -161,10 +170,12 @@ pub fn update_areas(conn: &Connection, areas: &[DesignAreaRecord]) -> Result<(),
     tx.commit().map_err(DbError::Sqlite)
 }
 
-/// Deletes one photo area.
+/// Deletes one photo area and the photos placed in it.
 pub fn delete_area(conn: &Connection, id: i64) -> Result<(), DbError> {
-    conn.execute("DELETE FROM album_design_areas WHERE id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
-    Ok(())
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    tx.execute("DELETE FROM album_area_photos WHERE area_id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
+    tx.execute("DELETE FROM album_design_areas WHERE id = ?1", rusqlite::params![id]).map_err(DbError::Sqlite)?;
+    tx.commit().map_err(DbError::Sqlite)
 }
 
 /// Every page/spread selection of `album_id` as `(first_page, design_id)`, by page.
@@ -197,6 +208,39 @@ pub fn clear_selections(conn: &Connection, album_id: i64, first_pages: &[i64]) -
             .map_err(DbError::Sqlite)?;
     }
     tx.commit().map_err(DbError::Sqlite)
+}
+
+/// Places the photo `image_key` in area `area_id` on the page/spread starting at `first_page`,
+/// replacing any photo already there: an area holds one photo per page/spread.
+pub fn place_photo(conn: &Connection, album_id: i64, first_page: i64, area_id: i64, image_key: &str) -> Result<(), DbError> {
+    conn.execute(
+        "INSERT INTO album_area_photos (album_id, first_page, area_id, image_key, created_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(album_id, first_page, area_id) DO UPDATE SET image_key = excluded.image_key, created_at = excluded.created_at",
+        rusqlite::params![album_id, first_page, area_id, image_key, chrono::Utc::now()],
+    )
+    .map_err(DbError::Sqlite)?;
+    Ok(())
+}
+
+/// Takes the photo out of area `area_id` on the page/spread starting at `first_page`.
+pub fn remove_photo(conn: &Connection, album_id: i64, first_page: i64, area_id: i64) -> Result<(), DbError> {
+    conn.execute(
+        "DELETE FROM album_area_photos WHERE album_id = ?1 AND first_page = ?2 AND area_id = ?3",
+        rusqlite::params![album_id, first_page, area_id],
+    )
+    .map_err(DbError::Sqlite)?;
+    Ok(())
+}
+
+/// Every photo placed in `album_id`, by page then area.
+pub fn area_photos(conn: &Connection, album_id: i64) -> Result<Vec<AreaPhotoRecord>, DbError> {
+    let mut stmt = conn
+        .prepare("SELECT first_page, area_id, image_key FROM album_area_photos WHERE album_id = ?1 ORDER BY first_page, area_id")
+        .map_err(DbError::Sqlite)?;
+    let rows = stmt
+        .query_map(rusqlite::params![album_id], |row| Ok(AreaPhotoRecord { first_page: row.get(0)?, area_id: row.get(1)?, image_key: row.get(2)? }))
+        .map_err(DbError::Sqlite)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
 }
 
 #[cfg(test)]
@@ -387,5 +431,55 @@ mod tests {
 
         let count = |table: &str| -> i64 { conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap() };
         assert_eq!((count("album_designs"), count("album_design_areas"), count("album_spread_designs")), (0, 0, 0));
+    }
+
+    fn photos(conn: &Connection, album: i64) -> Vec<(i64, i64, String)> {
+        area_photos(conn, album).unwrap().into_iter().map(|p| (p.first_page, p.area_id, p.image_key)).collect()
+    }
+
+    #[test]
+    fn an_area_holds_one_photo_per_page_or_spread() {
+        let (conn, album) = album();
+        let d = create_design(&conn, album, "spread").unwrap();
+        let a = create_area(&conn, &area(d, 0)).unwrap();
+
+        place_photo(&conn, album, 2, a, "k1").unwrap();
+        place_photo(&conn, album, 4, a, "k2").unwrap();
+        place_photo(&conn, album, 2, a, "k3").unwrap();
+
+        assert_eq!(photos(&conn, album), vec![(2, a, "k3".to_string()), (4, a, "k2".to_string())]);
+    }
+
+    #[test]
+    fn remove_photo_empties_just_that_area_on_that_page() {
+        let (conn, album) = album();
+        let d = create_design(&conn, album, "spread").unwrap();
+        let a = create_area(&conn, &area(d, 0)).unwrap();
+        place_photo(&conn, album, 2, a, "k1").unwrap();
+        place_photo(&conn, album, 4, a, "k2").unwrap();
+
+        remove_photo(&conn, album, 2, a).unwrap();
+
+        assert_eq!(photos(&conn, album), vec![(4, a, "k2".to_string())]);
+    }
+
+    #[test]
+    fn deleting_an_area_a_design_or_an_album_removes_its_photos() {
+        let (conn, album) = album();
+        let d = create_design(&conn, album, "spread").unwrap();
+        let e = create_design(&conn, album, "spread").unwrap();
+        let a = create_area(&conn, &area(d, 0)).unwrap();
+        let b = create_area(&conn, &area(d, 1)).unwrap();
+        let c = create_area(&conn, &area(e, 0)).unwrap();
+        for id in [a, b, c] {
+            place_photo(&conn, album, 2, id, "k").unwrap();
+        }
+
+        delete_area(&conn, a).unwrap();
+        assert_eq!(photos(&conn, album).iter().map(|p| p.1).collect::<Vec<_>>(), vec![b, c]);
+        delete_design(&conn, d).unwrap();
+        assert_eq!(photos(&conn, album).iter().map(|p| p.1).collect::<Vec<_>>(), vec![c]);
+        crate::db::albums::delete_album(&conn, album).unwrap();
+        assert!(photos(&conn, album).is_empty());
     }
 }

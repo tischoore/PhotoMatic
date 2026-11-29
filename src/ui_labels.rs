@@ -170,13 +170,23 @@ pub const ALBUM_LANDSCAPE: &str = "&Landscape";
 pub const ALBUM_DOUBLE_SIDED: &str = "&Double-sided";
 /// The toolbar's push-button toggle that arms drawing photo areas on the pages.
 pub const ALBUM_ADD_PHOTO_AREA: &str = "Add Photo A&rea";
+/// The toolbar's push-button toggle between Design mode (down) and Album mode.
+pub const ALBUM_DESIGN_MODE: &str = "Desig&n Mode";
+/// Design mode's forward control on the last design: the "+" that adds a design.
+pub const ALBUM_ADD_DESIGN: &str = "+ Ne&w Design";
 
 // ---- Album window: View menu and the merged Album menu's twin of the toggle ----
 pub const ALBUM_VIEW_ADD_PHOTO_AREA: &str = "Add Photo &Area";
+pub const ALBUM_VIEW_DESIGN_MODE: &str = "De&sign Mode";
 
 // ---- Album window: the Designs strip's context menu, and the photo-area popup ----
 pub const ALBUM_DESIGN_DELETE: &str = "&Delete Design";
 pub const ALBUM_POPUP_DELETE: &str = "&Delete";
+/// The "+ New Design" kind menu (double-sided albums).
+pub const ALBUM_NEW_PAGE_DESIGN: &str = "One &Page Design";
+pub const ALBUM_NEW_SPREAD_DESIGN: &str = "&Spread Design";
+/// Album mode: right-clicking a filled photo area.
+pub const ALBUM_REMOVE_PHOTO: &str = "&Remove Photo";
 
 // ---- Image Viewer: toolbar and Properties pane controls ----
 // Not "&Prev": while docked, the viewer's controls share Alt+letters with the main window's
@@ -187,6 +197,11 @@ pub const VIEWER_TOGGLE_RAW: &str = "Toggle RA&W";
 pub const VIEWER_DELETE: &str = "De&lete";
 pub const VIEWER_ROTATE: &str = "&Rotate";
 pub const VIEWER_AUTO_CORRECT: &str = "Auto &Correct";
+/// Enabled only while the viewer was opened from the album to pick a photo for a photo area.
+pub const VIEWER_SELECT: &str = "&Select";
+
+// ---- Image Viewer: Edit menu twin of Select (and the merged Image menu's) ----
+pub const VIEWER_EDIT_SELECT: &str = "&Select for Album";
 
 #[cfg(test)]
 mod tests {
@@ -278,7 +293,7 @@ mod tests {
     fn viewer_menu_bar_and_controls_have_unique_mnemonics() {
         let labels = with_menu_bar(
             &VIEWER_MENU_BAR,
-            &[VIEWER_PREV, VIEWER_NEXT, VIEWER_TOGGLE_RAW, VIEWER_DELETE, VIEWER_ROTATE, VIEWER_AUTO_CORRECT],
+            &[VIEWER_PREV, VIEWER_NEXT, VIEWER_TOGGLE_RAW, VIEWER_DELETE, VIEWER_ROTATE, VIEWER_AUTO_CORRECT, VIEWER_SELECT],
         );
         assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
     }
@@ -290,7 +305,7 @@ mod tests {
         let bar = [FILE_MENU, EDIT_MENU, VIEW_MENU, PROJECT_MENU, IMAGE_MENU, HELP_MENU];
         let labels = with_menu_bar(
             &bar,
-            &[VIEWER_PREV, VIEWER_NEXT, VIEWER_TOGGLE_RAW, VIEWER_DELETE, VIEWER_ROTATE, VIEWER_AUTO_CORRECT],
+            &[VIEWER_PREV, VIEWER_NEXT, VIEWER_TOGGLE_RAW, VIEWER_DELETE, VIEWER_ROTATE, VIEWER_AUTO_CORRECT, VIEWER_SELECT],
         );
         assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
     }
@@ -302,6 +317,7 @@ mod tests {
             VIEWER_EDIT_CLEAR_TIME_CORRECTION,
             VIEWER_EDIT_ROTATE,
             VIEWER_EDIT_DELETE,
+            VIEWER_EDIT_SELECT,
             VIEWER_VIEW_PREVIOUS,
             VIEWER_VIEW_NEXT,
             VIEWER_VIEW_GO_TO,
@@ -312,20 +328,22 @@ mod tests {
         assert!(duplicates(&items).is_empty(), "duplicate mnemonic in {items:?}");
     }
 
-    const ALBUM_CONTROLS: [&str; 8] = [
+    const ALBUM_CONTROLS: [&str; 10] = [
         ALBUM_PREVIOUS,
         ALBUM_NEXT,
         ALBUM_ADD_PAGES,
+        ALBUM_ADD_DESIGN,
         ALBUM_PORTRAIT,
         ALBUM_LANDSCAPE,
         ALBUM_DOUBLE_SIDED,
         ALBUM_ADD_PHOTO_AREA,
+        ALBUM_DESIGN_MODE,
         ALBUM_MENU,
     ];
 
     #[test]
     fn floating_album_menu_bar_and_controls_have_unique_mnemonics() {
-        let labels = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &ALBUM_CONTROLS[..7]);
+        let labels = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &ALBUM_CONTROLS[..9]);
         assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
     }
 
@@ -341,17 +359,27 @@ mod tests {
     fn every_album_menu_has_unique_item_mnemonics() {
         for items in [
             &[ALBUM_FILE_CLOSE][..],
-            &[ALBUM_VIEW_PREVIOUS, ALBUM_VIEW_NEXT, ALBUM_VIEW_ADD_PHOTO_AREA, ALBUM_VIEW_PROPERTIES_PANE, ALBUM_VIEW_DOCK][..],
+            &[
+                ALBUM_VIEW_PREVIOUS,
+                ALBUM_VIEW_NEXT,
+                ALBUM_VIEW_ADD_PHOTO_AREA,
+                ALBUM_VIEW_DESIGN_MODE,
+                ALBUM_VIEW_PROPERTIES_PANE,
+                ALBUM_VIEW_DOCK,
+            ][..],
             &[ALBUM_HELP_ABOUT][..],
             &[
                 ALBUM_VIEW_PREVIOUS,
                 ALBUM_VIEW_NEXT,
                 ALBUM_VIEW_ADD_PHOTO_AREA,
+                ALBUM_VIEW_DESIGN_MODE,
                 ALBUM_VIEW_PROPERTIES_PANE,
                 ALBUM_POP_OUT,
                 ALBUM_CLOSE,
             ][..],
             &[ALBUM_DESIGN_DELETE][..],
+            &[ALBUM_NEW_PAGE_DESIGN, ALBUM_NEW_SPREAD_DESIGN][..],
+            &[ALBUM_REMOVE_PHOTO][..],
             // The photo-area popup is a window of its own: its Delete button is its only access key.
             &[ALBUM_POPUP_DELETE][..],
         ] {

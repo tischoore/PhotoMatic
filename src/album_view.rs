@@ -6,6 +6,7 @@
 //! geometry) lives in `album_layout`; this module only paints and wires controls to it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -16,11 +17,11 @@ use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 use nwg::NativeUi;
 use winapi::shared::windef::{HDC, HWND};
 
-use crate::album_designs::{self, Context, DesignKind, Effect, Geom, Tool};
+use crate::album_designs::{self, AlbumMode, Context, DesignForward, DesignKind, Effect, Geom, Tool};
 use crate::album_layout::{self, CanvasLayout, Forward, Orientation, PxRect, Spread, TickKind};
 use crate::album_shortcuts::{self, AlbumAction};
 use crate::db;
-use crate::db::models::{AlbumRecord, DesignAreaRecord, DesignRecord};
+use crate::db::models::{AlbumRecord, AreaPhotoRecord, DesignAreaRecord, DesignRecord, ImageRecord};
 use crate::keyboard;
 use crate::panel_background;
 use crate::ui_labels;
@@ -35,6 +36,7 @@ const TOOLBAR_GROUP_GAP: f32 = 16.0;
 const FLIP_BUTTON_WIDTH: f32 = 100.0;
 const PAGE_LABEL_WIDTH: f32 = 160.0;
 const ADD_AREA_WIDTH: f32 = 120.0;
+const MODE_BUTTON_WIDTH: f32 = 110.0;
 const DOCK_BUTTON_WIDTH: f32 = 32.0;
 
 const PROPERTIES_WIDTH: f32 = 260.0;
@@ -69,6 +71,8 @@ pub struct AlbumSession {
     /// The project database; settings changes are saved through a fresh, short-lived
     /// connection to it, the same way the Image Viewer saves its edits.
     pub db_path: PathBuf,
+    /// The project's source directory, which the placed photos' paths are relative to.
+    pub source_dir: PathBuf,
 }
 
 /// What the album tells its owner (`App`), which owns docking — the same contract as
@@ -89,6 +93,12 @@ pub enum AlbumEvent {
     StatusChanged,
     /// A setting was saved — the Library tree's label and the window title may need updating.
     SettingsChanged,
+    /// Album mode: a photo area was clicked — open the Image Viewer on the album's collection
+    /// for picking its photo (`pending_pick`, `pick_label`), then call `place_photo`.
+    PickPhoto,
+    /// The pending photo pick was dropped (mode switch, close, another album) — the viewer's
+    /// Select should be switched off.
+    PickCancelled,
 }
 
 pub type AlbumListener = Rc<dyn Fn(AlbumEvent)>;
@@ -166,6 +176,24 @@ pub struct AlbumView {
     /// for a lost capture (which cancels the drag).
     releasing_capture: Cell<bool>,
 
+    /// Design mode (making designs) or Album mode (filling the pages); always Album on `load`.
+    mode: Cell<AlbumMode>,
+    /// Design mode: which of the album's designs (`designs`, by position) is shown.
+    design_index: Cell<usize>,
+    /// The photos placed in the album's areas, and their image rows (by key).
+    photos: RefCell<Vec<AreaPhotoRecord>>,
+    photo_images: RefCell<HashMap<String, ImageRecord>>,
+    source_dir: RefCell<PathBuf>,
+    /// Decoded photos for the canvas, by (image key, `album_designs::decode_bucket` size);
+    /// `None` for a photo that can't be decoded (e.g. RAW), so it isn't retried every paint.
+    photo_cache: RefCell<HashMap<(String, u32), Option<nwg::Bitmap>>>,
+    decoder: RefCell<Option<nwg::ImageDecoder>>,
+    /// Album mode: the photo area (and page/spread, by first page) waiting for a photo from the
+    /// Image Viewer's Select.
+    pending_pick: Cell<Option<(i64, i64)>>,
+    /// The filled photo area the canvas's context menu (Remove Photo) was opened on.
+    area_context: Cell<Option<i64>>,
+
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
     header_font: nwg::Font,
 
@@ -201,6 +229,11 @@ pub struct AlbumView {
     #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_ADD_PHOTO_AREA)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::toggle_add_area])]
     view_add_area: nwg::MenuItem,
+
+    /// The menu twin of the toolbar's Design Mode toggle (checked in Design mode).
+    #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_DESIGN_MODE, check: true)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::toggle_mode])]
+    view_mode: nwg::MenuItem,
 
     #[nwg_control(parent: view_menu)]
     view_menu_sep: nwg::MenuSeparator,
@@ -240,6 +273,12 @@ pub struct AlbumView {
 
     #[nwg_control(parent: window, text: "", v_align: nwg::VTextAlign::Center)]
     page_label: nwg::Label,
+
+    /// Design Mode: a push-button-style toggle, down in Design mode (making designs), up in
+    /// Album mode (filling the pages).
+    #[nwg_control(parent: window, text: ui_labels::ALBUM_DESIGN_MODE, flags: "VISIBLE|TAB_STOP|PUSHLIKE", check_state: nwg::CheckBoxState::Unchecked)]
+    #[nwg_events(OnButtonClick: [AlbumView::mode_clicked])]
+    mode_button: nwg::CheckBox,
 
     /// Add Photo Area: a push-button-style toggle (like the viewer's Auto Correct) that stays
     /// down while new photo areas are drawn, two clicks each.
@@ -342,6 +381,27 @@ pub struct AlbumView {
     #[nwg_events(OnMenuItemSelected: [AlbumView::delete_context_design])]
     design_menu_delete: nwg::MenuItem,
 
+    /// Design mode's "+ New Design" (and the strip's New Design) in a double-sided album: which
+    /// kind of design to add.
+    #[nwg_control(parent: window, popup: true)]
+    kind_menu: nwg::Menu,
+
+    #[nwg_control(parent: kind_menu, text: ui_labels::ALBUM_NEW_PAGE_DESIGN)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::add_page_design])]
+    kind_menu_page: nwg::MenuItem,
+
+    #[nwg_control(parent: kind_menu, text: ui_labels::ALBUM_NEW_SPREAD_DESIGN)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::add_spread_design])]
+    kind_menu_spread: nwg::MenuItem,
+
+    /// Album mode: right-clicking a filled photo area.
+    #[nwg_control(parent: window, popup: true)]
+    area_menu: nwg::Menu,
+
+    #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_REMOVE_PHOTO)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::remove_context_photo])]
+    area_menu_remove: nwg::MenuItem,
+
     // ---- The photo-area popup: a small tool window shown beside a clicked area ----
     #[nwg_control(
         parent: Some(&data.window),
@@ -417,8 +477,13 @@ impl AlbumView {
         self.window.set_text(&session.album.name);
         *self.collection_name.borrow_mut() = session.collection_name;
         *self.db_path.borrow_mut() = session.db_path;
+        *self.source_dir.borrow_mut() = session.source_dir;
         *self.album.borrow_mut() = Some(session.album);
+        self.photo_cache.borrow_mut().clear();
         self.tool.set(Tool::Idle);
+        self.mode.set(AlbumMode::Album);
+        self.design_index.set(0);
+        self.drop_pick(true);
         self.hide_popup();
         self.refresh();
     }
@@ -457,6 +522,10 @@ impl AlbumView {
     /// Hides the album and tells the owner; the window itself is kept for the next album.
     pub fn close(&self) {
         self.hide_popup();
+        // Closing ends Design mode: the album reopens (always) in Album mode.
+        self.tool.set(Tool::Idle);
+        self.mode.set(AlbumMode::Album);
+        self.drop_pick(true);
         self.window.set_visible(false);
         self.emit(AlbumEvent::Closed);
     }
@@ -471,12 +540,24 @@ impl AlbumView {
 
     /// The left page-flip control, View > Previous Pages and Page Up.
     pub fn previous_pages(&self) {
+        if self.mode.get() == AlbumMode::Design {
+            self.show_design(self.design_index.get().saturating_sub(1));
+            return;
+        }
         self.apply(album_layout::with_back);
     }
 
     /// The right page-flip control, View > Next Pages and Page Down: the next spread, or the
     /// "+" that adds pages on the last spread of an album without a page limit.
     pub fn next_pages(&self) {
+        if self.mode.get() == AlbumMode::Design {
+            let count = self.designs.borrow().len();
+            match album_designs::design_forward(self.design_index.get(), count) {
+                DesignForward::Next => self.show_design(self.design_index.get() + 1),
+                DesignForward::AddDesign => self.offer_new_design(false),
+            }
+            return;
+        }
         self.apply(album_layout::with_forward);
     }
 
@@ -596,6 +677,15 @@ impl AlbumView {
                 db.clear_selections(after.id, &stale)?;
             }
         }
+        if after.page_count > before.page_count {
+            // New pages/spreads take the design of the nearest earlier one of their kind.
+            let (selections, designs) = (db.spread_designs(after.id)?, db.list_designs(after.id)?);
+            for (page, kind) in album_designs::spreads_needing_design(before.page_count, after.page_count, after.double_sided, &selections, &designs) {
+                if let Some(id) = album_designs::inherited_design(page, kind, &selections, &designs) {
+                    db.select_design(after.id, page, id)?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -605,6 +695,14 @@ impl AlbumView {
     /// design it uses (if any).
     fn here(&self) -> Option<Here> {
         let album = self.album.borrow().clone()?;
+        if self.mode.get() == AlbumMode::Design {
+            let design = self.designs.borrow().get(self.design_index.get()).cloned();
+            let kind = design.as_ref().map_or(DesignKind::Page, |d| DesignKind::from_key(&d.kind));
+            let (spread, double_sided) = album_designs::design_canvas_spread(kind);
+            let page_mm = album_layout::album_page_mm(&album);
+            return Some(Here { album, spread, double_sided, kind, first_page: 0, page_mm, design });
+        }
+        let double_sided = album.double_sided;
         let index = album_layout::album_spread_index(&album);
         let spread = album_layout::spread_at(index, album.page_count, album.double_sided);
         let kind = album_designs::kind_for(spread, album.double_sided);
@@ -612,20 +710,28 @@ impl AlbumView {
         let design =
             album_designs::selected_design(first_page, kind, &self.selections.borrow(), &self.designs.borrow()).cloned();
         let page_mm = album_layout::album_page_mm(&album);
-        Some(Here { album, spread, kind, first_page, page_mm, design })
+        Some(Here { album, spread, double_sided, kind, first_page, page_mm, design })
     }
 
     /// Re-reads the album's designs, selections and photo areas from the database.
     fn reload_designs(&self) {
         let Some(album) = self.album.borrow().clone() else { return };
-        let loaded = self.open_db().and_then(|db| Ok((db.list_designs(album.id)?, db.spread_designs(album.id)?, db.list_album_areas(album.id)?)));
-        let (designs, selections, all_areas) = match loaded {
+        let loaded = self.open_db().and_then(|db| {
+            let photos = db.area_photos(album.id)?;
+            let keys: Vec<String> = photos.iter().map(|p| p.image_key.clone()).collect();
+            let images = db.list_images_by_keys(&keys)?;
+            Ok((db.list_designs(album.id)?, db.spread_designs(album.id)?, db.list_album_areas(album.id)?, photos, images))
+        });
+        let (designs, selections, all_areas, photos, images) = match loaded {
             Ok(v) => v,
             Err(err) => {
                 nwg::simple_message("PhotoMatic", &format!("Failed to read the album's designs: {err}"));
-                (Vec::new(), Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             }
         };
+        self.design_index.set(self.design_index.get().min(designs.len().saturating_sub(1)));
+        *self.photos.borrow_mut() = photos;
+        *self.photo_images.borrow_mut() = images.into_iter().map(|i| (i.key.clone(), i)).collect();
         *self.designs.borrow_mut() = designs;
         *self.selections.borrow_mut() = selections;
         *self.album_areas.borrow_mut() = all_areas;
@@ -661,6 +767,7 @@ impl AlbumView {
         self.change_designs(|db, here| {
             let design_id = match &here.design {
                 Some(design) => design.id,
+                None if self.mode.get() == AlbumMode::Design => return Ok(()),
                 None => {
                     let id = db.create_design(here.album.id, here.kind.key())?;
                     db.select_design(here.album.id, here.first_page, id)?;
@@ -715,6 +822,7 @@ impl AlbumView {
     }
 
     fn set_add_area(&self, on: bool) {
+        let on = on && self.can_edit_design();
         self.tool.set(album_designs::set_armed(self.tool.get(), on));
         self.refresh_add_area();
         self.invalidate_canvas();
@@ -761,7 +869,7 @@ impl AlbumView {
         unsafe {
             winapi::um::winuser::GetClientRect(hwnd, &mut client);
         }
-        let layout = album_layout::canvas_layout((client.right, client.bottom), here.page_mm, here.spread, here.album.double_sided);
+        let layout = album_layout::canvas_layout((client.right, client.bottom), here.page_mm, here.spread, here.double_sided);
         Some((layout, here))
     }
 
@@ -779,6 +887,15 @@ impl AlbumView {
     fn canvas_mouse_down(&self, hwnd: HWND, x: i32, y: i32, ctrl: bool, shift: bool) {
         unsafe {
             winapi::um::winuser::SetFocus(hwnd);
+        }
+        if self.mode.get() == AlbumMode::Album {
+            if let Some((id, here)) = self.area_at(x, y) {
+                self.pending_pick.set(Some((id, here.first_page)));
+                self.invalidate_canvas();
+                self.refresh_toolbar();
+                self.emit(AlbumEvent::PickPhoto);
+            }
+            return;
         }
         self.canvas_step(x, y, |tool, ctx, p| album_designs::press(tool, ctx, p, ctrl, shift));
         if album_designs::is_dragging(self.tool.get()) {
@@ -818,6 +935,20 @@ impl AlbumView {
     fn canvas_cursor(&self, hwnd: HWND) -> bool {
         use winapi::um::winuser::{GetCursorPos, LoadCursorW, ScreenToClient, SetCursor, IDC_CROSS, IDC_SIZEALL};
         let tool = self.tool.get();
+        if self.mode.get() == AlbumMode::Album {
+            let mut pt = winapi::shared::windef::POINT { x: 0, y: 0 };
+            unsafe {
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+            }
+            if self.area_at(pt.x, pt.y).is_none() {
+                return false;
+            }
+            unsafe {
+                SetCursor(LoadCursorW(std::ptr::null_mut(), winapi::um::winuser::IDC_HAND));
+            }
+            return true;
+        }
         let cursor = if album_designs::is_dragging(tool) {
             Some(IDC_SIZEALL)
         } else if album_designs::is_armed(tool) {
@@ -953,15 +1084,25 @@ impl AlbumView {
         use winapi::um::commctrl::{ImageList_Add, ImageList_Create, ImageList_Destroy, ILC_COLOR24, LVM_SETIMAGELIST, LVSIL_NORMAL};
         let Some(here) = self.here() else { return };
         let designs = self.designs.borrow().clone();
-        let offered: Vec<DesignRecord> = album_designs::offered_designs(here.kind, &designs).into_iter().cloned().collect();
-        let mut items: Vec<Option<i64>> = offered.iter().map(|d| Some(d.id)).collect();
-        items.push(None);
+        let design_mode = self.mode.get() == AlbumMode::Design;
+        // Design mode: every design, then New Design. Album mode: the designs that fit this
+        // page/spread (designs are made only in Design mode).
+        let mut items: Vec<Option<i64>> = if design_mode {
+            designs.iter().map(|d| Some(d.id)).collect()
+        } else {
+            album_designs::offered_designs(here.kind, &designs).into_iter().map(|d| Some(d.id)).collect()
+        };
+        if design_mode {
+            items.push(None);
+        }
+        let kind_of = |id: i64| designs.iter().find(|d| d.id == id).map_or(DesignKind::Page, |d| DesignKind::from_key(&d.kind));
 
         let all_areas = self.album_areas.borrow().clone();
-        let images = unsafe { ImageList_Create(THUMB_W, THUMB_H, ILC_COLOR24, items.len() as i32, 1) };
+        let images = unsafe { ImageList_Create(THUMB_W, THUMB_H, ILC_COLOR24, items.len().max(1) as i32, 1) };
         for item in &items {
             let areas: Vec<DesignAreaRecord> = all_areas.iter().filter(|a| Some(a.design_id) == *item).cloned().collect();
-            let bitmap = render_thumbnail(here.kind, here.page_mm, here.album.margin_mm, &areas, item.is_none());
+            let kind = item.map_or(here.kind, kind_of);
+            let bitmap = render_thumbnail(kind, here.page_mm, here.album.margin_mm, &areas, item.is_none());
             unsafe {
                 ImageList_Add(images, bitmap, std::ptr::null_mut());
                 winapi::um::wingdi::DeleteObject(bitmap as _);
@@ -1015,6 +1156,20 @@ impl AlbumView {
     fn apply_strip_item(&self, row: usize) {
         let item = self.strip_items.borrow().get(row).copied();
         let current = self.here().and_then(|h| h.design).map(|d| d.id);
+        if self.mode.get() == AlbumMode::Design {
+            match item {
+                Some(Some(id)) => {
+                    let index = self.designs.borrow().iter().position(|d| d.id == id).unwrap_or(0);
+                    self.show_design(index);
+                }
+                Some(None) => {
+                    self.rebuild_strip();
+                    self.offer_new_design(true);
+                }
+                None => self.rebuild_strip(),
+            }
+            return;
+        }
         match item {
             Some(Some(id)) if Some(id) != current => {
                 self.change_designs(|db, here| db.select_design(here.album.id, here.first_page, id));
@@ -1028,6 +1183,9 @@ impl AlbumView {
     }
 
     fn designs_right_clicked(&self, data: &nwg::EventData) {
+        if self.mode.get() != AlbumMode::Design {
+            return;
+        }
         let (row, _) = data.on_list_view_item_index();
         let item = self.strip_items.borrow().get(row).copied().flatten();
         if let Some(id) = item {
@@ -1091,6 +1249,31 @@ impl AlbumView {
 
     fn refresh_toolbar(&self) {
         let Some(album) = self.album.borrow().clone() else { return };
+        let design_mode = self.mode.get() == AlbumMode::Design;
+        let check = |on: bool| if on { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked };
+        self.mode_button.set_check_state(check(design_mode));
+        self.view_mode.set_checked(design_mode);
+        let can_edit = self.can_edit_design();
+        self.add_area_button.set_enabled(can_edit);
+        self.view_add_area.set_enabled(can_edit);
+        if design_mode {
+            let designs = self.designs.borrow().clone();
+            let index = self.design_index.get();
+            let back = index > 0;
+            let forward = album_designs::design_forward(index, designs.len());
+            self.previous_button.set_enabled(back);
+            self.view_previous.set_enabled(back);
+            self.next_button.set_text(if forward == DesignForward::AddDesign { ui_labels::ALBUM_ADD_DESIGN } else { ui_labels::ALBUM_NEXT });
+            self.next_button.set_enabled(true);
+            self.view_next.set_enabled(true);
+            let position = album_designs::design_position_label(index, &designs);
+            self.page_label.set_text(&position);
+            let status = format!("{} \u{2014} Design mode \u{2014} {position} \u{2014} {}", album.name, self.design_status());
+            self.status_bar.set_text(0, &status);
+            *self.status_line.borrow_mut() = status;
+            self.emit(AlbumEvent::StatusChanged);
+            return;
+        }
         let index = album_layout::album_spread_index(&album);
         let spread = album_layout::spread_at(index, album.page_count, album.double_sided);
         let back = album_layout::can_flip_back(index);
@@ -1123,8 +1306,17 @@ impl AlbumView {
             return "Click two corners to add a photo area (Esc to stop)".to_string();
         }
         let Some(here) = self.here() else { return String::new() };
+        if self.mode.get() == AlbumMode::Album {
+            if let Some((area, _)) = self.pending_pick.get() {
+                return format!("Choose a photo for {} in the Image Viewer, then press Select", self.area_letter(area));
+            }
+            let label = here.design.as_ref().map(|d| design_label(&self.designs.borrow(), d.id));
+            let areas = self.areas.borrow();
+            let filled = album_designs::filled_count(&areas, &self.photos.borrow(), here.first_page);
+            return album_designs::fill_status_text(label.as_deref(), areas.len(), filled);
+        }
         match here.design {
-            None => "No design".to_string(),
+            None => "Click \u{201C}+ New Design\u{201D} to add a design".to_string(),
             Some(design) => design_status_text(
                 &design_label(&self.designs.borrow(), design.id),
                 self.areas.borrow().len(),
@@ -1159,6 +1351,9 @@ impl AlbumView {
             .child(&self.page_label)
             .child_size(button(PAGE_LABEL_WIDTH))
             .child_margin(after(TOOLBAR_GROUP_GAP))
+            .child(&self.mode_button)
+            .child_size(button(MODE_BUTTON_WIDTH))
+            .child_margin(after(TOOLBAR_GAP))
             .child(&self.add_area_button)
             .child_size(button(ADD_AREA_WIDTH))
             .child(&self.toolbar_spacer)
@@ -1305,7 +1500,7 @@ impl AlbumView {
     fn bind_canvas_painting(&self) {
         use winapi::um::winuser::{
             HTCLIENT, MK_CONTROL, MK_SHIFT, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE,
+            WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
         };
         const CANVAS_HANDLER_ID: usize = 0x5054_0011;
         let weak = self.self_weak.borrow().clone();
@@ -1318,13 +1513,14 @@ impl AlbumView {
                     None
                 }
             }
-            WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_SETCURSOR | WM_KEYDOWN => {
+            WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_SETCURSOR | WM_KEYDOWN => {
                 let album = weak.upgrade()?;
                 let (x, y) = ((l & 0xFFFF) as u16 as i16 as i32, ((l >> 16) & 0xFFFF) as u16 as i16 as i32);
                 match msg {
                     WM_LBUTTONDOWN => album.canvas_mouse_down(hwnd, x, y, w & MK_CONTROL != 0, w & MK_SHIFT != 0),
                     WM_MOUSEMOVE => album.canvas_mouse_move(x, y),
                     WM_LBUTTONUP => album.canvas_mouse_up(),
+                    WM_RBUTTONUP => album.canvas_context_menu(x, y),
                     WM_CAPTURECHANGED => album.canvas_capture_lost(),
                     WM_SETCURSOR => {
                         return ((l & 0xFFFF) as isize == HTCLIENT && album.canvas_cursor(hwnd)).then_some(1);
@@ -1527,12 +1723,17 @@ impl AlbumView {
     fn draw(&self, dc: HDC, w: i32, h: i32) {
         use winapi::um::winuser::{COLOR_APPWORKSPACE, COLOR_BTNFACE, COLOR_BTNSHADOW, COLOR_WINDOW};
         fill(dc, PxRect { left: 0, top: 0, right: w, bottom: h }, sys_brush(COLOR_APPWORKSPACE));
-        let Some(album) = self.album.borrow().clone() else { return };
+        let Some(here) = self.here() else { return };
+        let album = here.album.clone();
+        let design_mode = self.mode.get() == AlbumMode::Design;
+        if design_mode && here.design.is_none() {
+            // Design mode without any design: nothing to show but the way to make one.
+            draw_hint(dc, w, h / 2, "Click \u{201C}+ New Design\u{201D} to add the album's first design");
+            return;
+        }
 
-        let page_mm = album_layout::album_page_mm(&album);
-        let index = album_layout::album_spread_index(&album);
-        let spread = album_layout::spread_at(index, album.page_count, album.double_sided);
-        let layout = album_layout::canvas_layout((w, h), page_mm, spread, album.double_sided);
+        let page_mm = here.page_mm;
+        let layout = album_layout::canvas_layout((w, h), page_mm, here.spread, here.double_sided);
 
         for (_, page) in &layout.pages {
             fill(dc, *page, sys_brush(COLOR_WINDOW));
@@ -1546,8 +1747,13 @@ impl AlbumView {
             });
         }
 
-        self.draw_areas(dc, &layout);
-        draw_page_numbers(dc, &layout, album.double_sided);
+        self.draw_areas(dc, &layout, (!design_mode).then_some(here.first_page));
+        if !design_mode {
+            draw_page_numbers(dc, &layout, here.double_sided);
+            if here.design.is_none() {
+                draw_hint(dc, w, (layout.spread.top / 2).max(8), "Choose a design for these pages in the Designs strip");
+            }
+        }
 
         // Rulers: a face-coloured band, with the stretch the spread covers in the window colour
         // (as Word marks the page on its rulers), measured in mm from the spread's top-left.
@@ -1560,7 +1766,7 @@ impl AlbumView {
 
         let text_color = unsafe { winapi::um::winuser::GetSysColor(winapi::um::winuser::COLOR_BTNTEXT) };
         let pen_rgb = ((text_color & 0xFF) as u8, ((text_color >> 8) & 0xFF) as u8, ((text_color >> 16) & 0xFF) as u8);
-        let slots = if album.double_sided { 2.0 } else { 1.0 };
+        let slots = if here.double_sided { 2.0 } else { 1.0 };
         let font = unsafe { winapi::um::wingdi::GetStockObject(winapi::um::wingdi::DEFAULT_GUI_FONT as i32) };
         unsafe {
             winapi::um::wingdi::SelectObject(dc, font);
@@ -1596,7 +1802,7 @@ impl AlbumView {
     /// its top-left corner; the area being moved/rotated shows its live geometry, and it and
     /// the popup's area are drawn thicker. While drawing, the rubber band; while rotating, the
     /// centre and a dotted guide line to the cursor.
-    fn draw_areas(&self, dc: HDC, layout: &CanvasLayout) {
+    fn draw_areas(&self, dc: HDC, layout: &CanvasLayout, fill_page: Option<i64>) {
         use winapi::um::wingdi::{PS_DOT, PS_SOLID, RGB};
         let origin = album_designs::design_origin_px(layout);
         let to_px = |p: album_designs::Point| {
@@ -1609,18 +1815,22 @@ impl AlbumView {
             _ => None,
         };
         let font = unsafe { winapi::um::wingdi::GetStockObject(winapi::um::wingdi::DEFAULT_GUI_FONT as i32) };
-        unsafe {
-            winapi::um::wingdi::SelectObject(dc, font);
-            winapi::um::wingdi::SetBkMode(dc, winapi::um::wingdi::TRANSPARENT as i32);
-            winapi::um::wingdi::SetTextColor(dc, RGB(AREA_COLOR.0, AREA_COLOR.1, AREA_COLOR.2));
-        }
         let areas = self.areas.borrow();
         for area in album_designs::paint_order(&areas) {
+            unsafe {
+                winapi::um::wingdi::SelectObject(dc, font);
+                winapi::um::wingdi::SetBkMode(dc, winapi::um::wingdi::TRANSPARENT as i32);
+                winapi::um::wingdi::SetTextColor(dc, RGB(AREA_COLOR.0, AREA_COLOR.1, AREA_COLOR.2));
+            }
             let (g, editing) = match live {
                 Some((id, current)) if id == area.id => (current, true),
                 _ => (album_designs::geom(area), false),
             };
-            let width = if editing || self.popup_area.get() == Some(area.id) { 2 } else { 1 };
+            if let Some(photo) = fill_page.and_then(|page| album_designs::photo_for(&self.photos.borrow(), page, area.id).cloned()) {
+                self.draw_photo(dc, &photo.image_key, &g, origin, layout.scale);
+            }
+            let picking = self.pending_pick.get().map(|(id, _)| id) == Some(area.id);
+            let width = if editing || picking || self.popup_area.get() == Some(area.id) { 2 } else { 1 };
             let corners = g.corners().map(to_px);
             with_pen_style(dc, AREA_COLOR, width, PS_SOLID as i32, || polygon(dc, &corners));
             let (cx, cy) = to_px(g.center);
@@ -1646,10 +1856,294 @@ impl AlbumView {
     }
 }
 
+impl AlbumView {
+    // ---- Design mode / Album mode ----
+
+    /// The toolbar's Design Mode toggle was clicked.
+    fn mode_clicked(&self) {
+        let design = self.mode_button.check_state() == nwg::CheckBoxState::Checked;
+        self.set_mode(if design { AlbumMode::Design } else { AlbumMode::Album });
+    }
+
+    /// View > Design Mode and the merged Album menu's Design Mode: flips the mode.
+    pub fn toggle_mode(&self) {
+        self.set_mode(match self.mode.get() {
+            AlbumMode::Design => AlbumMode::Album,
+            AlbumMode::Album => AlbumMode::Design,
+        });
+    }
+
+    /// Whether the album is in Design mode — `App` mirrors it in the merged Album menu.
+    pub fn design_mode(&self) -> bool {
+        self.mode.get() == AlbumMode::Design
+    }
+
+    /// Switches mode: any drawing, popup and pending photo pick end. Design mode opens on the
+    /// design the shown page/spread uses (or the first one).
+    fn set_mode(&self, mode: AlbumMode) {
+        if self.album.borrow().is_none() {
+            return;
+        }
+        if mode == self.mode.get() {
+            self.refresh_toolbar();
+            return;
+        }
+        if album_designs::is_dragging(self.tool.get()) {
+            self.release_capture();
+        }
+        self.tool.set(Tool::Idle);
+        self.hide_popup();
+        self.drop_pick(true);
+        if mode == AlbumMode::Design {
+            let current = self.here().and_then(|h| h.design).map(|d| d.id);
+            let index = current.and_then(|id| self.designs.borrow().iter().position(|d| d.id == id)).unwrap_or(0);
+            self.design_index.set(index);
+        }
+        self.mode.set(mode);
+        self.refresh();
+    }
+
+    /// Whether photo areas can be drawn and edited: only in Design mode, on a design.
+    fn can_edit_design(&self) -> bool {
+        self.mode.get() == AlbumMode::Design && self.here().is_some_and(|h| h.design.is_some())
+    }
+
+    /// Design mode: shows design `index` (by position in the album's designs).
+    fn show_design(&self, index: usize) {
+        if matches!(self.tool.get(), Tool::Drawing { .. }) {
+            self.tool.set(Tool::AddArmed);
+        }
+        self.hide_popup();
+        self.design_index.set(index);
+        self.refresh();
+    }
+
+    /// Design mode's "+ New Design" / the strip's New Design: a single-sided album only has
+    /// page designs, so one is added straight away; otherwise the kind menu asks which kind.
+    fn offer_new_design(&self, from_strip: bool) {
+        let Some(album) = self.album.borrow().clone() else { return };
+        let kinds = album_designs::design_kinds_offered(album.double_sided);
+        if kinds.len() == 1 {
+            self.add_design(kinds[0]);
+            return;
+        }
+        let (x, y) = match self.next_button.handle.hwnd() {
+            Some(hwnd) if !from_strip => {
+                let r = crate::docking::window_rect(hwnd);
+                (r.left, r.bottom)
+            }
+            _ => nwg::GlobalCursor::position(),
+        };
+        self.kind_menu.popup(x, y);
+    }
+
+    fn add_page_design(&self) {
+        self.add_design(DesignKind::Page);
+    }
+
+    fn add_spread_design(&self) {
+        self.add_design(DesignKind::Spread);
+    }
+
+    /// Adds an empty `kind` design to the album and shows it.
+    fn add_design(&self, kind: DesignKind) {
+        let Some(album) = self.album.borrow().clone() else { return };
+        match self.open_db().and_then(|db| db.create_design(album.id, kind.key())) {
+            Ok(id) => {
+                self.reload_designs();
+                let index = self.designs.borrow().iter().position(|d| d.id == id).unwrap_or(0);
+                self.show_design(index);
+            }
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to add the design: {err}"));
+            }
+        }
+    }
+
+    // ---- Album mode: picking and placing photos ----
+
+    /// The topmost photo area under canvas pixel `(x, y)` on the shown page/spread.
+    fn area_at(&self, x: i32, y: i32) -> Option<(i64, Here)> {
+        let (layout, here) = self.canvas_geometry()?;
+        here.design.as_ref()?;
+        let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (x as f64, y as f64));
+        let id = album_designs::fill_press(&self.areas.borrow(), p)?;
+        Some((id, here))
+    }
+
+    /// Area `id`'s letter, e.g. "photo area B".
+    fn area_letter(&self, id: i64) -> String {
+        let letter = self.areas.borrow().iter().find(|a| a.id == id).map(|a| album_designs::order_letter(a.letter_order)).unwrap_or_default();
+        format!("photo area {letter}")
+    }
+
+    /// The pending pick for the viewer's status line, e.g. "photo area B on pages 2–3".
+    pub fn pick_label(&self) -> String {
+        let Some((area, first_page)) = self.pending_pick.get() else { return String::new() };
+        let Some(album) = self.album.borrow().clone() else { return String::new() };
+        let index = album_layout::spread_index_for_page(first_page, album.page_count, album.double_sided);
+        let spread = album_layout::spread_at(index, album.page_count, album.double_sided);
+        pick_label_text(&self.area_letter(area), spread)
+    }
+
+    /// The collection the album was made from, whose photos fill it.
+    pub fn collection_id(&self) -> Option<i64> {
+        self.album.borrow().as_ref().map(|a| a.collection_id)
+    }
+
+    /// Ends the pending pick without placing a photo (`App` calls this when the viewer goes).
+    pub fn cancel_pick(&self) {
+        self.drop_pick(false);
+    }
+
+    /// Clears the pending pick; `notify` tells `App` so the viewer's Select goes off.
+    fn drop_pick(&self, notify: bool) {
+        if self.pending_pick.take().is_some() {
+            self.invalidate_canvas();
+            self.refresh_toolbar();
+            if notify {
+                self.emit(AlbumEvent::PickCancelled);
+            }
+        }
+    }
+
+    /// The viewer's Select: places photo `image_key` in the pending area on its page/spread.
+    pub fn place_photo(&self, image_key: &str) {
+        let Some((area, first_page)) = self.pending_pick.take() else { return };
+        let Some(album) = self.album.borrow().clone() else { return };
+        if let Err(err) = self.open_db().and_then(|db| db.place_photo(album.id, first_page, area, image_key)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to place the photo: {err}"));
+        }
+        self.refresh();
+    }
+
+    /// Album mode: right-clicking a filled photo area offers Remove Photo.
+    fn canvas_context_menu(&self, x: i32, y: i32) {
+        if self.mode.get() != AlbumMode::Album {
+            return;
+        }
+        let Some((id, here)) = self.area_at(x, y) else { return };
+        if album_designs::photo_for(&self.photos.borrow(), here.first_page, id).is_none() {
+            return;
+        }
+        self.area_context.set(Some(id));
+        let (sx, sy) = nwg::GlobalCursor::position();
+        self.area_menu.popup(sx, sy);
+    }
+
+    /// The canvas menu's Remove Photo: empties the area on this page/spread again.
+    fn remove_context_photo(&self) {
+        let Some(area) = self.area_context.take() else { return };
+        let Some(here) = self.here() else { return };
+        if let Err(err) = self.open_db().and_then(|db| db.remove_photo(here.album.id, here.first_page, area)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to remove the photo: {err}"));
+        }
+        self.refresh();
+    }
+
+    /// The decoded photo `key` at `bucket` pixels (longest side), decoding it on first use.
+    fn photo_bitmap(&self, key: &str, bucket: u32) -> Option<winapi::shared::windef::HBITMAP> {
+        let cache_key = (key.to_string(), bucket);
+        if !self.photo_cache.borrow().contains_key(&cache_key) {
+            let record = self.photo_images.borrow().get(key).cloned();
+            let decoded = record.and_then(|record| {
+                let mut decoder = self.decoder.borrow_mut();
+                if decoder.is_none() {
+                    *decoder = nwg::ImageDecoder::new().ok();
+                }
+                let path = crate::explorer::resolve_path(self.source_dir.borrow().as_path(), &record.path);
+                crate::image_viewer::decode_and_fit(decoder.as_ref()?, &path, (bucket, bucket), record.rotation.unwrap_or(0), None)
+            });
+            self.photo_cache.borrow_mut().insert(cache_key.clone(), decoded);
+        }
+        self.photo_cache.borrow().get(&cache_key).and_then(|b| b.as_ref()).map(|b| b.handle as winapi::shared::windef::HBITMAP)
+    }
+
+    /// Draws photo `key` into area `g` (cropped to fill it, turned with it); a photo that can't
+    /// be decoded (e.g. RAW) shows as a grey hatch with its file name instead.
+    fn draw_photo(&self, dc: HDC, key: &str, g: &Geom, origin: album_designs::Point, scale: f64) {
+        use winapi::um::wingdi::{CreateCompatibleDC, DeleteDC, GetObjectW, PlgBlt, SelectObject, SetBrushOrgEx, SetStretchBltMode, BITMAP, HALFTONE};
+        let to_px = |p: album_designs::Point| {
+            let (x, y) = album_designs::mm_to_px(origin, scale, p);
+            winapi::shared::windef::POINT { x: x.round() as i32, y: y.round() as i32 }
+        };
+        let bucket = album_designs::decode_bucket((g.size.0 * scale, g.size.1 * scale));
+        match self.photo_bitmap(key, bucket) {
+            Some(bitmap) => unsafe {
+                let mut info: BITMAP = std::mem::zeroed();
+                GetObjectW(bitmap as _, std::mem::size_of::<BITMAP>() as i32, &mut info as *mut _ as _);
+                let (sx, sy, sw, sh) = album_designs::cover_source_rect((info.bmWidth.max(1) as u32, info.bmHeight.max(1) as u32), g.size);
+                let points = album_designs::placed_corners(g).map(to_px);
+                let src = CreateCompatibleDC(dc);
+                let old = SelectObject(src, bitmap as _);
+                SetStretchBltMode(dc, HALFTONE as i32);
+                SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+                PlgBlt(dc, points.as_ptr(), src, sx, sy, sw, sh, std::ptr::null_mut(), 0, 0);
+                SelectObject(src, old);
+                DeleteDC(src);
+            },
+            None => {
+                let corners = g.corners().map(to_px);
+                fill_polygon_hatched(dc, &corners);
+                let name = self.photo_images.borrow().get(key).map(|r| file_name(&r.path)).unwrap_or_else(|| key.to_string());
+                let c = to_px(g.center);
+                draw_centered_text(dc, c.x, c.y, &name);
+            }
+        }
+    }
+}
+
+/// The pending pick as the viewer shows it: "photo area B on pages 2–3" / "… on page 1".
+pub fn pick_label_text(area: &str, spread: Spread) -> String {
+    match (spread.left, spread.right) {
+        (Some(l), Some(r)) => format!("{area} on pages {l}\u{2013}{r}"),
+        (Some(p), None) | (None, Some(p)) => format!("{area} on page {p}"),
+        (None, None) => area.to_string(),
+    }
+}
+
+/// The last part of a stored image path (either separator).
+fn file_name(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
+}
+
+/// A line of text centred on the canvas at height `y`, in the window-text colour.
+fn draw_hint(dc: HDC, w: i32, y: i32, s: &str) {
+    draw_centered_text(dc, w / 2, y, s);
+}
+
+fn draw_centered_text(dc: HDC, x: i32, y: i32, s: &str) {
+    use winapi::um::wingdi::{GetStockObject, SelectObject, SetBkMode, SetTextAlign, SetTextColor, DEFAULT_GUI_FONT, TA_BASELINE, TA_CENTER, TRANSPARENT};
+    unsafe {
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT as i32));
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, winapi::um::winuser::GetSysColor(winapi::um::winuser::COLOR_WINDOWTEXT));
+        let old = SetTextAlign(dc, TA_CENTER | TA_BASELINE);
+        text(dc, x, y, s);
+        SetTextAlign(dc, old);
+    }
+}
+
+/// Fills a polygon with a grey diagonal hatch (a photo that can't be shown).
+fn fill_polygon_hatched(dc: HDC, points: &[winapi::shared::windef::POINT]) {
+    use winapi::um::wingdi::{CreateHatchBrush, DeleteObject, GetStockObject, Polygon, SelectObject, HS_BDIAGONAL, NULL_PEN, RGB};
+    unsafe {
+        let brush = CreateHatchBrush(HS_BDIAGONAL as i32, RGB(150, 150, 150));
+        let old_brush = SelectObject(dc, brush as _);
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN as i32));
+        Polygon(dc, points.as_ptr(), points.len() as i32);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        DeleteObject(brush as _);
+    }
+}
+
 /// The shown page/spread, as `AlbumView::here` works it out.
 struct Here {
     album: AlbumRecord,
     spread: Spread,
+    /// Whether the canvas lays out two page slots (as `canvas_layout`'s `double_sided`).
+    double_sided: bool,
     kind: DesignKind,
     first_page: i64,
     page_mm: (f64, f64),
@@ -1849,6 +2343,19 @@ mod tests {
         assert!(delete_design_prompt("Design 1", 0).contains("No page or spread uses it"));
         assert!(delete_design_prompt("Design 1", 1).contains("The page/spread that uses it"));
         assert!(delete_design_prompt("Design 1", 3).contains("The 3 pages/spreads"));
+    }
+
+    #[test]
+    fn the_pick_label_names_the_area_and_its_pages() {
+        assert_eq!(pick_label_text("photo area B", Spread { left: Some(2), right: Some(3) }), "photo area B on pages 2\u{2013}3");
+        assert_eq!(pick_label_text("photo area A", Spread { left: None, right: Some(1) }), "photo area A on page 1");
+    }
+
+    #[test]
+    fn file_names_are_taken_from_either_separator() {
+        assert_eq!(file_name("2024\\Rome\\IMG_1.CR2"), "IMG_1.CR2");
+        assert_eq!(file_name("a/b.jpg"), "b.jpg");
+        assert_eq!(file_name("c.jpg"), "c.jpg");
     }
 
     #[test]

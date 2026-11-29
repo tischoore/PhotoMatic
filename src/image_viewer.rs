@@ -98,6 +98,9 @@ pub enum ViewerEvent {
     /// A key the viewer has no use for (e.g. Ctrl+S), forwarded so the main window's own
     /// accelerators still work while the docked viewer has focus.
     UnhandledKey(u32),
+    /// Select (only enabled while picking a photo for the album): the shown photo
+    /// (`current_image_key`) goes into the album's pending photo area.
+    Selected,
     /// The status line (`status_line`) changed — a docked viewer has no status bar of its own,
     /// so the main window shows it instead.
     StatusChanged,
@@ -145,6 +148,9 @@ pub fn create(owner: &nwg::Window, listener: ViewerListener) -> Rc<ImageViewerUi
 #[derive(Default, NwgUi)]
 pub struct ImageViewer {
     images: RefCell<Vec<ImageRecord>>,
+    /// While the album is picking a photo for one of its photo areas (`set_pick_mode`): what
+    /// for, e.g. "photo area B on pages 2–3". Select is enabled only then.
+    pick_for: RefCell<Option<String>>,
     /// Every displayed photo's linked RAW/compressed counterpart, keyed by the photo's own
     /// `key` (`images[i].key`) — populated once at open time by `App::open_image_viewer`. See
     /// `record_to_display`.
@@ -294,6 +300,14 @@ pub struct ImageViewer {
     #[nwg_events(OnMenuItemSelected: [ImageViewer::delete_current_image])]
     edit_delete: nwg::MenuItem,
 
+    #[nwg_control(parent: edit_menu)]
+    edit_menu_select_sep: nwg::MenuSeparator,
+
+    /// Menu twin of the toolbar's Select; greyed out unless picking a photo for the album.
+    #[nwg_control(parent: edit_menu, text: ui_labels::VIEWER_EDIT_SELECT, disabled: true)]
+    #[nwg_events(OnMenuItemSelected: [ImageViewer::select])]
+    edit_select: nwg::MenuItem,
+
     #[nwg_control(parent: window, text: ui_labels::VIEWER_VIEW_MENU)]
     view_menu: nwg::Menu,
 
@@ -388,6 +402,12 @@ pub struct ImageViewer {
     #[nwg_control(parent: window, text: ui_labels::VIEWER_DELETE)]
     #[nwg_events(OnButtonClick: [ImageViewer::delete_current_image])]
     delete_button: nwg::Button,
+
+    /// Puts the shown photo into the album's photo area that asked for one (`set_pick_mode`);
+    /// enabled only while the viewer was opened from the album for that. Mnemonic only.
+    #[nwg_control(parent: window, text: ui_labels::VIEWER_SELECT, enabled: false)]
+    #[nwg_events(OnButtonClick: [ImageViewer::select])]
+    select_button: nwg::Button,
 
     /// Pops the docked viewer out into its own window, or docks the floating one back — a
     /// full-screen glyph while docked, a back-to-window glyph while floating, from the system
@@ -499,6 +519,10 @@ impl ImageViewer {
     /// is reused for every session (docked or floating), so everything per-session is reset
     /// here. Doesn't show the window: `App` docks or raises it.
     pub fn load(&self, session: ViewerSession) {
+        // A new session is never a pick for the album until `set_pick_mode` says so.
+        *self.pick_for.borrow_mut() = None;
+        self.select_button.set_enabled(false);
+        self.edit_select.set_enabled(false);
         // Unhook before the old checkboxes are destroyed: NWG's `unbind_event_handler` panics
         // on a handle that no longer exists.
         self.unbind_key_handler();
@@ -615,6 +639,41 @@ impl ImageViewer {
     /// Called by `App` whenever it docks or floats the viewer: updates the Pop Out/Dock button's
     /// glyph and tooltip, View > Dock (meaningless while already docked), and its own status bar
     /// (hidden while docked, where the main window's status bar shows `status_line` instead).
+    /// Starts (`Some(what for)`) or ends (`None`) picking a photo for the album: Select is
+    /// enabled only meanwhile, and the status line says what the photo is for.
+    pub fn set_pick_mode(&self, pick_for: Option<String>) {
+        let on = pick_for.is_some();
+        *self.pick_for.borrow_mut() = pick_for;
+        self.select_button.set_enabled(on);
+        self.edit_select.set_enabled(on);
+        if !self.images.borrow().is_empty() {
+            self.show_current_image();
+        }
+    }
+
+    /// Whether the viewer is picking a photo for the album.
+    pub fn picking(&self) -> bool {
+        self.pick_for.borrow().is_some()
+    }
+
+    /// Select (the toolbar button, Edit > Select for Album, or the merged Image menu's).
+    pub fn select(&self) {
+        if self.picking() && self.current_image_key().is_some() {
+            self.emit(ViewerEvent::Selected);
+        }
+    }
+
+    /// The key of the photo shown (the photo itself, not a toggled RAW/compressed counterpart).
+    pub fn current_image_key(&self) -> Option<String> {
+        let images = self.images.borrow();
+        images.get(*self.current_index.borrow()).map(|i| i.key.clone())
+    }
+
+    /// The collection this session shows (`ViewerSession::viewing_collection`).
+    pub fn viewing_collection(&self) -> Option<i64> {
+        *self.viewing_collection.borrow()
+    }
+
     pub fn set_docked(&self, docked: bool) {
         self.docked.set(docked);
         set_status_bar_visible(&self.status_bar, !docked);
@@ -701,6 +760,9 @@ impl ImageViewer {
             .child_size(button(COMMAND_BUTTON_WIDTH))
             .child_margin(after(TOOLBAR_GAP))
             .child(&self.delete_button)
+            .child_size(button(COMMAND_BUTTON_WIDTH))
+            .child_margin(after(TOOLBAR_GROUP_GAP))
+            .child(&self.select_button)
             .child_size(button(COMMAND_BUTTON_WIDTH))
             .child(&self.toolbar_spacer)
             .child_size(Size { width: D::Auto, height: D::Points(TOOLBAR_BUTTON_HEIGHT) })
@@ -973,7 +1035,7 @@ impl ImageViewer {
         }
         let bitmap = cache.get(cache_key);
 
-        let line = status_text(&record.path, index, images.len(), bitmap.is_some());
+        let line = pick_status(status_text(&record.path, index, images.len(), bitmap.is_some()), self.pick_for.borrow().as_deref());
         self.status_bar.set_text(0, &line);
         *self.status_line.borrow_mut() = line;
         if self.docked.get() {
@@ -2013,6 +2075,14 @@ fn current_img_for_index(images: &[ImageRecord], index: usize) -> Option<String>
 /// still present, otherwise 0 — covering both `current_img` being `None` (never viewed, or was
 /// viewing the first photo) and it naming a photo since removed from the collection. Kept as a
 /// free function so this is unit-testable without a window or database.
+/// The status line while picking a photo for the album: what it is for, then the usual line.
+pub fn pick_status(line: String, pick_for: Option<&str>) -> String {
+    match pick_for {
+        Some(what) => format!("Choose a photo for {what}, then press Select \u{2014} {line}"),
+        None => line,
+    }
+}
+
 pub fn start_index_for_current_img(images: &[ImageRecord], current_img: Option<&str>) -> usize {
     current_img.and_then(|key| images.iter().position(|r| r.key == key)).unwrap_or(0)
 }
@@ -2231,6 +2301,14 @@ mod tests {
     fn current_img_for_index_is_the_key_for_a_later_photo() {
         let images = vec![image("a", "a.jpg"), image("b", "b.jpg")];
         assert_eq!(current_img_for_index(&images, 1), Some("b".to_string()));
+    }
+
+    #[test]
+    fn the_status_line_says_what_a_pick_is_for() {
+        assert_eq!(pick_status("a.jpg (1 of 3)".into(), None), "a.jpg (1 of 3)");
+        let line = pick_status("a.jpg (1 of 3)".into(), Some("photo area B on pages 2\u{2013}3"));
+        assert!(line.starts_with("Choose a photo for photo area B on pages 2\u{2013}3, then press Select"));
+        assert!(line.ends_with("a.jpg (1 of 3)"));
     }
 
     #[test]

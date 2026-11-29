@@ -371,6 +371,18 @@ impl ProjectDb {
         designs::clear_selections(&self.conn, album_id, first_pages)
     }
 
+    pub fn place_photo(&self, album_id: i64, first_page: i64, area_id: i64, image_key: &str) -> Result<(), DbError> {
+        designs::place_photo(&self.conn, album_id, first_page, area_id, image_key)
+    }
+
+    pub fn remove_photo(&self, album_id: i64, first_page: i64, area_id: i64) -> Result<(), DbError> {
+        designs::remove_photo(&self.conn, album_id, first_page, area_id)
+    }
+
+    pub fn area_photos(&self, album_id: i64) -> Result<Vec<models::AreaPhotoRecord>, DbError> {
+        designs::area_photos(&self.conn, album_id)
+    }
+
     /// Every collection, ordered by id ascending — backs the Left Navigation tree's
     /// Collections node and the Image Viewer's per-collection toggle buttons.
     pub fn list_collections(&self) -> Result<Vec<models::CollectionRecord>, DbError> {
@@ -543,7 +555,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 17);
+        assert_eq!(db.schema_version().unwrap(), 18);
 
         std::fs::remove_file(&path).ok();
     }

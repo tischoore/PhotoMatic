@@ -291,6 +291,8 @@ pub struct App {
     album_float_rect: Cell<Option<winapi::shared::windef::RECT>>,
     /// Whether the merged Image menu is currently in the menu bar (`set_merged_menu_shown`).
     image_menu_shown: Cell<bool>,
+    /// Set while `start_album_pick` opens the viewer, so that opening doesn't cancel the pick.
+    opening_album_pick: Cell<bool>,
     /// Whether the merged Album menu is currently in the menu bar.
     album_menu_shown: Cell<bool>,
     /// The drop preview shown while the floating viewer is dragged over the dock area.
@@ -569,6 +571,11 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::image_menu_delete])]
     image_delete: nwg::MenuItem,
 
+    /// Greyed out unless the viewer is picking a photo for the album (`set_viewer_pick`).
+    #[nwg_control(parent: image_menu, text: ui_labels::VIEWER_EDIT_SELECT, disabled: true)]
+    #[nwg_events(OnMenuItemSelected: [App::image_menu_select])]
+    image_select: nwg::MenuItem,
+
     #[nwg_control(parent: image_menu)]
     image_menu_sep_view: nwg::MenuSeparator,
 
@@ -617,6 +624,10 @@ pub struct App {
     #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_ADD_PHOTO_AREA)]
     #[nwg_events(OnMenuItemSelected: [App::album_menu_add_area])]
     album_add_area: nwg::MenuItem,
+
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_DESIGN_MODE, check: true)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_design_mode])]
+    album_design_mode: nwg::MenuItem,
 
     #[nwg_control(parent: album_menu)]
     album_menu_sep_view: nwg::MenuSeparator,
@@ -2434,7 +2445,8 @@ impl App {
             let Some(album) = db.get_album(album_id).ok().flatten() else { return };
             let collection_name = db.get_collection(album.collection_id).ok().flatten().map(|c| c.name).unwrap_or_default();
             let Some(db_path) = self.current_db_path.borrow().clone() else { return };
-            album_view::AlbumSession { album, collection_name, db_path }
+            let Some(source_dir) = self.project.borrow().source_directory.clone() else { return };
+            album_view::AlbumSession { album, collection_name, db_path, source_dir }
         };
         let Some(view) = self.ensure_album() else { return };
         view.load(session);
@@ -2513,11 +2525,74 @@ impl App {
             }
             AlbumEvent::UnhandledKey(key) => self.run_shortcut(key),
             AlbumEvent::StatusChanged => {
+                if let Some(album) = self.current_album() {
+                    self.album_design_mode.set_checked(album.design_mode());
+                }
                 if self.docked_shown.get() == Some(DockedDoc::Album) {
                     self.refresh_status_bar();
                 }
             }
             AlbumEvent::SettingsChanged => self.album_settings_changed(),
+            AlbumEvent::PickPhoto => self.start_album_pick(),
+            AlbumEvent::PickCancelled => self.set_viewer_pick(None),
+        }
+    }
+
+    /// Album mode clicked a photo area: shows the Image Viewer on the album's collection (as it
+    /// is, if it already shows that collection; freshly loaded otherwise) with Select enabled.
+    fn start_album_pick(&self) {
+        let Some(album) = self.current_album() else { return };
+        let Some(collection_id) = album.collection_id() else { return };
+        let reuse = self.current_viewer().filter(|v| v.viewing_collection() == Some(collection_id));
+        match reuse {
+            Some(viewer) => {
+                if self.viewer_docked.get() {
+                    self.dock_viewer();
+                } else {
+                    viewer.window.set_visible(true);
+                    self.raise_floating_viewer(&viewer);
+                }
+            }
+            None => {
+                self.opening_album_pick.set(true);
+                self.open_collection_viewer(collection_id);
+                self.opening_album_pick.set(false);
+            }
+        }
+        let opened = self.current_viewer().is_some_and(|v| v.viewing_collection() == Some(collection_id) && v.window.visible());
+        if !opened {
+            album.cancel_pick();
+            nwg::simple_message("PhotoMatic", "The album's collection has no photos to choose from.");
+            return;
+        }
+        self.set_viewer_pick(Some(album.pick_label()));
+    }
+
+    /// Turns the viewer's Select (and the merged Image menu's) on for `pick_for`, or off.
+    fn set_viewer_pick(&self, pick_for: Option<String>) {
+        self.image_select.set_enabled(pick_for.is_some());
+        if let Some(viewer) = self.current_viewer() {
+            viewer.set_pick_mode(pick_for);
+        }
+    }
+
+    /// The viewer's Select: the shown photo goes into the album's pending photo area, and the
+    /// album comes back.
+    fn finish_album_pick(&self) {
+        let (Some(viewer), Some(album)) = (self.current_viewer(), self.current_album()) else { return };
+        let Some(key) = viewer.current_image_key() else { return };
+        album.place_photo(&key);
+        self.set_viewer_pick(None);
+        if self.album_docked.get() {
+            self.dock_album();
+        } else {
+            album.window.set_visible(true);
+            if let Some(hwnd) = album.window.handle.hwnd() {
+                unsafe {
+                    winapi::um::winuser::SetForegroundWindow(hwnd);
+                }
+            }
+            album.focus();
         }
     }
 
@@ -2928,6 +3003,13 @@ impl App {
         if images.is_empty() {
             return;
         }
+        // Opened for anything but the album's photo pick: that pick is over.
+        if !self.opening_album_pick.get() {
+            if let Some(album) = self.current_album() {
+                album.cancel_pick();
+            }
+            self.image_select.set_enabled(false);
+        }
         let (linked_images, collections, membership, source_dir, db_path) = {
             let db = self.db.borrow();
             let Some(db) = db.as_ref() else { return };
@@ -3008,6 +3090,11 @@ impl App {
         use image_viewer::ViewerEvent;
         match event {
             ViewerEvent::Closed => {
+                // Closing the viewer abandons a photo pick for the album.
+                if let Some(album) = self.current_album() {
+                    album.cancel_pick();
+                }
+                self.set_viewer_pick(None);
                 if self.viewer_docked.get() {
                     self.show_docked(docking::dock_after_closing(self.docked_shown.get(), DockedDoc::Viewer));
                 }
@@ -3030,6 +3117,7 @@ impl App {
             }
             ViewerEvent::UnhandledKey(key) => self.run_shortcut(key),
             ViewerEvent::StatusChanged => self.refresh_status_bar(),
+            ViewerEvent::Selected => self.finish_album_pick(),
         }
     }
 
@@ -3375,6 +3463,18 @@ impl App {
     fn album_menu_add_area(&self) {
         if let Some(album) = self.current_album() {
             album.toggle_add_area();
+        }
+    }
+
+    fn album_menu_design_mode(&self) {
+        if let Some(album) = self.current_album() {
+            album.toggle_mode();
+        }
+    }
+
+    fn image_menu_select(&self) {
+        if let Some(viewer) = self.current_viewer() {
+            viewer.select();
         }
     }
 
