@@ -456,21 +456,21 @@ pub fn parse_border_width(text: &str, size: (f64, f64)) -> Result<f64, ()> {
 }
 
 /// Area `g`'s border, `width` mm wide inside its edge and following its corners rounded by
-/// `radius`: the outer outline and, unless the border fills the whole area, the inner one (the
-/// area inset by `width` on every side, its corners rounded by what is left of `radius`).
+/// `radii`: the outer outline and, unless the border fills the whole area, the inner one (the
+/// area inset by `width` on every side, each corner rounded by what is left of its radius).
 /// `None` when there is no border.
-pub fn border_rings(g: &Geom, radius: f64, width: f64) -> Option<(Vec<Point>, Option<Vec<Point>>)> {
+pub fn border_rings(g: &Geom, radii: Radii, width: f64) -> Option<(Vec<Point>, Option<Vec<Point>>)> {
     if !(width >= 0.01) {
         return None;
     }
-    let radius = radius.min(max_corner_radius(g.size));
-    let outer = rounded_outline(g, radius);
+    let radii = radii.map(|r| r.min(max_corner_radius(g.size)));
+    let outer = rounded_outline(g, radii);
     let inner_size = (g.size.0 - 2.0 * width, g.size.1 - 2.0 * width);
     if inner_size.0 < 0.01 || inner_size.1 < 0.01 {
         return Some((outer, None));
     }
     let inner = Geom { size: inner_size, ..*g };
-    Some((outer, Some(rounded_outline(&inner, (radius - width).max(0.0)))))
+    Some((outer, Some(rounded_outline(&inner, radii.map(|r| (r - width).max(0.0))))))
 }
 
 /// A 0xRRGGBB colour as a Win32 COLORREF (0x00BBGGRR).
@@ -486,25 +486,55 @@ pub fn colorref_to_rgb(colorref: u32) -> u32 {
 /// Segments per rounded corner in `rounded_outline`.
 const CORNER_SEGMENTS: usize = 8;
 
-/// Area `g`'s outline in design mm with its corners rounded by `radius` (capped at
-/// `max_corner_radius`), turned with the area: clockwise from the top-left corner, each corner
-/// a quarter circle. A radius of (nearly) 0 gives just `g.corners()`.
-pub fn rounded_outline(g: &Geom, radius: f64) -> Vec<Point> {
-    let r = radius.min(max_corner_radius(g.size));
-    if r < 0.01 {
-        return g.corners().to_vec();
-    }
+/// Each corner's radius in mm, in `Geom::corners()` order: top-left, top-right, bottom-right,
+/// bottom-left.
+pub type Radii = [f64; 4];
+
+/// How close (mm) a corner must be to another area to count as touching it: snapping puts
+/// edges exactly together, so this only absorbs rounding.
+pub const TOUCH_MM: f64 = 0.05;
+
+/// Whether point `p` lies on area `other`'s edge (within `TOUCH_MM` either side) — not well
+/// inside it.
+pub fn touches(other: &Geom, p: Point) -> bool {
+    let grown = Geom { size: (other.size.0 + 2.0 * TOUCH_MM, other.size.1 + 2.0 * TOUCH_MM), ..*other };
+    let shrunk = Geom { size: ((other.size.0 - 2.0 * TOUCH_MM).max(0.0), (other.size.1 - 2.0 * TOUCH_MM).max(0.0)), ..*other };
+    grown.contains_point(p) && !shrunk.contains_point(p)
+}
+
+/// Area `g`'s corner radii: `radius` on every corner, except a corner on the edge of one of
+/// `others` (the design's other areas) beside it — sharing an edge, or the corner lying on the
+/// other's edge — stays square, so areas put together form one block with rounded outer
+/// corners. An area on top of another (one's centre inside the other, e.g. a photo on a
+/// full-page background) is not beside it, and corners well inside another area still round.
+pub fn corner_radii(g: &Geom, radius: f64, others: &[Geom]) -> Radii {
+    let beside: Vec<&Geom> = others.iter().filter(|o| !o.contains_point(g.center) && !g.contains_point(o.center)).collect();
+    g.corners().map(|corner| if beside.iter().any(|o| touches(o, corner)) { 0.0 } else { radius })
+}
+
+/// Area `g`'s outline in design mm with each corner rounded by its radius in `radii` (capped
+/// at `max_corner_radius`), turned with the area: clockwise from the top-left corner, each
+/// rounded corner a quarter circle and a square one (radius nearly 0) just its corner point.
+/// All radii 0 gives just `g.corners()`.
+pub fn rounded_outline(g: &Geom, radii: Radii) -> Vec<Point> {
     let (hw, hh) = (g.size.0 / 2.0, g.size.1 / 2.0);
-    // Each corner's arc centre (in the area's own frame) and the angle its arc starts at,
-    // going clockwise on screen (y down): top-left, top-right, bottom-right, bottom-left.
-    let corners = [((-hw + r, -hh + r), 180.0f64), ((hw - r, -hh + r), 270.0), ((hw - r, hh - r), 0.0), ((-hw + r, hh - r), 90.0)];
+    let max = max_corner_radius(g.size);
+    // Each corner (in the area's own frame), which way its arc centre lies from it, and the
+    // angle its arc starts at, going clockwise on screen (y down).
+    let corners = [((-hw, -hh), (1.0, 1.0), 180.0f64), ((hw, -hh), (-1.0, 1.0), 270.0), ((hw, hh), (-1.0, -1.0), 0.0), ((-hw, hh), (1.0, -1.0), 90.0)];
     let (sin, cos) = g.rotation_deg.to_radians().sin_cos();
+    let turn = |(x, y): Point| (g.center.0 + x * cos - y * sin, g.center.1 + x * sin + y * cos);
     let mut points = Vec::with_capacity(4 * (CORNER_SEGMENTS + 1));
-    for ((cx, cy), start) in corners {
+    for (((x, y), (sx, sy), start), r) in corners.into_iter().zip(radii) {
+        let r = r.min(max);
+        if !(r >= 0.01) {
+            points.push(turn((x, y)));
+            continue;
+        }
+        let (cx, cy) = (x + sx * r, y + sy * r);
         for i in 0..=CORNER_SEGMENTS {
             let a = (start + 90.0 * i as f64 / CORNER_SEGMENTS as f64).to_radians();
-            let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
-            points.push((g.center.0 + x * cos - y * sin, g.center.1 + x * sin + y * cos));
+            points.push(turn((cx + r * a.cos(), cy + r * a.sin())));
         }
     }
     points
@@ -1586,13 +1616,13 @@ mod tests {
     #[test]
     fn no_width_means_no_border() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
-        assert!(border_rings(&g, 0.0, 0.0).is_none());
+        assert!(border_rings(&g, [0.0; 4], 0.0).is_none());
     }
 
     #[test]
     fn a_border_lies_inside_the_area_edge() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
-        let (outer, inner) = border_rings(&g, 0.0, 2.0).unwrap();
+        let (outer, inner) = border_rings(&g, [0.0; 4], 2.0).unwrap();
         assert_eq!(outer, g.corners().to_vec());
         assert_eq!(inner.unwrap(), Geom { size: (36.0, 16.0), ..g }.corners().to_vec());
     }
@@ -1600,20 +1630,20 @@ mod tests {
     #[test]
     fn a_borders_inner_corners_are_rounded_by_what_is_left_of_the_radius() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
-        let (outer, inner) = border_rings(&g, 5.0, 2.0).unwrap();
-        assert_eq!(outer, rounded_outline(&g, 5.0));
-        assert_eq!(inner.unwrap(), rounded_outline(&Geom { size: (36.0, 16.0), ..g }, 3.0));
+        let (outer, inner) = border_rings(&g, [5.0; 4], 2.0).unwrap();
+        assert_eq!(outer, rounded_outline(&g, [5.0; 4]));
+        assert_eq!(inner.unwrap(), rounded_outline(&Geom { size: (36.0, 16.0), ..g }, [3.0; 4]));
         // A border wider than the radius leaves square inner corners.
-        let (_, inner) = border_rings(&g, 2.0, 3.0).unwrap();
+        let (_, inner) = border_rings(&g, [2.0; 4], 3.0).unwrap();
         assert_eq!(inner.unwrap(), Geom { size: (34.0, 14.0), ..g }.corners().to_vec());
     }
 
     #[test]
     fn a_border_turns_with_its_area_and_can_fill_it() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 30.0 };
-        let (_, inner) = border_rings(&g, 0.0, 2.0).unwrap();
+        let (_, inner) = border_rings(&g, [0.0; 4], 2.0).unwrap();
         assert_eq!(inner.unwrap(), Geom { size: (36.0, 16.0), ..g }.corners().to_vec());
-        let (_, inner) = border_rings(&g, 0.0, 10.0).unwrap();
+        let (_, inner) = border_rings(&g, [0.0; 4], 10.0).unwrap();
         assert!(inner.is_none());
     }
 
@@ -1632,16 +1662,95 @@ mod tests {
         assert!((turned.border_width_mm - 3.0 * 210.0 / 297.0).abs() < 1e-9);
     }
 
+    fn rect(center: Point, size: (f64, f64), rotation_deg: f64) -> Geom {
+        Geom { center, size, rotation_deg }
+    }
+
+    #[test]
+    fn a_free_area_rounds_every_corner() {
+        let g = rect((50.0, 50.0), (40.0, 20.0), 0.0);
+        assert_eq!(corner_radii(&g, 5.0, &[]), [5.0; 4]);
+        // 1 mm away from its neighbour is not touching.
+        assert_eq!(corner_radii(&g, 5.0, &[rect((91.0, 50.0), (40.0, 20.0), 0.0)]), [5.0; 4]);
+    }
+
+    #[test]
+    fn areas_side_by_side_keep_their_shared_corners_square() {
+        let left = rect((50.0, 50.0), (40.0, 20.0), 0.0);
+        let right = rect((90.0, 50.0), (40.0, 20.0), 0.0);
+        assert_eq!(corner_radii(&left, 5.0, &[right]), [5.0, 0.0, 0.0, 5.0]);
+        assert_eq!(corner_radii(&right, 5.0, &[left]), [0.0, 5.0, 5.0, 0.0]);
+    }
+
+    #[test]
+    fn a_corner_on_another_areas_edge_stays_square() {
+        // A small area whose top-left corner sits on the middle of a wide area's bottom edge.
+        let wide = rect((50.0, 50.0), (60.0, 20.0), 0.0);
+        let below = rect((60.0, 70.0), (20.0, 20.0), 0.0);
+        assert_eq!(corner_radii(&below, 4.0, &[wide]), [0.0, 0.0, 4.0, 4.0]);
+        // The wide area's corners are nowhere near the small one: all round.
+        assert_eq!(corner_radii(&wide, 4.0, &[below]), [4.0; 4]);
+    }
+
+    #[test]
+    fn an_area_on_top_of_a_larger_one_keeps_its_rounded_corners() {
+        // A full-page background with a photo area placed inside it.
+        let background = rect((105.0, 148.5), (210.0, 297.0), 0.0);
+        let inside = rect((80.0, 100.0), (60.0, 40.0), 0.0);
+        assert_eq!(corner_radii(&inside, 5.0, &[background]), [5.0; 4]);
+        assert_eq!(corner_radii(&background, 5.0, &[inside]), [5.0; 4]);
+        // Inside it but flush with its left edge: still on top of it, not beside it.
+        let flush = rect((30.0, 100.0), (60.0, 40.0), 0.0);
+        assert_eq!(corner_radii(&flush, 5.0, &[background]), [5.0; 4]);
+    }
+
+    #[test]
+    fn overlapping_neighbours_round_corners_that_are_not_on_an_edge() {
+        // The right area overlaps the left by 5 mm and sits 5 mm lower: the left's bottom-right
+        // corner is well inside it, not on its edge.
+        let left = rect((50.0, 50.0), (40.0, 20.0), 0.0);
+        let right = rect((85.0, 55.0), (40.0, 20.0), 0.0);
+        assert_eq!(corner_radii(&left, 5.0, &[right])[2], 5.0);
+    }
+
+    #[test]
+    fn touching_allows_only_a_tiny_gap() {
+        let left = rect((50.0, 50.0), (40.0, 20.0), 0.0);
+        assert_eq!(corner_radii(&left, 5.0, &[rect((90.04, 50.0), (40.0, 20.0), 0.0)])[1], 0.0);
+        assert_eq!(corner_radii(&left, 5.0, &[rect((90.1, 50.0), (40.0, 20.0), 0.0)])[1], 5.0);
+    }
+
+    #[test]
+    fn turned_areas_sharing_an_edge_keep_those_corners_square() {
+        // Two 40x20 areas side by side, the pair turned 30 degrees about the first's centre.
+        let (sin, cos) = 30f64.to_radians().sin_cos();
+        let left = rect((50.0, 50.0), (40.0, 20.0), 30.0);
+        let right = rect((50.0 + 40.0 * cos, 50.0 + 40.0 * sin), (40.0, 20.0), 30.0);
+        assert_eq!(corner_radii(&left, 5.0, &[right]), [5.0, 0.0, 0.0, 5.0]);
+    }
+
+    #[test]
+    fn a_square_corner_in_a_rounded_outline_is_just_its_point() {
+        let g = rect((50.0, 50.0), (40.0, 20.0), 0.0);
+        let outline = rounded_outline(&g, [5.0, 0.0, 0.0, 5.0]);
+        assert_eq!(outline.len(), 2 * (CORNER_SEGMENTS + 1) + 2);
+        assert!(outline.contains(&(70.0, 40.0)) && outline.contains(&(70.0, 60.0)));
+        assert!(!outline.iter().any(|p| close(*p, (30.0, 40.0))));
+        // The border's inner ring keeps the square corners square.
+        let (_, inner) = border_rings(&g, [5.0, 0.0, 0.0, 5.0], 2.0).unwrap();
+        assert!(inner.unwrap().iter().any(|p| close(*p, (68.0, 42.0))));
+    }
+
     #[test]
     fn square_corners_are_just_the_corners() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 30.0 };
-        assert_eq!(rounded_outline(&g, 0.0), g.corners().to_vec());
+        assert_eq!(rounded_outline(&g, [0.0; 4]), g.corners().to_vec());
     }
 
     #[test]
     fn a_rounded_outline_stays_inside_the_area_and_touches_its_edges() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
-        let outline = rounded_outline(&g, 5.0);
+        let outline = rounded_outline(&g, [5.0; 4]);
         assert_eq!(outline.len(), 4 * (CORNER_SEGMENTS + 1));
         assert!(outline.iter().all(|p| (30.0 - 1e-9..=70.0 + 1e-9).contains(&p.0) && (40.0 - 1e-9..=60.0 + 1e-9).contains(&p.1)));
         // The corner itself is cut off: no point at (30, 40).
@@ -1655,9 +1764,9 @@ mod tests {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 90.0 };
         // Every point lies inside the turned area.
         let inside = Geom { size: (40.0 + 1e-6, 20.0 + 1e-6), ..g };
-        assert!(rounded_outline(&g, 6.0).iter().all(|p| inside.contains_point(*p)));
+        assert!(rounded_outline(&g, [6.0; 4]).iter().all(|p| inside.contains_point(*p)));
         // An oversized radius is capped at half the short side.
-        assert_eq!(rounded_outline(&g, 100.0), rounded_outline(&g, 10.0));
+        assert_eq!(rounded_outline(&g, [100.0; 4]), rounded_outline(&g, [10.0; 4]));
     }
 
     #[test]

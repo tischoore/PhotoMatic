@@ -2018,6 +2018,15 @@ impl AlbumView {
         };
         let font = unsafe { winapi::um::wingdi::GetStockObject(winapi::um::wingdi::DEFAULT_GUI_FONT as i32) };
         let areas = self.areas.borrow();
+        // Every area's geometry as drawn (a moving or turning one where it is now), for
+        // squaring the corners where areas touch.
+        let geoms: Vec<(i64, Geom)> = areas
+            .iter()
+            .map(|a| match live {
+                Some((id, current)) if id == a.id => (a.id, current),
+                _ => (a.id, album_designs::geom(a)),
+            })
+            .collect();
         for area in album_designs::paint_order(&areas) {
             unsafe {
                 winapi::um::wingdi::SelectObject(dc, font);
@@ -2028,21 +2037,22 @@ impl AlbumView {
                 Some((id, current)) if id == area.id => (current, true),
                 _ => (album_designs::geom(area), false),
             };
+            let radii = design_radii(&geoms, area, &g);
             if let Some(photo) = fill_page.and_then(|page| album_designs::photo_for(&self.photos.borrow(), page, area.id).cloned()) {
-                self.draw_photo(dc, &photo, &g, area.corner_radius_mm, origin, layout.scale);
+                self.draw_photo(dc, &photo, &g, radii, origin, layout.scale);
             }
             // The border goes over the photo, under the green outline.
-            fill_border(dc, &g, area, &to_px);
+            fill_border(dc, &g, area, radii, &to_px);
             let picking = self.pending_pick.get().map(|(id, _)| id) == Some(area.id);
             let width = if editing || picking || self.popup_area.get() == Some(area.id) { 2 } else { 1 };
-            let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&g, area.corner_radius_mm).into_iter().map(to_px).collect();
+            let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&g, radii).into_iter().map(to_px).collect();
             with_pen_style(dc, AREA_COLOR, width, PS_SOLID as i32, || polygon(dc, &outline));
             let (cx, cy) = to_px(g.center);
             let (x0, y0) = to_px(g.corners()[0]);
             let dist = (((cx - x0).pow(2) + (cy - y0).pow(2)) as f64).sqrt().max(1.0);
             // The letter sits inside the top-left corner, further in when the corner is rounded
             // or there is a border.
-            let radius_px = area.corner_radius_mm.min(album_designs::max_corner_radius(g.size)) * layout.scale;
+            let radius_px = radii[0].min(album_designs::max_corner_radius(g.size)) * layout.scale;
             let border_px = area.border_width_mm.min(album_designs::max_corner_radius(g.size)) * layout.scale;
             let t = ((14.0 + radius_px * 0.45 + border_px * std::f64::consts::SQRT_2) / dist).min(0.5);
             let label = album_designs::order_letter(area.letter_order);
@@ -2350,7 +2360,7 @@ impl AlbumView {
 
     /// Draws photo `key` into area `g` (cropped to fill it, turned with it); a photo that can't
     /// be decoded (e.g. RAW) shows as a grey hatch with its file name instead.
-    fn draw_photo(&self, dc: HDC, photo: &AreaPhotoRecord, g: &Geom, radius_mm: f64, origin: album_designs::Point, scale: f64) {
+    fn draw_photo(&self, dc: HDC, photo: &AreaPhotoRecord, g: &Geom, radii: album_designs::Radii, origin: album_designs::Point, scale: f64) {
         let key = photo.image_key.as_str();
         use winapi::um::wingdi::{CreateCompatibleDC, DeleteDC, GetObjectW, PlgBlt, SelectObject, SetBrushOrgEx, SetStretchBltMode, BITMAP, HALFTONE};
         let to_px = |p: album_designs::Point| {
@@ -2366,7 +2376,7 @@ impl AlbumView {
                 let (sx, sy, sw, sh) = album_designs::crop_rect(image, g.size, album_designs::photo_crop(photo));
                 let points = album_designs::placed_corners(g).map(to_px);
                 // Clipped to the area's (possibly rounded) outline.
-                let outline: Vec<winapi::shared::windef::POINT> = album_designs::rounded_outline(g, radius_mm).into_iter().map(to_px).collect();
+                let outline: Vec<winapi::shared::windef::POINT> = album_designs::rounded_outline(g, radii).into_iter().map(to_px).collect();
                 let region = winapi::um::wingdi::CreatePolygonRgn(outline.as_ptr(), outline.len() as i32, winapi::um::wingdi::WINDING as i32);
                 winapi::um::wingdi::SelectClipRgn(dc, region);
                 let src = CreateCompatibleDC(dc);
@@ -2380,7 +2390,7 @@ impl AlbumView {
                 winapi::um::wingdi::DeleteObject(region as _);
             },
             None => {
-                let outline: Vec<winapi::shared::windef::POINT> = album_designs::rounded_outline(g, radius_mm).into_iter().map(to_px).collect();
+                let outline: Vec<winapi::shared::windef::POINT> = album_designs::rounded_outline(g, radii).into_iter().map(to_px).collect();
                 fill_polygon_hatched(dc, &outline);
                 let name = self.photo_images.borrow().get(key).map(|r| file_name(&r.path)).unwrap_or_else(|| key.to_string());
                 let c = to_px(g.center);
@@ -2390,11 +2400,18 @@ impl AlbumView {
     }
 }
 
+/// `area`'s corner radii as drawn at geometry `g`: its radius, except where a corner touches
+/// another area of `geoms` (the design's areas as drawn), which stays square.
+fn design_radii(geoms: &[(i64, Geom)], area: &DesignAreaRecord, g: &Geom) -> album_designs::Radii {
+    let others: Vec<Geom> = geoms.iter().filter(|(id, _)| *id != area.id).map(|(_, g)| *g).collect();
+    album_designs::corner_radii(g, area.corner_radius_mm, &others)
+}
+
 /// Fills `area`'s border (if it has one) in its colour, inside geometry `g`'s edge and following
-/// its rounded corners; `to_px` maps design mm to `dc`'s pixels.
-fn fill_border(dc: HDC, g: &Geom, area: &DesignAreaRecord, to_px: &dyn Fn(album_designs::Point) -> (i32, i32)) {
+/// its corners rounded by `radii`; `to_px` maps design mm to `dc`'s pixels.
+fn fill_border(dc: HDC, g: &Geom, area: &DesignAreaRecord, radii: album_designs::Radii, to_px: &dyn Fn(album_designs::Point) -> (i32, i32)) {
     use winapi::um::wingdi::{CombineRgn, CreatePolygonRgn, CreateSolidBrush, DeleteObject, FillRgn, RGN_DIFF, WINDING};
-    let Some((outer, inner)) = album_designs::border_rings(g, area.corner_radius_mm, area.border_width_mm) else { return };
+    let Some((outer, inner)) = album_designs::border_rings(g, radii, area.border_width_mm) else { return };
     let points = |ring: Vec<album_designs::Point>| -> Vec<winapi::shared::windef::POINT> {
         ring.into_iter()
             .map(|p| {
@@ -2548,12 +2565,14 @@ fn render_thumbnail(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas
                 let (x, y) = album_designs::mm_to_px(origin, scale, p);
                 (x.round() as i32, y.round() as i32)
             };
+            let geoms: Vec<(i64, Geom)> = areas.iter().map(|a| (a.id, album_designs::geom(a))).collect();
+            let radii = |area: &DesignAreaRecord| design_radii(&geoms, area, &album_designs::geom(area));
             for area in album_designs::paint_order(areas) {
-                fill_border(mem, &album_designs::geom(area), area, &to_px);
+                fill_border(mem, &album_designs::geom(area), area, radii(area), &to_px);
             }
             with_pen_style(mem, AREA_COLOR, 1, PS_SOLID as i32, || {
                 for area in album_designs::paint_order(areas) {
-                    let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&album_designs::geom(area), area.corner_radius_mm)
+                    let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&album_designs::geom(area), radii(area))
                         .into_iter()
                         .map(|p| {
                             let (x, y) = album_designs::mm_to_px(origin, scale, p);
