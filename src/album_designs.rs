@@ -356,6 +356,38 @@ pub fn swap_letter(areas: &[DesignAreaRecord], id: i64, letter: i64) -> Vec<Desi
     changed
 }
 
+/// Gives area `id` layer `layer`. When another area already has that layer, every other area
+/// on that layer or above is pushed up one, so `id` ends up just behind the area it collided
+/// with. If a push would go past `MAX_LAYER`, the areas on that layer and below move down one
+/// instead and `id` takes the layer below (still just behind its collider); only a design with
+/// every layer in use falls back to clamping. Returns the changed areas (none if `id` already
+/// has the layer or isn't in `areas`).
+pub fn set_layer(areas: &[DesignAreaRecord], id: i64, layer: i64) -> Vec<DesignAreaRecord> {
+    let layer = layer.clamp(1, MAX_LAYER);
+    let Some(area) = areas.iter().find(|a| a.id == id) else { return Vec::new() };
+    if area.layer == layer {
+        return Vec::new();
+    }
+    let others: Vec<&DesignAreaRecord> = areas.iter().filter(|a| a.id != id).collect();
+    if !others.iter().any(|a| a.layer == layer) {
+        return vec![DesignAreaRecord { layer, ..area.clone() }];
+    }
+    let top = others.iter().map(|a| a.layer).max().unwrap_or(layer);
+    let bottom = others.iter().map(|a| a.layer).min().unwrap_or(layer);
+    let (own, shift): (i64, Box<dyn Fn(i64) -> Option<i64>>) = if top < MAX_LAYER || bottom <= 1 {
+        (layer, Box::new(move |l| (l >= layer).then(|| (l + 1).min(MAX_LAYER))))
+    } else {
+        (layer - 1, Box::new(move |l| (l < layer).then(|| (l - 1).max(1))))
+    };
+    let mut changed = vec![DesignAreaRecord { layer: own, ..area.clone() }];
+    for other in others {
+        if let Some(moved) = shift(other.layer).filter(|m| *m != other.layer) {
+            changed.push(DesignAreaRecord { layer: moved, ..other.clone() });
+        }
+    }
+    changed
+}
+
 /// Re-letters the areas A, B, C… in their current order, closing gaps (after a delete).
 /// Returns the changed areas.
 pub fn renumber_letters(areas: &[DesignAreaRecord]) -> Vec<DesignAreaRecord> {
@@ -874,6 +906,45 @@ mod tests {
         let changed = swap_letter(&areas, 3, 0);
         assert_eq!(changed.iter().map(|a| (a.id, a.letter_order)).collect::<Vec<_>>(), vec![(3, 0), (1, 2)]);
         assert!(swap_letter(&areas, 2, 1).is_empty());
+    }
+
+    fn layers(changed: &[DesignAreaRecord]) -> Vec<(i64, i64)> {
+        changed.iter().map(|a| (a.id, a.layer)).collect()
+    }
+
+    #[test]
+    fn a_free_layer_is_simply_taken() {
+        let areas = vec![area(1, (0.0, 0.0), (1.0, 1.0), 1, 0), area(2, (0.0, 0.0), (1.0, 1.0), 5, 1)];
+        assert_eq!(layers(&set_layer(&areas, 1, 3)), vec![(1, 3)]);
+        assert!(set_layer(&areas, 2, 5).is_empty());
+    }
+
+    #[test]
+    fn a_colliding_layer_pushes_that_layer_and_those_above_up_one() {
+        let areas = vec![
+            area(1, (0.0, 0.0), (1.0, 1.0), 1, 0),
+            area(2, (0.0, 0.0), (1.0, 1.0), 2, 1),
+            area(3, (0.0, 0.0), (1.0, 1.0), 3, 2),
+            area(4, (0.0, 0.0), (1.0, 1.0), 4, 3),
+        ];
+        // Area 4 to layer 2: areas 2 and 3 move up, so 4 sits just behind 2.
+        assert_eq!(layers(&set_layer(&areas, 4, 2)), vec![(4, 2), (2, 3), (3, 4)]);
+        // Area 1 to layer 3: only 3 and 4 move.
+        assert_eq!(layers(&set_layer(&areas, 1, 3)), vec![(1, 3), (3, 4), (4, 5)]);
+    }
+
+    #[test]
+    fn a_collision_at_the_top_layer_pushes_the_others_down_instead() {
+        let areas = vec![area(1, (0.0, 0.0), (1.0, 1.0), 98, 0), area(2, (0.0, 0.0), (1.0, 1.0), 100, 1), area(3, (0.0, 0.0), (1.0, 1.0), 50, 2)];
+        let changed = set_layer(&areas, 3, 100);
+        assert_eq!(layers(&changed), vec![(3, 99), (1, 97)]);
+        // Area 3 still paints just behind area 2.
+        let mut after = areas.clone();
+        for c in &changed {
+            *after.iter_mut().find(|a| a.id == c.id).unwrap() = c.clone();
+        }
+        let order: Vec<i64> = paint_order(&after).iter().map(|a| a.id).collect();
+        assert_eq!(order, vec![1, 3, 2]);
     }
 
     #[test]

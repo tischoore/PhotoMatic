@@ -925,7 +925,10 @@ impl AlbumView {
         }
         let Some(area) = self.areas.borrow().iter().find(|a| a.id == id).cloned() else { return };
         match album_designs::parse_layer(&self.popup_layer_input.text()) {
-            Ok(layer) if layer != area.layer => self.change_designs(|db, _| db.update_area(&DesignAreaRecord { layer, ..area.clone() })),
+            Ok(layer) if layer != area.layer => {
+                let changed = album_designs::set_layer(&self.areas.borrow(), id, layer);
+                self.change_designs(|db, _| db.update_areas(&changed));
+            }
             _ => self.fill_popup(id),
         }
     }
