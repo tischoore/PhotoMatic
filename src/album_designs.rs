@@ -498,27 +498,32 @@ pub fn format_mm(mm: f64) -> String {
 }
 
 /// Parses the popup's Border width box: a number of mm, 0 or more (`.` or `,` as the decimal
-/// separator), capped at half the area's shorter side, where the border fills the whole area.
+/// separator), capped at half the area's shorter side (the border is centred on the edge, so at
+/// that width its inside half reaches a quarter of the way across).
 pub fn parse_border_width(text: &str, size: (f64, f64)) -> Result<f64, ()> {
     parse_corner_radius(text, size)
 }
 
-/// Area `g`'s border, `width` mm wide inside its edge and following its corners rounded by
-/// `radii`: the outer outline and, unless the border fills the whole area, the inner one (the
-/// area inset by `width` on every side, each corner rounded by what is left of its radius).
-/// `None` when there is no border.
+/// Area `g`'s border, `width` mm wide and centred on its edge (half inside, half outside), following
+/// its corners rounded by `radii`: the outer outline (the area grown by `width / 2` on every side,
+/// each rounded corner's radius grown with it, a square corner staying square) and, unless the
+/// border fills the whole area, the inner one (the area inset by `width / 2`, each corner rounded
+/// by what is left of its radius). Two areas touching along an edge with the same border thus
+/// paint the same band there: one line of `width`, not two. `None` when there is no border.
 pub fn border_rings(g: &Geom, radii: Radii, width: f64) -> Option<(Vec<Point>, Option<Vec<Point>>)> {
     if !(width >= 0.01) {
         return None;
     }
+    let half = width / 2.0;
     let radii = radii.map(|r| r.min(max_corner_radius(g.size)));
-    let outer = rounded_outline(g, radii);
-    let inner_size = (g.size.0 - 2.0 * width, g.size.1 - 2.0 * width);
+    let grown = Geom { size: (g.size.0 + width, g.size.1 + width), ..*g };
+    let outer = rounded_outline(&grown, radii.map(|r| if r >= 0.01 { r + half } else { 0.0 }));
+    let inner_size = (g.size.0 - width, g.size.1 - width);
     if inner_size.0 < 0.01 || inner_size.1 < 0.01 {
         return Some((outer, None));
     }
     let inner = Geom { size: inner_size, ..*g };
-    Some((outer, Some(rounded_outline(&inner, radii.map(|r| (r - width).max(0.0))))))
+    Some((outer, Some(rounded_outline(&inner, radii.map(|r| (r - half).max(0.0))))))
 }
 
 /// A 0xRRGGBB colour as a Win32 COLORREF (0x00BBGGRR).
@@ -1679,31 +1684,45 @@ mod tests {
     }
 
     #[test]
-    fn a_border_lies_inside_the_area_edge() {
+    fn a_border_is_centred_on_the_area_edge() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
         let (outer, inner) = border_rings(&g, [0.0; 4], 2.0).unwrap();
-        assert_eq!(outer, g.corners().to_vec());
-        assert_eq!(inner.unwrap(), Geom { size: (36.0, 16.0), ..g }.corners().to_vec());
+        assert_eq!(outer, Geom { size: (42.0, 22.0), ..g }.corners().to_vec());
+        assert_eq!(inner.unwrap(), Geom { size: (38.0, 18.0), ..g }.corners().to_vec());
     }
 
     #[test]
-    fn a_borders_inner_corners_are_rounded_by_what_is_left_of_the_radius() {
+    fn a_borders_corners_are_rounded_about_the_areas_corner() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
         let (outer, inner) = border_rings(&g, [5.0; 4], 2.0).unwrap();
-        assert_eq!(outer, rounded_outline(&g, [5.0; 4]));
-        assert_eq!(inner.unwrap(), rounded_outline(&Geom { size: (36.0, 16.0), ..g }, [3.0; 4]));
-        // A border wider than the radius leaves square inner corners.
-        let (_, inner) = border_rings(&g, [2.0; 4], 3.0).unwrap();
-        assert_eq!(inner.unwrap(), Geom { size: (34.0, 14.0), ..g }.corners().to_vec());
+        assert_eq!(outer, rounded_outline(&Geom { size: (42.0, 22.0), ..g }, [6.0; 4]));
+        assert_eq!(inner.unwrap(), rounded_outline(&Geom { size: (38.0, 18.0), ..g }, [4.0; 4]));
+        // A border wider than twice the radius leaves square inner corners.
+        let (_, inner) = border_rings(&g, [1.0; 4], 3.0).unwrap();
+        assert_eq!(inner.unwrap(), Geom { size: (37.0, 17.0), ..g }.corners().to_vec());
     }
 
     #[test]
     fn a_border_turns_with_its_area_and_can_fill_it() {
         let g = Geom { center: (50.0, 50.0), size: (40.0, 20.0), rotation_deg: 30.0 };
         let (_, inner) = border_rings(&g, [0.0; 4], 2.0).unwrap();
-        assert_eq!(inner.unwrap(), Geom { size: (36.0, 16.0), ..g }.corners().to_vec());
-        let (_, inner) = border_rings(&g, [0.0; 4], 10.0).unwrap();
+        assert_eq!(inner.unwrap(), Geom { size: (38.0, 18.0), ..g }.corners().to_vec());
+        let (_, inner) = border_rings(&g, [0.0; 4], 20.0).unwrap();
         assert!(inner.is_none());
+    }
+
+    #[test]
+    fn touching_areas_with_the_same_border_share_one_line() {
+        // Two areas side by side, meeting at x = 50.
+        let left = Geom { center: (30.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
+        let right = Geom { center: (70.0, 50.0), size: (40.0, 20.0), rotation_deg: 0.0 };
+        let (left_outer, left_inner) = border_rings(&left, [0.0; 4], 2.0).unwrap();
+        let (right_outer, right_inner) = border_rings(&right, [0.0; 4], 2.0).unwrap();
+        let max_x = |ring: &[Point]| ring.iter().map(|p| p.0).fold(f64::MIN, f64::max);
+        let min_x = |ring: &[Point]| ring.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+        // Left's band on the shared edge spans 49..51, and so does right's.
+        assert_eq!((max_x(&left_inner.unwrap()), max_x(&left_outer)), (49.0, 51.0));
+        assert_eq!((min_x(&right_outer), min_x(&right_inner.unwrap())), (49.0, 51.0));
     }
 
     #[test]
@@ -1833,9 +1852,10 @@ mod tests {
         assert_eq!(outline.len(), 2 * (CORNER_SEGMENTS + 1) + 2);
         assert!(outline.contains(&(70.0, 40.0)) && outline.contains(&(70.0, 60.0)));
         assert!(!outline.iter().any(|p| close(*p, (30.0, 40.0))));
-        // The border's inner ring keeps the square corners square.
-        let (_, inner) = border_rings(&g, [5.0, 0.0, 0.0, 5.0], 2.0).unwrap();
-        assert!(inner.unwrap().iter().any(|p| close(*p, (68.0, 42.0))));
+        // The border's rings keep the square corners square.
+        let (outer, inner) = border_rings(&g, [5.0, 0.0, 0.0, 5.0], 2.0).unwrap();
+        assert!(inner.unwrap().iter().any(|p| close(*p, (69.0, 41.0))));
+        assert!(outer.iter().any(|p| close(*p, (71.0, 39.0))) && outer.iter().any(|p| close(*p, (71.0, 61.0))));
     }
 
     #[test]

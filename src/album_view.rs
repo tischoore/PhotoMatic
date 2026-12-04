@@ -17,6 +17,9 @@ use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 use nwg::NativeUi;
 use winapi::shared::windef::{HDC, HWND};
 
+use crate::album_export;
+use crate::album_export_modal;
+use crate::album_export_progress_modal;
 use crate::album_designs::{self, AlbumMode, CanvasLayer, Context, DesignForward, DesignKind, Effect, Geom, Tool};
 use crate::album_layout::{self, CanvasLayout, Forward, Orientation, PxRect, Spread, TickKind};
 use crate::album_shortcuts::{self, AlbumAction};
@@ -64,6 +67,8 @@ const TEXT_GUIDE_COLOR: (u8, u8, u8) = (128, 128, 128);
 /// Posted to an in-place edit box when it has lost focus, with the edited text area's id: the
 /// edit ends then, once the focus change has settled (see `bind_text_edit`).
 const WM_END_TEXT_EDIT: u32 = winapi::um::winuser::WM_APP + 0x16;
+/// The text area menu's Export item (clear of `album_text::menu_id`'s ids).
+const EXPORT_MENU_ID: u32 = 0x300;
 /// Ruler tick lengths in pixels, by tick kind.
 const CM_TICK_PX: i32 = 10;
 const HALF_CM_TICK_PX: i32 = 7;
@@ -226,6 +231,11 @@ pub struct AlbumView {
     edit_font: Cell<usize>,
     /// Set while the Font or Color dialog is open over the text, so the edit stays open.
     text_dialog_open: Cell<bool>,
+
+    /// Export: the Export dialog's thread and the album as it was when the dialog opened, then
+    /// the export's own thread (with its progress window) — at most one export at a time.
+    export_dialog: RefCell<Option<(std::thread::JoinHandle<Option<album_export::AlbumExportOptions>>, album_export::AlbumSnapshot)>>,
+    export_run: RefCell<Option<std::thread::JoinHandle<album_export::AlbumExportOutcome>>>,
 
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
     header_font: nwg::Font,
@@ -440,6 +450,30 @@ pub struct AlbumView {
     #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_REMOVE_PHOTO)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::remove_context_photo])]
     area_menu_remove: nwg::MenuItem,
+
+    #[nwg_control(parent: area_menu)]
+    area_menu_sep: nwg::MenuSeparator,
+
+    #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_EXPORT)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::export_album])]
+    area_menu_export: nwg::MenuItem,
+
+    /// Album mode: right-clicking the canvas anywhere else.
+    #[nwg_control(parent: window, popup: true)]
+    canvas_menu: nwg::Menu,
+
+    #[nwg_control(parent: canvas_menu, text: ui_labels::ALBUM_EXPORT)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::export_album])]
+    canvas_menu_export: nwg::MenuItem,
+
+    /// Fired when the Export dialog closes, and when the export's progress window closes.
+    #[nwg_control]
+    #[nwg_events(OnNotice: [AlbumView::export_options_closed])]
+    export_options_notice: nwg::Notice,
+
+    #[nwg_control]
+    #[nwg_events(OnNotice: [AlbumView::export_finished])]
+    export_done_notice: nwg::Notice,
 
     // ---- The photo-area popup: a small tool window shown beside a clicked area ----
     #[nwg_control(
@@ -2185,22 +2219,36 @@ impl AlbumView {
                 _ => (a.id, album_designs::geom(a)),
             })
             .collect();
-        for area in album_designs::paint_order(&areas) {
+        // Each area as drawn: its geometry, whether it is the one being edited, and its radii.
+        let drawn: Vec<(&DesignAreaRecord, Geom, bool, album_designs::Radii)> = album_designs::paint_order(&areas)
+            .into_iter()
+            .map(|area| {
+                let (g, editing) = match live {
+                    Some((id, current)) if id == area.id => (current, true),
+                    _ => (album_designs::geom(area), false),
+                };
+                (area, g, editing, design_radii(&geoms, area, &g))
+            })
+            .collect();
+        // Photos first, then every border over them all (a border is centred on its area's
+        // edge, so its outside half lies over a touching neighbour's photo), then the green
+        // outlines and letters on top.
+        if let Some(page) = fill_page {
+            for (area, g, _, radii) in &drawn {
+                if let Some(photo) = album_designs::photo_for(&self.photos.borrow(), page, area.id).cloned() {
+                    self.draw_photo(dc, &photo, g, *radii, origin, layout.scale);
+                }
+            }
+        }
+        for (area, g, _, radii) in &drawn {
+            fill_border(dc, g, area, *radii, &to_px);
+        }
+        for (area, g, editing, radii) in drawn {
             unsafe {
                 winapi::um::wingdi::SelectObject(dc, font);
                 winapi::um::wingdi::SetBkMode(dc, winapi::um::wingdi::TRANSPARENT as i32);
                 winapi::um::wingdi::SetTextColor(dc, RGB(AREA_COLOR.0, AREA_COLOR.1, AREA_COLOR.2));
             }
-            let (g, editing) = match live {
-                Some((id, current)) if id == area.id => (current, true),
-                _ => (album_designs::geom(area), false),
-            };
-            let radii = design_radii(&geoms, area, &g);
-            if let Some(photo) = fill_page.and_then(|page| album_designs::photo_for(&self.photos.borrow(), page, area.id).cloned()) {
-                self.draw_photo(dc, &photo, &g, radii, origin, layout.scale);
-            }
-            // The border goes over the photo, under the green outline.
-            fill_border(dc, &g, area, radii, &to_px);
             let picking = self.pending_pick.get().map(|(id, _)| id) == Some(area.id);
             let width = if editing || picking || self.popup_area.get() == Some(area.id) { 2 } else { 1 };
             let outline: Vec<(i32, i32)> = album_designs::rounded_outline(&g, radii).into_iter().map(to_px).collect();
@@ -2209,9 +2257,9 @@ impl AlbumView {
             let (x0, y0) = to_px(g.corners()[0]);
             let dist = (((cx - x0).pow(2) + (cy - y0).pow(2)) as f64).sqrt().max(1.0);
             // The letter sits inside the top-left corner, further in when the corner is rounded
-            // or there is a border.
+            // or there is a border (only its inside half lies within the area).
             let radius_px = radii[0].min(album_designs::max_corner_radius(g.size)) * layout.scale;
-            let border_px = area.border_width_mm.min(album_designs::max_corner_radius(g.size)) * layout.scale;
+            let border_px = area.border_width_mm.min(album_designs::max_corner_radius(g.size)) / 2.0 * layout.scale;
             let t = ((14.0 + radius_px * 0.45 + border_px * std::f64::consts::SQRT_2) / dist).min(0.5);
             let label = album_designs::order_letter(area.letter_order);
             let at = (x0 as f64 + (cx - x0) as f64 * t, y0 as f64 + (cy - y0) as f64 * t);
@@ -2396,7 +2444,8 @@ impl AlbumView {
         self.refresh();
     }
 
-    /// Album mode: right-clicking a filled photo area offers Remove Photo.
+    /// Album mode: right-clicking a filled photo area offers Remove Photo, a text area its
+    /// formatting menu, and anywhere else on the canvas just Export; all three end with Export.
     fn canvas_context_menu(&self, x: i32, y: i32) {
         if self.mode.get() != AlbumMode::Album {
             return;
@@ -2408,13 +2457,14 @@ impl AlbumView {
             self.show_text_menu(id);
             return;
         }
-        let Some((id, here)) = self.area_at(x, y) else { return };
-        if album_designs::photo_for(&self.photos.borrow(), here.first_page, id).is_none() {
-            return;
-        }
-        self.area_context.set(Some(id));
         let (sx, sy) = nwg::GlobalCursor::position();
-        self.area_menu.popup(sx, sy);
+        match self.area_at(x, y) {
+            Some((id, here)) if album_designs::photo_for(&self.photos.borrow(), here.first_page, id).is_some() => {
+                self.area_context.set(Some(id));
+                self.area_menu.popup(sx, sy);
+            }
+            _ => self.canvas_menu.popup(sx, sy),
+        }
     }
 
     /// The canvas menu's Remove Photo: empties the area on this page/spread again.
@@ -2425,6 +2475,53 @@ impl AlbumView {
             nwg::simple_message("PhotoMatic", &format!("Failed to remove the photo: {err}"));
         }
         self.refresh();
+    }
+
+    // ---- Export ----
+
+    /// The canvas menus' Export...: opens the Export dialog for the album as it is now. One
+    /// export at a time — while one is open or running, this does nothing.
+    fn export_album(&self) {
+        if self.export_dialog.borrow().is_some() || self.export_run.borrow().is_some() {
+            return;
+        }
+        self.end_text_edit();
+        let Some(snapshot) = self.export_snapshot() else { return };
+        let suggested = album_export::default_output_path(&snapshot.source_dir, &snapshot.album.name);
+        let handle = album_export_modal::open(suggested, self.export_options_notice.sender());
+        *self.export_dialog.borrow_mut() = Some((handle, snapshot));
+    }
+
+    /// Everything the export needs, read fresh from the database (`album_export::load_snapshot`).
+    fn export_snapshot(&self) -> Option<album_export::AlbumSnapshot> {
+        let album = self.album.borrow().clone()?;
+        let loaded = self.open_db().and_then(|db| album_export::load_snapshot(&db, &album, &self.source_dir.borrow()));
+        match loaded {
+            Ok(snapshot) => Some(snapshot),
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to read the album: {err}"));
+                None
+            }
+        }
+    }
+
+    /// The Export dialog closed: Export starts the export (with its progress window); Cancel
+    /// does nothing.
+    fn export_options_closed(&self) {
+        let Some((handle, snapshot)) = self.export_dialog.borrow_mut().take() else { return };
+        let Ok(Some(options)) = handle.join() else { return };
+        let run = album_export_progress_modal::open(snapshot, options, self.export_done_notice.sender());
+        *self.export_run.borrow_mut() = Some(run);
+    }
+
+    /// The export ended: a clean export stays silent (as the collection export does); a
+    /// cancelled or failed one, or one that skipped pictures, says so.
+    fn export_finished(&self) {
+        let Some(handle) = self.export_run.borrow_mut().take() else { return };
+        let Ok(outcome) = handle.join() else { return };
+        if outcome.cancelled || outcome.failed || !outcome.errors.is_empty() {
+            nwg::simple_message("PhotoMatic", &album_export::summary_message(&outcome));
+        }
     }
 
     /// The photo placed in area `area` on the page/spread starting at `first_page`.
@@ -2575,7 +2672,7 @@ fn design_radii(geoms: &[(i64, Geom)], area: &DesignAreaRecord, g: &Geom) -> alb
     album_designs::corner_radii(g, area.corner_radius_mm, &others)
 }
 
-/// Fills `area`'s border (if it has one) in its colour, inside geometry `g`'s edge and following
+/// Fills `area`'s border (if it has one) in its colour, centred on geometry `g`'s edge and following
 /// its corners rounded by `radii`; `to_px` maps design mm to `dc`'s pixels.
 fn fill_border(dc: HDC, g: &Geom, area: &DesignAreaRecord, radii: album_designs::Radii, to_px: &dyn Fn(album_designs::Point) -> (i32, i32)) {
     use winapi::um::wingdi::{CombineRgn, CreatePolygonRgn, CreateSolidBrush, DeleteObject, FillRgn, RGN_DIFF, WINDING};
@@ -2979,7 +3076,7 @@ impl AlbumView {
         let (layout, _) = self.canvas_geometry()?;
         let edit = self.edit_for(TextAlign::from_key(&area.align))?;
         let r = album_text::edit_rect_px(&album_text::text_geom(area), album_designs::design_origin_px(&layout), layout.scale);
-        let font = create_text_font(area, layout.scale);
+        let font = album_text::create_font(area, layout.scale);
         unsafe {
             SendMessageW(edit, WM_SETFONT, font as usize, 1);
             let old = self.edit_font.replace(font as usize);
@@ -3142,6 +3239,8 @@ impl AlbumView {
             item(menu, enabled(edit.is_some()), TextCommand::SelectAll, ui_labels::TEXT_MENU_SELECT_ALL);
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             item(menu, 0, TextCommand::Delete, ui_labels::TEXT_MENU_DELETE);
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(menu, MF_STRING, EXPORT_MENU_ID as usize, wide(ui_labels::ALBUM_EXPORT).as_ptr());
             let (x, y) = nwg::GlobalCursor::position();
             let owner = self.canvas_frame.handle.hwnd().unwrap_or(std::ptr::null_mut());
             let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, owner, std::ptr::null());
@@ -3150,7 +3249,9 @@ impl AlbumView {
             chosen as u32
         };
         self.refocus_text_edit();
-        if let Some(command) = album_text::command_for_id(command) {
+        if command == EXPORT_MENU_ID {
+            self.export_album();
+        } else if let Some(command) = album_text::command_for_id(command) {
             self.text_command(command);
         }
     }
@@ -3299,32 +3400,6 @@ impl AlbumView {
     }
 }
 
-/// A font (`HFONT`) for `area`'s text at canvas `scale` (pixels per mm): its face, its size in
-/// points at real printed size, and its bold, italic and underline. The caller deletes it.
-fn create_text_font(area: &TextAreaRecord, scale: f64) -> winapi::shared::windef::HFONT {
-    use winapi::um::wingdi::{CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_BOLD, FW_NORMAL, OUT_DEFAULT_PRECIS};
-    let height = album_text::pt_to_px(area.font_size_pt, scale).round().max(1.0) as i32;
-    let face: Vec<u16> = area.font_face.encode_utf16().take(31).chain(std::iter::once(0)).collect();
-    unsafe {
-        CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            if area.bold { FW_BOLD } else { FW_NORMAL },
-            area.italic as u32,
-            area.underline as u32,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            face.as_ptr(),
-        )
-    }
-}
-
 /// Draws `area`'s text inside its geometry `g` (turned with it), laid out as the edit box lays
 /// it out, in its font and colour.
 fn draw_turned_text(dc: HDC, area: &TextAreaRecord, g: &Geom, origin: album_designs::Point, scale: f64) {
@@ -3333,7 +3408,7 @@ fn draw_turned_text(dc: HDC, area: &TextAreaRecord, g: &Geom, origin: album_desi
     let (w, h) = (g.size.0 * scale, g.size.1 * scale);
     let (sin, cos) = g.rotation_deg.to_radians().sin_cos();
     let wide: Vec<u16> = album_text::to_edit_text(&area.text).encode_utf16().collect();
-    let font = create_text_font(area, scale);
+    let font = album_text::create_font(area, scale);
     unsafe {
         let old_mode = SetGraphicsMode(dc, GM_ADVANCED as i32);
         // Turn about the area's centre, clockwise on screen (as `Geom::corners`).

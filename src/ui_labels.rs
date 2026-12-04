@@ -193,6 +193,19 @@ pub const ALBUM_NEW_PAGE_DESIGN: &str = "One &Page Design";
 pub const ALBUM_NEW_SPREAD_DESIGN: &str = "&Spread Design";
 /// Album mode: right-clicking a filled photo area.
 pub const ALBUM_REMOVE_PHOTO: &str = "&Remove Photo";
+/// Album mode: every canvas context menu (empty spot, photo area, text area) ends with Export,
+/// as does the Library tree's album menu.
+/// No Windows-standard accelerator exists for Export, so it has a mnemonic only.
+pub const ALBUM_EXPORT: &str = "E&xport...";
+
+// ---- The album's Export dialog and its progress window ----
+pub const ALBUM_EXPORT_FILE: &str = "Output &file:";
+pub const ALBUM_EXPORT_BROWSE: &str = "&Browse...";
+pub const ALBUM_EXPORT_HIGH: &str = "&High";
+pub const ALBUM_EXPORT_MEDIUM: &str = "&Medium";
+pub const ALBUM_EXPORT_LOW: &str = "&Low";
+pub const ALBUM_EXPORT_OK: &str = "E&xport";
+pub const ALBUM_EXPORT_CANCEL: &str = "&Cancel";
 
 // ---- Album window: a text area's context menu (Album mode) ----
 // Ctrl+B/I/U, Ctrl+L/E/R and Ctrl+A are wired in `album_shortcuts::resolve_text`; Cut, Copy and
@@ -406,7 +419,8 @@ mod tests {
             ][..],
             &[ALBUM_DESIGN_DELETE][..],
             &[ALBUM_NEW_PAGE_DESIGN, ALBUM_NEW_SPREAD_DESIGN][..],
-            &[ALBUM_REMOVE_PHOTO][..],
+            &[ALBUM_REMOVE_PHOTO, ALBUM_EXPORT][..],
+            &[ALBUM_EXPORT][..],
             &[
                 TEXT_MENU_FONT,
                 TEXT_MENU_SIZE,
@@ -420,8 +434,19 @@ mod tests {
                 TEXT_MENU_PASTE,
                 TEXT_MENU_SELECT_ALL,
                 TEXT_MENU_DELETE,
+                ALBUM_EXPORT,
             ][..],
             &[TEXT_MENU_ALIGN_LEFT, TEXT_MENU_ALIGN_CENTER, TEXT_MENU_ALIGN_RIGHT][..],
+            // The Export dialog and its progress window are windows of their own.
+            &[
+                ALBUM_EXPORT_FILE,
+                ALBUM_EXPORT_BROWSE,
+                ALBUM_EXPORT_HIGH,
+                ALBUM_EXPORT_MEDIUM,
+                ALBUM_EXPORT_LOW,
+                ALBUM_EXPORT_OK,
+                ALBUM_EXPORT_CANCEL,
+            ][..],
             // The photo-area popup is a window of its own, with its own access keys.
             &[ALBUM_POPUP_DELETE, ALBUM_POPUP_BORDER_COLOR][..],
         ] {
@@ -450,7 +475,7 @@ mod tests {
     fn library_tree_context_menus_have_unique_item_mnemonics() {
         for items in [
             &[COLLECTION_MENU_EDIT, COLLECTION_MENU_VIEW, COLLECTION_MENU_DELETE, COLLECTION_MENU_EXPORT, COLLECTION_MENU_CREATE_ALBUM][..],
-            &[ALBUM_MENU_OPEN, ALBUM_MENU_RENAME, ALBUM_MENU_DELETE][..],
+            &[ALBUM_MENU_OPEN, ALBUM_MENU_RENAME, ALBUM_MENU_DELETE, ALBUM_EXPORT][..],
         ] {
             assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");
         }

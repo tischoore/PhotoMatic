@@ -172,6 +172,33 @@ pub fn edit_align_style(align: TextAlign) -> u32 {
     }
 }
 
+/// A font (`HFONT`) for `area`'s text at `scale` (device units per mm): its face, its size in
+/// points at real printed size, and its bold, italic and underline. The caller deletes it.
+/// Shared by the canvas (`album_view`) and the PDF export's text outlines (`album_export`).
+pub fn create_font(area: &TextAreaRecord, scale: f64) -> winapi::shared::windef::HFONT {
+    use winapi::um::wingdi::{CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_BOLD, FW_NORMAL, OUT_DEFAULT_PRECIS};
+    let height = pt_to_px(area.font_size_pt, scale).round().max(1.0) as i32;
+    let face: Vec<u16> = area.font_face.encode_utf16().take(31).chain(std::iter::once(0)).collect();
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            if area.bold { FW_BOLD } else { FW_NORMAL },
+            area.italic as u32,
+            area.underline as u32,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            (DEFAULT_PITCH | FF_DONTCARE) as u32,
+            face.as_ptr(),
+        )
+    }
+}
+
 /// Text as the edit box wants it: every line break as CR LF.
 pub fn to_edit_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n")

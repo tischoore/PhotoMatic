@@ -2,6 +2,9 @@
 
 mod about_modal;
 mod album_designs;
+mod album_export;
+mod album_export_modal;
+mod album_export_progress_modal;
 mod album_layout;
 mod album_shortcuts;
 mod album_text;
@@ -28,6 +31,7 @@ mod keyboard;
 mod mnemonics;
 mod nav_tree;
 mod panel_background;
+mod pdf;
 mod project;
 mod properties_pane;
 mod raw_linking;

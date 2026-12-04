@@ -10,6 +10,9 @@ use native_windows_gui as nwg;
 use nwg::stretch::geometry::{Rect, Size};
 use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 
+use crate::album_export;
+use crate::album_export_modal;
+use crate::album_export_progress_modal;
 use crate::album_view;
 use crate::collection_modal;
 use crate::collection_tree::{self, TreeNodeKind};
@@ -368,6 +371,10 @@ pub struct App {
     /// `export_selected_collection`, consumed by `export_options_closed`.
     export_options_collection_id: RefCell<Option<i64>>,
     export_progress_thread: RefCell<Option<thread::JoinHandle<export::ExportOutcome>>>,
+    /// The Albums tree's Export...: the album Export dialog's thread with the album as it was
+    /// when the dialog opened, then the export's own thread — one album export at a time.
+    album_export_dialog: RefCell<Option<(thread::JoinHandle<Option<album_export::AlbumExportOptions>>, album_export::AlbumSnapshot)>>,
+    album_export_run: RefCell<Option<thread::JoinHandle<album_export::AlbumExportOutcome>>>,
     time_correction_thread: RefCell<Option<thread::JoinHandle<Option<Vec<(Option<String>, chrono::Duration)>>>>>,
     /// The Library tree's Project root node, and its fixed Events/Collections roots — rebuilt
     /// by every `refresh_nav_tree`, remembered so `reselect_tree_node` can restore a selection
@@ -424,6 +431,14 @@ pub struct App {
     #[nwg_control]
     #[nwg_events(OnNotice: [App::export_finished])]
     export_progress_notice: nwg::Notice,
+
+    #[nwg_control]
+    #[nwg_events(OnNotice: [App::album_export_options_closed])]
+    album_export_options_notice: nwg::Notice,
+
+    #[nwg_control]
+    #[nwg_events(OnNotice: [App::album_export_finished])]
+    album_export_done_notice: nwg::Notice,
 
     #[nwg_control]
     #[nwg_events(OnNotice: [App::scan_finished])]
@@ -800,6 +815,15 @@ pub struct App {
     #[nwg_control(parent: album_context_menu, text: ui_labels::ALBUM_MENU_DELETE)]
     #[nwg_events(OnMenuItemSelected: [App::delete_context_album])]
     album_context_menu_delete: nwg::MenuItem,
+
+    #[nwg_control(parent: album_context_menu)]
+    album_context_menu_sep: nwg::MenuSeparator,
+
+    /// Exports the album to PDF without opening it (the same dialogs as the Album window's
+    /// canvas menus).
+    #[nwg_control(parent: album_context_menu, text: ui_labels::ALBUM_EXPORT)]
+    #[nwg_events(OnMenuItemSelected: [App::export_context_album])]
+    album_context_menu_export: nwg::MenuItem,
 
     #[nwg_control(parent: context_frame, flags: "VISIBLE")]
     #[nwg_events(
@@ -2397,6 +2421,52 @@ impl App {
     fn delete_context_album(&self) {
         if let Some(album_id) = self.album_context_id.borrow_mut().take() {
             self.delete_album(album_id);
+        }
+    }
+
+    /// The Albums tree's Export...: opens the album Export dialog for the right-clicked album,
+    /// read as saved (`album_export::load_snapshot`), without opening the album.
+    fn export_context_album(&self) {
+        let Some(album_id) = self.album_context_id.borrow_mut().take() else { return };
+        if self.album_export_dialog.borrow().is_some() || self.album_export_run.borrow().is_some() {
+            return;
+        }
+        let Some(source_dir) = self.project.borrow().source_directory.clone() else {
+            nwg::simple_message("PhotoMatic", "Please choose a Source Directory before exporting.");
+            return;
+        };
+        let loaded = {
+            let db = self.db.borrow();
+            let Some(db) = db.as_ref() else { return };
+            let Some(album) = db.get_album(album_id).ok().flatten() else { return };
+            album_export::load_snapshot(db, &album, &source_dir)
+        };
+        let snapshot = match loaded {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to read the album: {err}"));
+                return;
+            }
+        };
+        let suggested = album_export::default_output_path(&snapshot.source_dir, &snapshot.album.name);
+        let handle = album_export_modal::open(suggested, self.album_export_options_notice.sender());
+        *self.album_export_dialog.borrow_mut() = Some((handle, snapshot));
+    }
+
+    /// The album Export dialog closed: Export starts the export with its progress window.
+    fn album_export_options_closed(&self) {
+        let Some((handle, snapshot)) = self.album_export_dialog.borrow_mut().take() else { return };
+        let Ok(Some(options)) = handle.join() else { return };
+        let run = album_export_progress_modal::open(snapshot, options, self.album_export_done_notice.sender());
+        *self.album_export_run.borrow_mut() = Some(run);
+    }
+
+    /// The album export ended: silent when clean, as the Album window's export.
+    fn album_export_finished(&self) {
+        let Some(handle) = self.album_export_run.borrow_mut().take() else { return };
+        let Ok(outcome) = handle.join() else { return };
+        if outcome.cancelled || outcome.failed || !outcome.errors.is_empty() {
+            nwg::simple_message("PhotoMatic", &album_export::summary_message(&outcome));
         }
     }
 
