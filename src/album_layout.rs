@@ -306,6 +306,23 @@ pub fn with_double_sided(album: &AlbumRecord, double_sided: bool) -> AlbumRecord
     normalized(AlbumRecord { double_sided, ..album.clone() })
 }
 
+/// Locks or unlocks the album's settings (the padlock).
+pub fn with_settings_locked(album: &AlbumRecord, settings_locked: bool) -> AlbumRecord {
+    AlbumRecord { settings_locked, ..album.clone() }
+}
+
+/// Whether changing the album from `before` to `after` is allowed by the padlock: while
+/// `before` is locked, Paper size, Orientation, Safe margin, Pages and Double-sided must stay
+/// as they are. The name, flipping and adding pages, and the lock itself may always change.
+pub fn locked_change_allowed(before: &AlbumRecord, after: &AlbumRecord) -> bool {
+    !before.settings_locked
+        || (before.paper_size == after.paper_size
+            && before.orientation == after.orientation
+            && before.margin_mm == after.margin_mm
+            && before.page_limit == after.page_limit
+            && before.double_sided == after.double_sided)
+}
+
 /// Shows spread `index` (clamped to the album's spreads).
 pub fn with_spread(album: &AlbumRecord, index: i64) -> AlbumRecord {
     let spread = spread_at(index, album.page_count, album.double_sided);
@@ -785,7 +802,45 @@ mod tests {
             page_limit: None,
             double_sided: true,
             current_page: 1,
+            settings_locked: false,
         }
+    }
+
+    #[test]
+    fn a_locked_album_refuses_every_settings_change() {
+        let locked = with_settings_locked(&album(), true);
+        assert!(locked.settings_locked);
+        for changed in [
+            with_paper(&locked, "LETTER"),
+            with_orientation(&locked, Orientation::Landscape),
+            with_margin(&locked, 15.0),
+            with_page_limit(&locked, Some(4)),
+            with_double_sided(&locked, false),
+        ] {
+            assert!(!locked_change_allowed(&locked, &changed), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_locked_album_can_still_be_renamed_flipped_grown_and_unlocked() {
+        let locked = with_settings_locked(&album(), true);
+        let renamed = AlbumRecord { name: "Other".to_string(), ..locked.clone() };
+        assert!(locked_change_allowed(&locked, &renamed));
+        let grown = with_forward(&locked);
+        assert!(grown.page_count > locked.page_count);
+        assert!(locked_change_allowed(&locked, &grown));
+        assert!(locked_change_allowed(&locked, &with_back(&grown)));
+        let unlocked = with_settings_locked(&locked, false);
+        assert!(!unlocked.settings_locked);
+        assert!(locked_change_allowed(&locked, &unlocked));
+    }
+
+    #[test]
+    fn an_unlocked_album_allows_every_settings_change() {
+        let open = album();
+        assert!(locked_change_allowed(&open, &with_paper(&open, "LETTER")));
+        assert!(locked_change_allowed(&open, &with_double_sided(&open, false)));
+        assert!(locked_change_allowed(&open, &with_settings_locked(&open, true)));
     }
 
     #[test]

@@ -45,7 +45,10 @@ const DOCK_BUTTON_WIDTH: f32 = 32.0;
 
 const PROPERTIES_WIDTH: f32 = 260.0;
 const PANE_PADDING: f32 = 8.0;
-const HEADER_HEIGHT: f32 = 22.0;
+/// The padlock button (width, height) at the right of the ALBUM header row; wide enough for
+/// "Unlocked" when there is no icon font.
+const LOCK_BUTTON_SIZE: (f32, f32) = (32.0, 26.0);
+const LOCK_BUTTON_TEXT_WIDTH: f32 = 72.0;
 const CAPTION_HEIGHT: f32 = 18.0;
 const ROW_HEIGHT: f32 = 24.0;
 const ROW_GAP: f32 = 8.0;
@@ -118,6 +121,36 @@ pub type AlbumListener = Rc<dyn Fn(AlbumEvent)>;
 pub fn default_album_name(collection_name: &str) -> String {
     format!("{} Album", collection_name.trim())
 }
+
+/// Segoe MDL2 Assets / Segoe Fluent Icons glyphs for the padlock button.
+const LOCK_GLYPH: &str = "\u{E72E}";
+const UNLOCK_GLYPH: &str = "\u{E785}";
+
+/// The padlock button's face: a closed padlock while the settings are locked, an open one while
+/// they can be changed, or the words when no icon font is installed.
+pub fn lock_button_text(locked: bool, has_icon_font: bool) -> &'static str {
+    match (locked, has_icon_font) {
+        (true, true) => LOCK_GLYPH,
+        (false, true) => UNLOCK_GLYPH,
+        (true, false) => "Locked",
+        (false, false) => "Unlocked",
+    }
+}
+
+/// The padlock button's tooltip: the state and what a click does.
+pub fn lock_button_tooltip(locked: bool) -> &'static str {
+    if locked {
+        "The album's settings are locked. Click to unlock them (Lock Settings in the menu)."
+    } else {
+        "Lock the album's settings so they can't be changed by mistake (Lock Settings in the menu)."
+    }
+}
+
+/// The warning shown before the settings are unlocked.
+pub const UNLOCK_WARNING: &str = "Unlocking lets you change the album's paper size, orientation, safe margin, \
+pages and double-sided setting.\n\nChanging them can change the designs: photo areas are rescaled with a new \
+page size, and designs chosen for pages can be dropped. This may damage the album's layout.\n\n\
+Do you want to unlock the settings?";
 
 pub use album_view_ui::AlbumViewUi;
 
@@ -291,6 +324,12 @@ pub struct AlbumView {
     #[nwg_events(OnMenuItemSelected: [AlbumView::toggle_properties_pane])]
     view_properties_pane: nwg::MenuItem,
 
+    /// The Properties pane padlock's menu twin, checked while the settings are locked
+    /// (mnemonic only: Windows has no standard accelerator for it).
+    #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_LOCK_SETTINGS, check: true)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::toggle_settings_lock])]
+    view_lock_settings: nwg::MenuItem,
+
     #[nwg_control(parent: view_menu)]
     view_menu_dock_sep: nwg::MenuSeparator,
 
@@ -355,8 +394,14 @@ pub struct AlbumView {
     #[nwg_control(parent: body_frame, flags: "VISIBLE")]
     properties_frame: nwg::Frame,
 
-    #[nwg_control(parent: properties_frame, text: "ALBUM", font: Some(&data.header_font))]
+    #[nwg_control(parent: properties_frame, text: "ALBUM", font: Some(&data.header_font), v_align: nwg::VTextAlign::Center)]
     album_header: nwg::Label,
+
+    /// The padlock, right of the header: a closed padlock while the settings are locked, an open
+    /// one while they can be changed (`lock_button_text`). Unlocking asks first.
+    #[nwg_control(parent: properties_frame, text: "")]
+    #[nwg_events(OnButtonClick: [AlbumView::toggle_settings_lock])]
+    lock_button: nwg::Button,
 
     // Field captions are plain text without mnemonics, like the Image Viewer's "Image Nr:"
     // (Win32 mnemonics apply to buttons, check boxes and menu items); the boxes are reached
@@ -540,6 +585,7 @@ pub struct AlbumView {
     status_bar: nwg::StatusBar,
 
     toolbar_layout: nwg::FlexboxLayout,
+    header_row_layout: nwg::FlexboxLayout,
     orientation_row_layout: nwg::FlexboxLayout,
     properties_layout: nwg::FlexboxLayout,
     body_layout: nwg::FlexboxLayout,
@@ -729,7 +775,8 @@ impl AlbumView {
     fn apply(&self, change: impl FnOnce(&AlbumRecord) -> AlbumRecord) {
         let Some(current) = self.album.borrow().clone() else { return };
         let updated = change(&current);
-        if updated == current {
+        // The padlock: a locked setting never changes, whatever asked for it.
+        if updated == current || !album_layout::locked_change_allowed(&current, &updated) {
             self.refresh();
             return;
         }
@@ -1577,7 +1624,58 @@ impl AlbumView {
         let pages = if album.page_count == 1 { "1 page".to_string() } else { format!("{} pages", album.page_count) };
         let info = format!("Collection: {}\r\nThe album has {pages}.", self.collection_name.borrow());
         crate::ui_layout::set_multiline_text(&self.info_label, &info);
+        self.show_settings_lock(album.settings_locked);
         self.filling.set(false);
+    }
+
+    /// The padlock's state on screen: the settings it guards (and their captions) greyed out
+    /// while locked, the button's face and tooltip, and the View menu's check. Name and the
+    /// Designs strip are never locked.
+    fn show_settings_lock(&self, locked: bool) {
+        let enabled = !locked;
+        self.paper_caption.set_enabled(enabled);
+        self.paper_combo.set_enabled(enabled);
+        self.orientation_caption.set_enabled(enabled);
+        self.portrait_radio.set_enabled(enabled);
+        self.landscape_radio.set_enabled(enabled);
+        self.margin_caption.set_enabled(enabled);
+        self.margin_input.set_enabled(enabled);
+        self.pages_caption.set_enabled(enabled);
+        self.pages_input.set_enabled(enabled);
+        self.double_sided_check.set_enabled(enabled);
+        self.lock_button.set_text(lock_button_text(locked, self.icon_font.borrow().is_some()));
+        self.tooltip.set_text(&self.lock_button.handle, lock_button_tooltip(locked));
+        self.view_lock_settings.set_checked(locked);
+    }
+
+    /// Whether the album's settings are locked — `App` keeps its docked Album menu's check in step.
+    pub fn settings_locked(&self) -> bool {
+        self.album.borrow().as_ref().is_some_and(|a| a.settings_locked)
+    }
+
+    /// The padlock button and Lock Settings: locks at once; unlocking first warns that changing
+    /// the settings can change the designs, and only goes ahead on Yes (No is the default).
+    pub fn toggle_settings_lock(&self) {
+        let Some(album) = self.album.borrow().clone() else { return };
+        if !album.settings_locked {
+            self.apply(|a| album_layout::with_settings_locked(a, true));
+            return;
+        }
+        if self.confirm_unlock() {
+            self.apply(|a| album_layout::with_settings_locked(a, false));
+        } else {
+            self.refresh_properties();
+        }
+    }
+
+    /// The unlock warning: a standard Yes/No message box with a warning icon and No as the
+    /// default button (`nwg::modal_message` can't choose the default button).
+    fn confirm_unlock(&self) -> bool {
+        use winapi::um::winuser::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (text, title) = (wide(UNLOCK_WARNING), wide("PhotoMatic"));
+        let owner = self.window.handle.hwnd().unwrap_or(std::ptr::null_mut());
+        unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
     }
 
     fn refresh_toolbar(&self) {
@@ -1679,6 +1777,10 @@ impl AlbumView {
 
     fn build_layout(&self) {
         let button = |width: f32| Size { width: D::Points(width), height: D::Points(TOOLBAR_BUTTON_HEIGHT) };
+        // The padlock is a glyph when the icon font is there (as `setup_dock_button` finds),
+        // else a word.
+        let has_icon_font = crate::image_viewer::icon_font_family(&nwg::Font::families()).is_some();
+        let lock_button_width = if has_icon_font { LOCK_BUTTON_SIZE.0 } else { LOCK_BUTTON_TEXT_WIDTH };
         nwg::FlexboxLayout::builder()
             .parent(&self.window)
             .flex_direction(FlexDirection::Row)
@@ -1710,6 +1812,20 @@ impl AlbumView {
         nwg::FlexboxLayout::builder()
             .parent(&self.properties_frame)
             .flex_direction(FlexDirection::Row)
+            .align_items(AlignItems::Center)
+            .padding(uniform(0.0))
+            .child(&self.album_header)
+            .child_size(Size { width: D::Auto, height: D::Points(LOCK_BUTTON_SIZE.1) })
+            .child_flex_grow(1.0)
+            .child(&self.lock_button)
+            .child_size(Size { width: D::Points(lock_button_width), height: D::Points(LOCK_BUTTON_SIZE.1) })
+            .child_flex_shrink(0.0)
+            .build_partial(&self.header_row_layout)
+            .expect("Failed to build the Album's header row layout");
+
+        nwg::FlexboxLayout::builder()
+            .parent(&self.properties_frame)
+            .flex_direction(FlexDirection::Row)
             .padding(uniform(0.0))
             .child(&self.portrait_radio)
             .child_size(Size { width: D::Percent(0.5), height: D::Points(ROW_HEIGHT) })
@@ -1722,8 +1838,8 @@ impl AlbumView {
             .parent(&self.properties_frame)
             .flex_direction(FlexDirection::Column)
             .padding(uniform(PANE_PADDING))
-            .child(&self.album_header)
-            .child_size(full_row(HEADER_HEIGHT))
+            .child_layout(&self.header_row_layout)
+            .child_size(full_row(LOCK_BUTTON_SIZE.1))
             .child_margin(below(ROW_GAP))
             .child(&self.name_caption)
             .child_size(full_row(CAPTION_HEIGHT))
@@ -1832,6 +1948,10 @@ impl AlbumView {
             }
         }
         self.tooltip.register(&self.dock_button, crate::image_viewer::dock_button_tooltip(false));
+        if let Some(font) = self.icon_font.borrow().as_ref() {
+            self.lock_button.set_font(Some(font));
+        }
+        self.tooltip.register(&self.lock_button, lock_button_tooltip(false));
         self.set_docked(false);
     }
 
@@ -3676,6 +3796,23 @@ mod tests {
     fn a_new_album_is_named_after_its_collection() {
         assert_eq!(default_album_name("Trip to Rome"), "Trip to Rome Album");
         assert_eq!(default_album_name(" Rome "), "Rome Album");
+    }
+
+    #[test]
+    fn the_padlock_shows_a_closed_or_open_lock_or_words_without_the_icon_font() {
+        assert_eq!(lock_button_text(true, true), "\u{E72E}");
+        assert_eq!(lock_button_text(false, true), "\u{E785}");
+        assert_eq!(lock_button_text(true, false), "Locked");
+        assert_eq!(lock_button_text(false, false), "Unlocked");
+        assert!(lock_button_tooltip(true).contains("unlock"));
+        assert!(lock_button_tooltip(false).starts_with("Lock"));
+    }
+
+    #[test]
+    fn the_unlock_warning_names_the_risk_and_asks() {
+        assert!(UNLOCK_WARNING.contains("designs"));
+        assert!(UNLOCK_WARNING.contains("damage"));
+        assert!(UNLOCK_WARNING.ends_with('?'));
     }
 
     fn design(id: i64, kind: &str) -> DesignRecord {

@@ -655,6 +655,10 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::album_menu_properties_pane])]
     album_properties_pane: nwg::MenuItem,
 
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_LOCK_SETTINGS, check: true)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_lock_settings])]
+    album_lock_settings: nwg::MenuItem,
+
     #[nwg_control(parent: album_menu)]
     album_menu_sep_window: nwg::MenuSeparator,
 
@@ -2602,6 +2606,7 @@ impl App {
                 if let Some(album) = self.current_album() {
                     let design_mode = album.design_mode();
                     self.album_design_mode.set_checked(design_mode);
+                    self.album_lock_settings.set_checked(album.settings_locked());
                     // Photo areas are drawn in Design mode, text areas in Album mode.
                     self.album_add_area.set_enabled(design_mode);
                     self.album_add_text.set_enabled(!design_mode);
@@ -3566,6 +3571,13 @@ impl App {
         if let Some(album) = self.current_album() {
             album.toggle_properties_pane();
             self.album_properties_pane.set_checked(album.properties_pane_shown());
+        }
+    }
+
+    fn album_menu_lock_settings(&self) {
+        if let Some(album) = self.current_album() {
+            album.toggle_settings_lock();
+            self.album_lock_settings.set_checked(album.settings_locked());
         }
     }
 

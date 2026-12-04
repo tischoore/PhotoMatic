@@ -763,6 +763,7 @@ mod tests {
             page_limit: None,
             double_sided: false,
             current_page: 1,
+            settings_locked: false,
         };
         let area = DesignAreaRecord {
             id: 10,

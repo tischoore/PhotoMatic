@@ -333,6 +333,7 @@ mod tests {
             page_limit: None,
             double_sided,
             current_page: 1,
+            settings_locked: false,
         }
     }
 

@@ -156,6 +156,8 @@ pub const ALBUM_VIEW_PREVIOUS: &str = "Pre&vious Pages\tPgUp";
 pub const ALBUM_VIEW_NEXT: &str = "&Next Pages\tPgDn";
 pub const ALBUM_VIEW_PROPERTIES_PANE: &str = "&Properties Pane";
 pub const ALBUM_VIEW_DOCK: &str = "&Dock";
+/// The menu twin of the Properties pane's padlock (checked while the settings are locked).
+pub const ALBUM_VIEW_LOCK_SETTINGS: &str = "&Lock Settings";
 pub const ALBUM_HELP_ABOUT: &str = "&About";
 
 // ---- Album window: toolbar and Properties pane controls ----
@@ -404,6 +406,7 @@ mod tests {
                 ALBUM_VIEW_ADD_TEXT_AREA,
                 ALBUM_VIEW_DESIGN_MODE,
                 ALBUM_VIEW_PROPERTIES_PANE,
+                ALBUM_VIEW_LOCK_SETTINGS,
                 ALBUM_VIEW_DOCK,
             ][..],
             &[ALBUM_HELP_ABOUT][..],
@@ -414,6 +417,7 @@ mod tests {
                 ALBUM_VIEW_ADD_TEXT_AREA,
                 ALBUM_VIEW_DESIGN_MODE,
                 ALBUM_VIEW_PROPERTIES_PANE,
+                ALBUM_VIEW_LOCK_SETTINGS,
                 ALBUM_POP_OUT,
                 ALBUM_CLOSE,
             ][..],

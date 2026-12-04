@@ -152,7 +152,8 @@ pub fn collections_summary(collection_count: usize) -> String {
     }
 }
 
-/// The Album page's details: the collection it was made from and its page settings.
+/// The Album page's details: the collection it was made from, its page settings and whether
+/// they are locked (the Album window's padlock).
 pub fn album_details(album: &AlbumRecord, collection_name: &str) -> String {
     use crate::album_layout::{format_margin, paper_size, Orientation};
     let paper = paper_size(&album.paper_size);
@@ -168,6 +169,7 @@ pub fn album_details(album: &AlbumRecord, collection_name: &str) -> String {
         format!("Paper: {}, {orientation}", paper.label),
         format!("Safe margin: {} mm", format_margin(album.margin_mm)),
         format!("{pages}{limit}, {sides}"),
+        format!("Settings: {}", if album.settings_locked { "Locked" } else { "Unlocked" }),
     ]
     .join("\r\n")
 }
@@ -217,6 +219,7 @@ mod tests {
             page_limit: None,
             double_sided: true,
             current_page: 1,
+            settings_locked: false,
         }
     }
 
@@ -224,8 +227,14 @@ mod tests {
     fn album_details_list_the_collection_and_page_settings() {
         assert_eq!(
             album_details(&album(), "Rome"),
-            "Collection: Rome\r\nPaper: A4 (210 \u{d7} 297 mm), Portrait\r\nSafe margin: 10 mm\r\n3 pages (no limit), Double-sided"
+            "Collection: Rome\r\nPaper: A4 (210 \u{d7} 297 mm), Portrait\r\nSafe margin: 10 mm\r\n3 pages (no limit), Double-sided\r\nSettings: Unlocked"
         );
+    }
+
+    #[test]
+    fn album_details_show_locked_settings() {
+        let locked = AlbumRecord { settings_locked: true, ..album() };
+        assert!(album_details(&locked, "Rome").ends_with("\r\nSettings: Locked"));
     }
 
     #[test]
@@ -237,7 +246,7 @@ mod tests {
             orientation: "landscape".to_string(),
             ..album()
         };
-        assert!(album_details(&fixed, "Rome").ends_with("Landscape\r\nSafe margin: 10 mm\r\n1 page, Single-sided"));
+        assert!(album_details(&fixed, "Rome").ends_with("Landscape\r\nSafe margin: 10 mm\r\n1 page, Single-sided\r\nSettings: Unlocked"));
     }
 
     #[test]
