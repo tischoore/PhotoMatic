@@ -152,8 +152,8 @@ pub fn collections_summary(collection_count: usize) -> String {
     }
 }
 
-/// The Album page's details: the collection it was made from, its page settings and whether
-/// they are locked (the Album window's padlock).
+/// The Album page's details: the collection it was made from, its page settings, the defaults
+/// new photo areas start with, and whether they are locked (the Album window's padlock).
 pub fn album_details(album: &AlbumRecord, collection_name: &str) -> String {
     use crate::album_layout::{format_margin, paper_size, Orientation};
     let paper = paper_size(&album.paper_size);
@@ -169,6 +169,11 @@ pub fn album_details(album: &AlbumRecord, collection_name: &str) -> String {
         format!("Paper: {}, {orientation}", paper.label),
         format!("Safe margin: {} mm", format_margin(album.margin_mm)),
         format!("{pages}{limit}, {sides}"),
+        format!(
+            "New photo areas: {} mm border, {} mm corner radius",
+            crate::album_designs::format_mm(album.default_border_width_mm),
+            crate::album_designs::format_mm(album.default_corner_radius_mm)
+        ),
         format!("Settings: {}", if album.settings_locked { "Locked" } else { "Unlocked" }),
     ]
     .join("\r\n")
@@ -220,6 +225,8 @@ mod tests {
             double_sided: true,
             current_page: 1,
             settings_locked: false,
+            default_border_width_mm: 0.0,
+            default_corner_radius_mm: 0.0,
         }
     }
 
@@ -227,8 +234,14 @@ mod tests {
     fn album_details_list_the_collection_and_page_settings() {
         assert_eq!(
             album_details(&album(), "Rome"),
-            "Collection: Rome\r\nPaper: A4 (210 \u{d7} 297 mm), Portrait\r\nSafe margin: 10 mm\r\n3 pages (no limit), Double-sided\r\nSettings: Unlocked"
+            "Collection: Rome\r\nPaper: A4 (210 \u{d7} 297 mm), Portrait\r\nSafe margin: 10 mm\r\n3 pages (no limit), Double-sided\r\nNew photo areas: 0 mm border, 0 mm corner radius\r\nSettings: Unlocked"
         );
+    }
+
+    #[test]
+    fn album_details_show_the_photo_area_defaults() {
+        let set = AlbumRecord { default_border_width_mm: 1.5, default_corner_radius_mm: 4.0, ..album() };
+        assert!(album_details(&set, "Rome").contains("\r\nNew photo areas: 1.5 mm border, 4 mm corner radius\r\n"));
     }
 
     #[test]
@@ -246,7 +259,7 @@ mod tests {
             orientation: "landscape".to_string(),
             ..album()
         };
-        assert!(album_details(&fixed, "Rome").ends_with("Landscape\r\nSafe margin: 10 mm\r\n1 page, Single-sided\r\nSettings: Unlocked"));
+        assert!(album_details(&fixed, "Rome").ends_with("Landscape\r\nSafe margin: 10 mm\r\n1 page, Single-sided\r\nNew photo areas: 0 mm border, 0 mm corner radius\r\nSettings: Unlocked"));
     }
 
     #[test]

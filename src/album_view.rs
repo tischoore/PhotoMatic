@@ -150,7 +150,7 @@ pub fn lock_button_tooltip(locked: bool) -> &'static str {
 
 /// The warning shown before the settings are unlocked.
 pub const UNLOCK_WARNING: &str = "Unlocking lets you change the album's paper size, orientation, safe margin, \
-pages and double-sided setting.\n\nChanging them can change the designs: photo areas are rescaled with a new \
+pages, double-sided setting and photo-area defaults.\n\nChanging them can change the designs: photo areas are rescaled with a new \
 page size, and designs chosen for pages can be dropped. This may damage the album's layout.\n\n\
 Do you want to unlock the settings?";
 
@@ -438,6 +438,20 @@ pub struct AlbumView {
 
     #[nwg_control(parent: properties_frame, text: "")]
     margin_input: nwg::TextInput,
+
+    /// The border width (mm) newly drawn photo areas start with (existing areas keep theirs).
+    #[nwg_control(parent: properties_frame, text: "Default border width (mm):")]
+    border_default_caption: nwg::Label,
+
+    #[nwg_control(parent: properties_frame, text: "")]
+    border_default_input: nwg::TextInput,
+
+    /// The corner radius (mm) newly drawn photo areas start with (existing areas keep theirs).
+    #[nwg_control(parent: properties_frame, text: "Default corner radius (mm):")]
+    radius_default_caption: nwg::Label,
+
+    #[nwg_control(parent: properties_frame, text: "")]
+    radius_default_input: nwg::TextInput,
 
     #[nwg_control(parent: properties_frame, text: "Pages (* = no limit):")]
     pages_caption: nwg::Label,
@@ -781,6 +795,14 @@ impl AlbumView {
             album_layout::parse_margin(&self.margin_input.text(), album_layout::album_page_mm(&current))
                 .ok()
                 .map(|mm| album_layout::with_margin(&current, mm))
+        } else if is(&self.border_default_input) {
+            album_layout::parse_area_default(&self.border_default_input.text(), album_layout::album_page_mm(&current))
+                .ok()
+                .map(|mm| album_layout::with_default_border_width(&current, mm))
+        } else if is(&self.radius_default_input) {
+            album_layout::parse_area_default(&self.radius_default_input.text(), album_layout::album_page_mm(&current))
+                .ok()
+                .map(|mm| album_layout::with_default_corner_radius(&current, mm))
         } else if is(&self.pages_input) {
             album_layout::parse_page_limit(&self.pages_input.text()).ok().map(|limit| album_layout::with_page_limit(&current, limit))
         } else {
@@ -963,8 +985,9 @@ impl AlbumView {
                 rotation_deg: 0.0,
                 layer: album_designs::next_layer(&others),
                 letter_order: album_designs::next_letter(&others),
-                corner_radius_mm: 0.0,
-                border_width_mm: 0.0,
+                // The album's defaults, capped to the area's size; editable in its popup.
+                corner_radius_mm: album_layout::area_default_for(here.album.default_corner_radius_mm, g.size),
+                border_width_mm: album_layout::area_default_for(here.album.default_border_width_mm, g.size),
                 border_color: 0,
             };
             db.create_area(&album_designs::with_geom(&blank, g)).map(|_| ())
@@ -1767,6 +1790,8 @@ impl AlbumView {
         self.portrait_radio.set_check_state(radio(!landscape));
         self.landscape_radio.set_check_state(radio(landscape));
         self.margin_input.set_text(&album_layout::format_margin(album.margin_mm));
+        self.border_default_input.set_text(&album_designs::format_mm(album.default_border_width_mm));
+        self.radius_default_input.set_text(&album_designs::format_mm(album.default_corner_radius_mm));
         self.pages_input.set_text(&album_layout::format_page_limit(album.page_limit));
         self.double_sided_check.set_check_state(if album.double_sided {
             nwg::CheckBoxState::Checked
@@ -1780,7 +1805,8 @@ impl AlbumView {
         self.filling.set(false);
     }
 
-    /// The padlock's state on screen: the settings it guards (and their captions) greyed out
+    /// The padlock's state on screen: the settings it guards (and their captions, including the
+    /// photo-area defaults) greyed out
     /// while locked, the button's face and tooltip, and the View menu's check. Name and the
     /// Designs strip are never locked.
     fn show_settings_lock(&self, locked: bool) {
@@ -1792,6 +1818,10 @@ impl AlbumView {
         self.landscape_radio.set_enabled(enabled);
         self.margin_caption.set_enabled(enabled);
         self.margin_input.set_enabled(enabled);
+        self.border_default_caption.set_enabled(enabled);
+        self.border_default_input.set_enabled(enabled);
+        self.radius_default_caption.set_enabled(enabled);
+        self.radius_default_input.set_enabled(enabled);
         self.pages_caption.set_enabled(enabled);
         self.pages_input.set_enabled(enabled);
         self.double_sided_check.set_enabled(enabled);
@@ -2019,6 +2049,16 @@ impl AlbumView {
             .child(&self.margin_input)
             .child_size(full_row(ROW_HEIGHT))
             .child_margin(below(ROW_GAP))
+            .child(&self.border_default_caption)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child(&self.border_default_input)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
+            .child(&self.radius_default_caption)
+            .child_size(full_row(CAPTION_HEIGHT))
+            .child(&self.radius_default_input)
+            .child_size(full_row(ROW_HEIGHT))
+            .child_margin(below(ROW_GAP))
             .child(&self.pages_caption)
             .child_size(full_row(CAPTION_HEIGHT))
             .child(&self.pages_input)
@@ -2233,7 +2273,7 @@ impl AlbumView {
 
     fn on_key_press(&self, data: &nwg::EventData, handle: nwg::ControlHandle) {
         let key = data.on_key();
-        let text_box = [&self.name_input, &self.margin_input, &self.pages_input].into_iter().find(|i| i.handle == handle);
+        let text_box = [&self.name_input, &self.margin_input, &self.border_default_input, &self.radius_default_input, &self.pages_input].into_iter().find(|i| i.handle == handle);
         if let (Some(input), nwg::keys::RETURN) = (text_box, key) {
             if let Some(hwnd) = input.handle.hwnd() {
                 self.commit_text_box(hwnd);

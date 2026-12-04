@@ -208,9 +208,14 @@ pub struct AlbumRecord {
     pub double_sided: bool,
     /// The first page of the spread last shown, so reopening the album resumes there.
     pub current_page: i64,
-    /// The padlock: while set, Paper size, Orientation, Safe margin, Pages and Double-sided
-    /// can't be changed (changing them reshapes the designs). Name stays editable.
+    /// The padlock: while set, Paper size, Orientation, Safe margin, Pages, Double-sided and the
+    /// two photo-area defaults can't be changed (changing them reshapes the designs). Name stays
+    /// editable.
     pub settings_locked: bool,
+    /// The border width (mm) a newly drawn photo area starts with; 0 for no border.
+    pub default_border_width_mm: f64,
+    /// The corner radius (mm) a newly drawn photo area starts with; 0 for square corners.
+    pub default_corner_radius_mm: f64,
 }
 
 /// A text area on one page/spread of an album (`album_text_areas`) — not part of any design.

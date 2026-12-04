@@ -154,6 +154,25 @@ pub fn parse_margin(text: &str, page_mm: (f64, f64)) -> Result<f64, ()> {
     }
 }
 
+/// The largest default border width or corner radius for a `page_mm` page: half its shorter
+/// side, the most a page-sized area could take (`album_designs::max_corner_radius`). A new
+/// area's own size caps the default further (`area_default_for`).
+pub fn max_area_default_mm(page_mm: (f64, f64)) -> f64 {
+    crate::album_designs::max_corner_radius(page_mm)
+}
+
+/// Parses the Default border width / Default corner radius boxes: a number of mm, 0 or more
+/// (`.` or `,` as the decimal separator), capped at `max_area_default_mm(page_mm)`.
+pub fn parse_area_default(text: &str, page_mm: (f64, f64)) -> Result<f64, ()> {
+    crate::album_designs::parse_corner_radius(text, page_mm)
+}
+
+/// The value a newly drawn `size` (mm) photo area starts with for album default `default_mm`:
+/// the default, capped at half the area's shorter side (as the popup caps a typed value).
+pub fn area_default_for(default_mm: f64, size: (f64, f64)) -> f64 {
+    default_mm.clamp(0.0, crate::album_designs::max_corner_radius(size))
+}
+
 /// The text the Safe margin box shows: no trailing `.0` for whole millimetres.
 pub fn format_margin(mm: f64) -> String {
     if mm.fract() == 0.0 {
@@ -282,6 +301,9 @@ fn normalized(mut album: AlbumRecord) -> AlbumRecord {
     album.current_page = first_page(spread_at(index, album.page_count, album.double_sided));
     let max_margin = max_margin_mm(album_page_mm(&album));
     album.margin_mm = album.margin_mm.clamp(0.0, max_margin);
+    let max_default = max_area_default_mm(album_page_mm(&album));
+    album.default_border_width_mm = album.default_border_width_mm.clamp(0.0, max_default);
+    album.default_corner_radius_mm = album.default_corner_radius_mm.clamp(0.0, max_default);
     album
 }
 
@@ -306,6 +328,16 @@ pub fn with_double_sided(album: &AlbumRecord, double_sided: bool) -> AlbumRecord
     normalized(AlbumRecord { double_sided, ..album.clone() })
 }
 
+/// A new default border width for newly drawn photo areas (existing areas keep theirs).
+pub fn with_default_border_width(album: &AlbumRecord, mm: f64) -> AlbumRecord {
+    normalized(AlbumRecord { default_border_width_mm: mm, ..album.clone() })
+}
+
+/// A new default corner radius for newly drawn photo areas (existing areas keep theirs).
+pub fn with_default_corner_radius(album: &AlbumRecord, mm: f64) -> AlbumRecord {
+    normalized(AlbumRecord { default_corner_radius_mm: mm, ..album.clone() })
+}
+
 /// Locks or unlocks the album's settings (the padlock).
 pub fn with_settings_locked(album: &AlbumRecord, settings_locked: bool) -> AlbumRecord {
     AlbumRecord { settings_locked, ..album.clone() }
@@ -320,7 +352,9 @@ pub fn locked_change_allowed(before: &AlbumRecord, after: &AlbumRecord) -> bool 
             && before.orientation == after.orientation
             && before.margin_mm == after.margin_mm
             && before.page_limit == after.page_limit
-            && before.double_sided == after.double_sided)
+            && before.double_sided == after.double_sided
+            && before.default_border_width_mm == after.default_border_width_mm
+            && before.default_corner_radius_mm == after.default_corner_radius_mm)
 }
 
 // ---- Removing pages ----
@@ -861,6 +895,8 @@ mod tests {
             double_sided: true,
             current_page: 1,
             settings_locked: false,
+            default_border_width_mm: 0.0,
+            default_corner_radius_mm: 0.0,
         }
     }
 
@@ -931,6 +967,8 @@ mod tests {
             with_margin(&locked, 15.0),
             with_page_limit(&locked, Some(4)),
             with_double_sided(&locked, false),
+            with_default_border_width(&locked, 2.0),
+            with_default_corner_radius(&locked, 5.0),
         ] {
             assert!(!locked_change_allowed(&locked, &changed), "{changed:?}");
         }
@@ -956,6 +994,30 @@ mod tests {
         assert!(locked_change_allowed(&open, &with_paper(&open, "LETTER")));
         assert!(locked_change_allowed(&open, &with_double_sided(&open, false)));
         assert!(locked_change_allowed(&open, &with_settings_locked(&open, true)));
+        assert!(locked_change_allowed(&open, &with_default_border_width(&open, 2.0)));
+        assert!(locked_change_allowed(&open, &with_default_corner_radius(&open, 5.0)));
+    }
+
+    #[test]
+    fn the_photo_area_defaults_are_millimetres_up_to_half_the_page() {
+        let a4 = (210.0, 297.0);
+        assert_eq!(parse_area_default("2,5", a4), Ok(2.5));
+        assert_eq!(parse_area_default(" 0 ", a4), Ok(0.0));
+        assert_eq!(parse_area_default("500", a4), Ok(105.0));
+        assert!(parse_area_default("-1", a4).is_err());
+        assert!(parse_area_default("wide", a4).is_err());
+        let set = with_default_corner_radius(&with_default_border_width(&album(), 1.5), 4.0);
+        assert_eq!((set.default_border_width_mm, set.default_corner_radius_mm), (1.5, 4.0));
+        // A smaller paper caps them at half its shorter side, as it caps the safe margin.
+        let big = with_default_corner_radius(&album(), 100.0);
+        assert_eq!(with_paper(&big, "A10").default_corner_radius_mm, 13.0);
+    }
+
+    #[test]
+    fn a_new_photo_area_takes_the_defaults_capped_to_its_size() {
+        assert_eq!(area_default_for(4.0, (60.0, 40.0)), 4.0);
+        assert_eq!(area_default_for(30.0, (60.0, 40.0)), 20.0);
+        assert_eq!(area_default_for(0.0, (60.0, 40.0)), 0.0);
     }
 
     #[test]

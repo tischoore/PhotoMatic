@@ -30,7 +30,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0022_add_album_text_areas.sql")),
             M::up(include_str!("migrations/0023_add_album_settings_locked.sql")),
             M::up(include_str!("migrations/0024_add_album_design_name_default.sql")),
-            // M::up(include_str!("migrations/0025_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0025_add_album_area_defaults.sql")),
+            // M::up(include_str!("migrations/0026_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -455,5 +456,8 @@ mod tests {
         assert!(designs[0].is_default);
         let default = designs[0].id;
         assert_eq!(crate::db::designs::spread_designs(&conn, 1).unwrap(), [(1, 10), (2, default), (3, default)]);
+        // Migration 0025: existing albums keep drawing borderless, square-cornered areas.
+        let album = crate::db::albums::get_album(&conn, 1).unwrap().unwrap();
+        assert_eq!((album.default_border_width_mm, album.default_corner_radius_mm), (0.0, 0.0));
     }
 }

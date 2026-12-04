@@ -7,7 +7,8 @@ use super::models::AlbumRecord;
 use super::DbError;
 
 const ALBUM_COLUMNS: &str =
-    "id, guid, collection_id, name, paper_size, orientation, margin_mm, page_count, page_limit, double_sided, current_page, settings_locked";
+    "id, guid, collection_id, name, paper_size, orientation, margin_mm, page_count, page_limit, double_sided, current_page, settings_locked, \
+     default_border_width_mm, default_corner_radius_mm";
 
 fn map_album_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumRecord> {
     Ok(AlbumRecord {
@@ -23,6 +24,8 @@ fn map_album_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumRecord> {
         double_sided: row.get(9)?,
         current_page: row.get(10)?,
         settings_locked: row.get(11)?,
+        default_border_width_mm: row.get(12)?,
+        default_corner_radius_mm: row.get(13)?,
     })
 }
 
@@ -94,7 +97,7 @@ pub fn list_albums_for_collection(conn: &Connection, collection_id: i64) -> Resu
 pub fn update_album(conn: &Connection, album: &AlbumRecord) -> Result<(), DbError> {
     conn.execute(
         "UPDATE album_settings SET name = ?2, paper_size = ?3, orientation = ?4, margin_mm = ?5, page_count = ?6, \
-         page_limit = ?7, double_sided = ?8, current_page = ?9, settings_locked = ?10 WHERE id = ?1",
+         page_limit = ?7, double_sided = ?8, current_page = ?9, settings_locked = ?10,          default_border_width_mm = ?11, default_corner_radius_mm = ?12 WHERE id = ?1",
         rusqlite::params![
             album.id,
             album.name,
@@ -106,6 +109,8 @@ pub fn update_album(conn: &Connection, album: &AlbumRecord) -> Result<(), DbErro
             album.double_sided,
             album.current_page,
             album.settings_locked,
+            album.default_border_width_mm,
+            album.default_corner_radius_mm,
         ],
     )
     .map_err(DbError::Sqlite)?;
@@ -199,6 +204,7 @@ mod tests {
         assert!(album.double_sided);
         assert_eq!(album.current_page, 1);
         assert!(!album.settings_locked, "a new album starts unlocked");
+        assert_eq!((album.default_border_width_mm, album.default_corner_radius_mm), (0.0, 0.0), "no border, square corners");
         assert_eq!(album.guid.len(), 36);
     }
 
@@ -224,6 +230,8 @@ mod tests {
         album.double_sided = false;
         album.current_page = 5;
         album.settings_locked = true;
+        album.default_border_width_mm = 1.5;
+        album.default_corner_radius_mm = 4.0;
 
         update_album(&conn, &album).unwrap();
 
