@@ -206,6 +206,35 @@ pub struct AlbumRecord {
     pub current_page: i64,
 }
 
+/// A text area on one page/spread of an album (`album_text_areas`) — not part of any design.
+/// Its formatting applies to the whole text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextAreaRecord {
+    pub id: i64,
+    pub guid: String,
+    pub album_id: i64,
+    /// The page/spread it sits on (its first page); the geometry is in that page/spread's
+    /// design coordinates, like a photo area's.
+    pub first_page: i64,
+    pub center_x_mm: f64,
+    pub center_y_mm: f64,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub rotation_deg: f64,
+    /// Order among the page/spread's text areas; higher is in front.
+    pub layer: i64,
+    pub text: String,
+    pub font_face: String,
+    pub font_size_pt: f64,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    /// The text colour as 0xRRGGBB (0 = black).
+    pub color: u32,
+    /// `"left"`, `"center"` or `"right"` (`crate::album_text::TextAlign`).
+    pub align: String,
+}
+
 /// A photo placed in a photo area on one page/spread (`album_area_photos`): the page/spread's
 /// first page, the area and the image (`images.key`), and which part of it shows: `crop_zoom`
 /// (1 = just covering the area) and the visible part's centre `crop_x`/`crop_y` as fractions

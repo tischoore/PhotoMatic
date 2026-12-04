@@ -7,6 +7,7 @@ mod images;
 mod migrations;
 pub mod models;
 mod project_settings;
+mod text_areas;
 
 pub use collections::DEFAULT_COLLECTION_DESCRIPTION;
 pub use events::{EventThresholds, MergePlan};
@@ -387,6 +388,26 @@ impl ProjectDb {
         designs::area_photos(&self.conn, album_id)
     }
 
+    pub fn create_text_area(&self, area: &models::TextAreaRecord) -> Result<i64, DbError> {
+        text_areas::create_text_area(&self.conn, area)
+    }
+
+    pub fn list_text_areas(&self, album_id: i64) -> Result<Vec<models::TextAreaRecord>, DbError> {
+        text_areas::list_text_areas(&self.conn, album_id)
+    }
+
+    pub fn update_text_area(&self, area: &models::TextAreaRecord) -> Result<(), DbError> {
+        text_areas::update_text_area(&self.conn, area)
+    }
+
+    pub fn update_text_areas(&self, areas: &[models::TextAreaRecord]) -> Result<(), DbError> {
+        text_areas::update_text_areas(&self.conn, areas)
+    }
+
+    pub fn delete_text_area(&self, id: i64) -> Result<(), DbError> {
+        text_areas::delete_text_area(&self.conn, id)
+    }
+
     /// Every collection, ordered by id ascending — backs the Left Navigation tree's
     /// Collections node and the Image Viewer's per-collection toggle buttons.
     pub fn list_collections(&self) -> Result<Vec<models::CollectionRecord>, DbError> {
@@ -559,7 +580,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 21);
+        assert_eq!(db.schema_version().unwrap(), 22);
 
         std::fs::remove_file(&path).ok();
     }

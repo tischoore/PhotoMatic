@@ -78,6 +78,7 @@ pub(crate) fn delete_for_albums(conn: &Connection, album_filter: &str, param: i6
     let designs = format!("SELECT id FROM album_designs WHERE album_id IN ({albums})");
     for sql in [
         format!("DELETE FROM album_area_photos WHERE album_id IN ({albums})"),
+        format!("DELETE FROM album_text_areas WHERE album_id IN ({albums})"),
         format!("DELETE FROM album_spread_designs WHERE album_id IN ({albums})"),
         format!("DELETE FROM album_design_areas WHERE design_id IN ({designs})"),
         format!("DELETE FROM album_designs WHERE album_id IN ({albums})"),

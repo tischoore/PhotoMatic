@@ -625,6 +625,10 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::album_menu_add_area])]
     album_add_area: nwg::MenuItem,
 
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_ADD_TEXT_AREA)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_add_text])]
+    album_add_text: nwg::MenuItem,
+
     #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_DESIGN_MODE, check: true)]
     #[nwg_events(OnMenuItemSelected: [App::album_menu_design_mode])]
     album_design_mode: nwg::MenuItem,
@@ -2526,7 +2530,11 @@ impl App {
             AlbumEvent::UnhandledKey(key) => self.run_shortcut(key),
             AlbumEvent::StatusChanged => {
                 if let Some(album) = self.current_album() {
-                    self.album_design_mode.set_checked(album.design_mode());
+                    let design_mode = album.design_mode();
+                    self.album_design_mode.set_checked(design_mode);
+                    // Photo areas are drawn in Design mode, text areas in Album mode.
+                    self.album_add_area.set_enabled(design_mode);
+                    self.album_add_text.set_enabled(!design_mode);
                 }
                 if self.docked_shown.get() == Some(DockedDoc::Album) {
                     self.refresh_status_bar();
@@ -3463,6 +3471,12 @@ impl App {
     fn album_menu_add_area(&self) {
         if let Some(album) = self.current_album() {
             album.toggle_add_area();
+        }
+    }
+
+    fn album_menu_add_text(&self) {
+        if let Some(album) = self.current_album() {
+            album.toggle_add_text();
         }
     }
 

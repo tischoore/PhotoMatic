@@ -1,5 +1,7 @@
 use native_windows_gui as nwg;
 
+use crate::album_text::{TextAlign, TextCommand};
+
 /// A keyboard action reachable inside the Album window.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum AlbumAction {
@@ -29,6 +31,26 @@ pub fn resolve(key: u32, ctrl: bool) -> Option<AlbumAction> {
         nwg::keys::NEXT if !ctrl => Some(AlbumAction::NextPages),
         nwg::keys::ESCAPE if !ctrl => Some(AlbumAction::Cancel),
         nwg::keys::DELETE if !ctrl => Some(AlbumAction::DeleteArea),
+        _ => None,
+    }
+}
+
+/// Maps a virtual-key code and Ctrl state to the text formatting it stands for, while a text
+/// area is selected or being edited: the Windows-standard word-processor keys Ctrl+B (Bold),
+/// Ctrl+I (Italic), Ctrl+U (Underline), Ctrl+L/Ctrl+E/Ctrl+R (align left/centre/right) and
+/// Ctrl+A (Select All). Cut, Copy and Paste (Ctrl+X/C/V) are the edit box's own.
+pub fn resolve_text(key: u32, ctrl: bool) -> Option<TextCommand> {
+    if !ctrl {
+        return None;
+    }
+    match key {
+        nwg::keys::_B => Some(TextCommand::Bold),
+        nwg::keys::_I => Some(TextCommand::Italic),
+        nwg::keys::_U => Some(TextCommand::Underline),
+        nwg::keys::_L => Some(TextCommand::Align(TextAlign::Left)),
+        nwg::keys::_E => Some(TextCommand::Align(TextAlign::Center)),
+        nwg::keys::_R => Some(TextCommand::Align(TextAlign::Right)),
+        nwg::keys::_A => Some(TextCommand::SelectAll),
         _ => None,
     }
 }
@@ -74,6 +96,24 @@ mod tests {
     fn arrow_keys_are_not_album_shortcuts() {
         assert_eq!(resolve(nwg::keys::LEFT, false), None);
         assert_eq!(resolve(nwg::keys::RIGHT, false), None);
+    }
+
+    #[test]
+    fn the_standard_formatting_keys_format_text() {
+        assert_eq!(resolve_text(nwg::keys::_B, true), Some(TextCommand::Bold));
+        assert_eq!(resolve_text(nwg::keys::_I, true), Some(TextCommand::Italic));
+        assert_eq!(resolve_text(nwg::keys::_U, true), Some(TextCommand::Underline));
+        assert_eq!(resolve_text(nwg::keys::_L, true), Some(TextCommand::Align(TextAlign::Left)));
+        assert_eq!(resolve_text(nwg::keys::_E, true), Some(TextCommand::Align(TextAlign::Center)));
+        assert_eq!(resolve_text(nwg::keys::_R, true), Some(TextCommand::Align(TextAlign::Right)));
+        assert_eq!(resolve_text(nwg::keys::_A, true), Some(TextCommand::SelectAll));
+    }
+
+    #[test]
+    fn formatting_keys_need_ctrl_and_leave_ctrl_w_alone() {
+        assert_eq!(resolve_text(nwg::keys::_B, false), None);
+        assert_eq!(resolve_text(nwg::keys::_W, true), None);
+        assert_eq!(resolve_text(nwg::keys::_C, true), None, "Copy is the edit box's own");
     }
 
     #[test]

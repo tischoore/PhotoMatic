@@ -20,8 +20,9 @@ use winapi::shared::windef::{HDC, HWND};
 use crate::album_designs::{self, AlbumMode, CanvasLayer, Context, DesignForward, DesignKind, Effect, Geom, Tool};
 use crate::album_layout::{self, CanvasLayout, Forward, Orientation, PxRect, Spread, TickKind};
 use crate::album_shortcuts::{self, AlbumAction};
+use crate::album_text::{self, TextAlign, TextCommand};
 use crate::db;
-use crate::db::models::{AlbumRecord, AreaPhotoRecord, DesignAreaRecord, DesignRecord, ImageRecord};
+use crate::db::models::{AlbumRecord, AreaPhotoRecord, DesignAreaRecord, DesignRecord, ImageRecord, TextAreaRecord};
 use crate::keyboard;
 use crate::panel_background;
 use crate::ui_labels;
@@ -58,6 +59,11 @@ const THUMB_H: i32 = 72;
 const MARGIN_COLOR: (u8, u8, u8) = (220, 0, 0);
 /// Photo areas' outline colour: a green frame line, like the red margin guides but distinct.
 const AREA_COLOR: (u8, u8, u8) = (0, 160, 0);
+/// Text areas' dotted outline: a neutral grey, so it reads as a guide rather than content.
+const TEXT_GUIDE_COLOR: (u8, u8, u8) = (128, 128, 128);
+/// Posted to an in-place edit box when it has lost focus, with the edited text area's id: the
+/// edit ends then, once the focus change has settled (see `bind_text_edit`).
+const WM_END_TEXT_EDIT: u32 = winapi::um::winuser::WM_APP + 0x16;
 /// Ruler tick lengths in pixels, by tick kind.
 const CM_TICK_PX: i32 = 10;
 const HALF_CM_TICK_PX: i32 = 7;
@@ -203,6 +209,24 @@ pub struct AlbumView {
     /// `photos`; `start` is put back on Esc).
     photo_pan: Cell<Option<PhotoPan>>,
 
+    /// Album mode: every text area of the album, on every page/spread.
+    text_areas: RefCell<Vec<TextAreaRecord>>,
+    /// Album mode: what the canvas's mouse is doing with text areas (Add Text Area, a Ctrl+drag
+    /// move, a Shift+drag turn) — the same state machine as Design mode's photo areas.
+    text_tool: Cell<Tool>,
+    /// The text area last clicked, right-clicked or being edited on the shown page/spread:
+    /// the one the formatting keys, the context menu and Delete act on.
+    selected_text: Cell<Option<i64>>,
+    /// The text area open in an in-place edit box.
+    editing_text: Cell<Option<i64>>,
+    /// The in-place edit boxes (raw multi-line EDIT controls on the canvas), one per
+    /// `TextAlign`, since an edit box only takes its alignment when it is created.
+    text_edits: Cell<[usize; 3]>,
+    /// The font (`HFONT`) the open edit box shows its text in; replaced as the text is formatted.
+    edit_font: Cell<usize>,
+    /// Set while the Font or Color dialog is open over the text, so the edit stays open.
+    text_dialog_open: Cell<bool>,
+
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
     header_font: nwg::Font,
 
@@ -238,6 +262,11 @@ pub struct AlbumView {
     #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_ADD_PHOTO_AREA)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::toggle_add_area])]
     view_add_area: nwg::MenuItem,
+
+    /// The menu twin of the toolbar's Add Text Area toggle (Album mode; mnemonic only).
+    #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_ADD_TEXT_AREA)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::toggle_add_text])]
+    view_add_text: nwg::MenuItem,
 
     /// The menu twin of the toolbar's Design Mode toggle (checked in Design mode).
     #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_DESIGN_MODE, check: true)]
@@ -289,8 +318,9 @@ pub struct AlbumView {
     #[nwg_events(OnButtonClick: [AlbumView::mode_clicked])]
     mode_button: nwg::CheckBox,
 
-    /// Add Photo Area: a push-button-style toggle (like the viewer's Auto Correct) that stays
-    /// down while new photo areas are drawn, two clicks each.
+    /// Add Photo Area (Design mode) / Add Text Area (Album mode): a push-button-style toggle
+    /// (like the viewer's Auto Correct) that stays down while new areas are drawn, two clicks
+    /// each.
     #[nwg_control(parent: window, text: ui_labels::ALBUM_ADD_PHOTO_AREA, flags: "VISIBLE|TAB_STOP|PUSHLIKE", check_state: nwg::CheckBoxState::Unchecked)]
     #[nwg_events(OnButtonClick: [AlbumView::add_area_clicked])]
     add_area_button: nwg::CheckBox,
@@ -494,6 +524,8 @@ impl AlbumView {
         album.bind_canvas_painting();
         album.bind_text_box_commit();
         album.bind_key_handler();
+        // After the key handler, so NWG's key handling stays out of the typing.
+        album.create_text_edits();
         album.bind_drag_handler();
         album.bind_cancel_command();
         album.bind_popup_handler();
@@ -516,6 +548,9 @@ impl AlbumView {
         *self.source_dir.borrow_mut() = session.source_dir;
         *self.album.borrow_mut() = Some(session.album);
         self.photo_cache.borrow_mut().clear();
+        self.end_text_edit();
+        self.selected_text.set(None);
+        self.text_tool.set(Tool::Idle);
         self.tool.set(Tool::Idle);
         self.mode.set(AlbumMode::Album);
         self.design_index.set(0);
@@ -557,6 +592,7 @@ impl AlbumView {
 
     /// Hides the album and tells the owner; the window itself is kept for the next album.
     pub fn close(&self) {
+        self.end_text_edit();
         self.hide_popup();
         // Closing ends Design mode: the album reopens (always) in Album mode.
         self.tool.set(Tool::Idle);
@@ -701,6 +737,12 @@ impl AlbumView {
                 .map(|a| album_designs::rescale(a, kind_of(a.design_id), old_mm, new_mm))
                 .collect();
             db.update_areas(&scaled)?;
+            let texts: Vec<TextAreaRecord> = db
+                .list_text_areas(after.id)?
+                .iter()
+                .map(|t| album_text::rescale_text(t, album_text::kind_on(after, t.first_page), old_mm, new_mm))
+                .collect();
+            db.update_text_areas(&texts)?;
         }
         if before.page_count != after.page_count || before.double_sided != after.double_sided {
             let stale = album_designs::stale_selections(
@@ -756,15 +798,17 @@ impl AlbumView {
             let photos = db.area_photos(album.id)?;
             let keys: Vec<String> = photos.iter().map(|p| p.image_key.clone()).collect();
             let images = db.list_images_by_keys(&keys)?;
-            Ok((db.list_designs(album.id)?, db.spread_designs(album.id)?, db.list_album_areas(album.id)?, photos, images))
+            let texts = db.list_text_areas(album.id)?;
+            Ok((db.list_designs(album.id)?, db.spread_designs(album.id)?, db.list_album_areas(album.id)?, photos, images, texts))
         });
-        let (designs, selections, all_areas, photos, images) = match loaded {
+        let (designs, selections, all_areas, photos, images, texts) = match loaded {
             Ok(v) => v,
             Err(err) => {
                 nwg::simple_message("PhotoMatic", &format!("Failed to read the album's designs: {err}"));
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             }
         };
+        *self.text_areas.borrow_mut() = texts;
         self.design_index.set(self.design_index.get().min(designs.len().saturating_sub(1)));
         *self.photos.borrow_mut() = photos;
         *self.photo_images.borrow_mut() = images.into_iter().map(|i| (i.key.clone(), i)).collect();
@@ -849,27 +893,59 @@ impl AlbumView {
         self.refresh_add_area();
     }
 
-    /// The toolbar's Add Photo Area toggle was clicked.
+    /// The toolbar's Add Photo Area / Add Text Area toggle was clicked.
     fn add_area_clicked(&self) {
         let on = self.add_area_button.check_state() == nwg::CheckBoxState::Checked;
         self.set_add_area(on);
     }
 
-    /// View > Add Photo Area and the merged Album menu's Add Photo Area: flips the toggle.
+    /// View > Add Photo Area and the merged Album menu's Add Photo Area (Design mode): flips
+    /// the toggle.
     pub fn toggle_add_area(&self) {
-        self.set_add_area(!album_designs::is_armed(self.tool.get()));
+        if self.mode.get() == AlbumMode::Design {
+            self.set_add_area(!album_designs::is_armed(self.tool.get()));
+        }
+    }
+
+    /// View > Add Text Area and the merged Album menu's Add Text Area (Album mode): flips the
+    /// toggle.
+    pub fn toggle_add_text(&self) {
+        if self.mode.get() == AlbumMode::Album {
+            self.set_add_area(!album_designs::is_armed(self.text_tool.get()));
+        }
+    }
+
+    /// The tool the toolbar's toggle arms: photo areas in Design mode, text areas in Album mode.
+    fn add_tool(&self) -> &Cell<Tool> {
+        match self.mode.get() {
+            AlbumMode::Design => &self.tool,
+            AlbumMode::Album => &self.text_tool,
+        }
+    }
+
+    /// Whether the toggle can be switched on: in Design mode on a design, in Album mode on any
+    /// page/spread.
+    fn can_add(&self) -> bool {
+        match self.mode.get() {
+            AlbumMode::Design => self.can_edit_design(),
+            AlbumMode::Album => self.here().is_some(),
+        }
     }
 
     fn set_add_area(&self, on: bool) {
-        let on = on && self.can_edit_design();
-        self.tool.set(album_designs::set_armed(self.tool.get(), on));
+        let on = on && self.can_add();
+        if self.mode.get() == AlbumMode::Album {
+            self.end_text_edit();
+        }
+        let tool = self.add_tool();
+        tool.set(album_designs::set_armed(tool.get(), on));
         self.refresh_add_area();
         self.invalidate_canvas();
     }
 
     /// Keeps the toggle button and the status line in step with the tool.
     fn refresh_add_area(&self) {
-        let armed = album_designs::is_armed(self.tool.get());
+        let armed = album_designs::is_armed(self.add_tool().get());
         self.add_area_button.set_check_state(if armed { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked });
         self.refresh_toolbar();
     }
@@ -879,6 +955,9 @@ impl AlbumView {
     fn cancel(&self) {
         if self.photo_pan.get().is_some() {
             self.end_photo_pan(false);
+            return;
+        }
+        if self.cancel_text() {
             return;
         }
         let tool = self.tool.get();
@@ -920,8 +999,7 @@ impl AlbumView {
     fn canvas_step(&self, x: i32, y: i32, step: impl FnOnce(Tool, &Context, album_designs::Point) -> (Tool, Effect)) {
         let Some((layout, here)) = self.canvas_geometry() else { return };
         let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (x as f64, y as f64));
-        let areas = self.areas.borrow().clone();
-        let ctx = Context { kind: here.kind, page_mm: here.page_mm, margin_mm: here.album.margin_mm, areas: &areas };
+        let ctx = Context::for_areas(here.kind, here.page_mm, here.album.margin_mm, &self.areas.borrow());
         let (tool, effect) = step(self.tool.get(), &ctx, p);
         self.tool.set(tool);
         self.apply_effect(effect);
@@ -932,6 +1010,13 @@ impl AlbumView {
             winapi::um::winuser::SetFocus(hwnd);
         }
         if self.mode.get() == AlbumMode::Album {
+            // A click on the canvas (outside the edit box) ends any text editing first.
+            self.end_text_edit();
+            // Text areas lie on top of the photos, so they get the click first.
+            if self.text_mouse_down(hwnd, x, y, ctrl, shift) {
+                return;
+            }
+            self.select_text(None);
             if ctrl {
                 // Ctrl+press on a filled area moves its photo; on an empty one it does nothing.
                 if let Some((area, here)) = self.filled_area_at(x, y) {
@@ -968,6 +1053,10 @@ impl AlbumView {
             }
             return;
         }
+        if matches!(self.text_tool.get(), Tool::Drawing { .. } | Tool::Moving { .. } | Tool::Rotating { .. }) {
+            self.text_step(x, y, album_designs::drag);
+            return;
+        }
         if matches!(self.tool.get(), Tool::Drawing { .. } | Tool::Moving { .. } | Tool::Rotating { .. }) {
             self.canvas_step(x, y, album_designs::drag);
         }
@@ -976,6 +1065,14 @@ impl AlbumView {
     fn canvas_mouse_up(&self) {
         if self.photo_pan.get().is_some() {
             self.end_photo_pan(true);
+            return;
+        }
+        let text_tool = self.text_tool.get();
+        if album_designs::is_dragging(text_tool) {
+            self.release_capture();
+            let (next, effect) = album_designs::release(text_tool);
+            self.text_tool.set(next);
+            self.apply_text_effect(effect, (0, 0));
             return;
         }
         let tool = self.tool.get();
@@ -991,6 +1088,12 @@ impl AlbumView {
     fn canvas_capture_lost(&self) {
         if !self.releasing_capture.get() && self.photo_pan.get().is_some() {
             self.end_photo_pan(false);
+            return;
+        }
+        if !self.releasing_capture.get() && album_designs::is_dragging(self.text_tool.get()) {
+            let (next, effect) = album_designs::escape(self.text_tool.get());
+            self.text_tool.set(next);
+            self.apply_text_effect(effect, (0, 0));
             return;
         }
         if !self.releasing_capture.get() && album_designs::is_dragging(self.tool.get()) {
@@ -1012,7 +1115,18 @@ impl AlbumView {
                 ScreenToClient(hwnd, &mut pt);
             }
             let ctrl = keyboard::key_down(winapi::um::winuser::VK_CONTROL);
-            let cursor = if self.photo_pan.get().is_some() || (ctrl && self.filled_area_at(pt.x, pt.y).is_some()) {
+            let shift = keyboard::key_down(winapi::um::winuser::VK_SHIFT);
+            let text_tool = self.text_tool.get();
+            let on_text = self.text_at(pt.x, pt.y).is_some();
+            let cursor = if album_designs::is_dragging(text_tool) {
+                IDC_SIZEALL
+            } else if album_designs::is_armed(text_tool) {
+                IDC_CROSS
+            } else if on_text && (ctrl || shift) {
+                IDC_SIZEALL
+            } else if on_text {
+                winapi::um::winuser::IDC_IBEAM
+            } else if self.photo_pan.get().is_some() || (ctrl && self.filled_area_at(pt.x, pt.y).is_some()) {
                 IDC_SIZEALL
             } else if self.area_at(pt.x, pt.y).is_some() {
                 winapi::um::winuser::IDC_HAND
@@ -1399,7 +1513,11 @@ impl AlbumView {
         if matches!(self.tool.get(), Tool::Drawing { .. }) {
             self.tool.set(Tool::AddArmed);
         }
+        if matches!(self.text_tool.get(), Tool::Drawing { .. }) {
+            self.text_tool.set(Tool::AddArmed);
+        }
         self.reload_designs();
+        self.drop_text_off_page();
         self.refresh_properties();
         self.rebuild_strip();
         self.refresh_add_area();
@@ -1435,8 +1553,10 @@ impl AlbumView {
         self.mode_button.set_check_state(check(design_mode));
         self.view_mode.set_checked(design_mode);
         let can_edit = self.can_edit_design();
-        self.add_area_button.set_enabled(can_edit);
+        self.add_area_button.set_text(if design_mode { ui_labels::ALBUM_ADD_PHOTO_AREA } else { ui_labels::ALBUM_ADD_TEXT_AREA });
+        self.add_area_button.set_enabled(self.can_add());
         self.view_add_area.set_enabled(can_edit);
+        self.view_add_text.set_enabled(!design_mode);
         if design_mode {
             let designs = self.designs.borrow().clone();
             let index = self.design_index.get();
@@ -1487,6 +1607,12 @@ impl AlbumView {
             return "Click two corners to add a photo area (Esc to stop)".to_string();
         }
         let Some(here) = self.here() else { return String::new() };
+        if self.mode.get() == AlbumMode::Album && album_designs::is_armed(self.text_tool.get()) {
+            return "Click two corners to add a text area (Esc to stop)".to_string();
+        }
+        if self.mode.get() == AlbumMode::Album && self.selected_text.get().is_some() {
+            return "Text area: click to type; Ctrl+drag moves it, Shift+drag turns it, right-click formats it".to_string();
+        }
         if self.mode.get() == AlbumMode::Album {
             if let Some((area, _)) = self.pending_pick.get() {
                 return format!("Choose a photo for {} in the Image Viewer, then press Select", self.area_letter(area));
@@ -1695,6 +1821,20 @@ impl AlbumView {
                     None
                 }
             }
+            // The in-place edit box: the text area's colour on the page's white.
+            winapi::um::winuser::WM_CTLCOLOREDIT => {
+                let album = weak.upgrade()?;
+                if !album.text_edits.get().contains(&(l as usize)) {
+                    return None;
+                }
+                let rgb = album.editing_text.get().and_then(|id| album.text_area(id)).map_or(0, |a| a.color);
+                unsafe {
+                    use winapi::um::winuser::{GetSysColor, GetSysColorBrush, COLOR_WINDOW};
+                    winapi::um::wingdi::SetTextColor(w as HDC, album_designs::rgb_to_colorref(rgb));
+                    winapi::um::wingdi::SetBkColor(w as HDC, GetSysColor(COLOR_WINDOW));
+                    Some(GetSysColorBrush(COLOR_WINDOW) as isize)
+                }
+            }
             WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_SETCURSOR | WM_KEYDOWN => {
                 let album = weak.upgrade()?;
                 let (x, y) = ((l & 0xFFFF) as u16 as i16 as i32, ((l >> 16) & 0xFFFF) as u16 as i16 as i32);
@@ -1710,6 +1850,9 @@ impl AlbumView {
                     _ => {
                         // The canvas has focus after a click: the album's keys still apply.
                         let ctrl = keyboard::key_down(winapi::um::winuser::VK_CONTROL);
+                        if album.text_key(w as u32, ctrl) {
+                            return Some(0);
+                        }
                         match album_shortcuts::resolve(w as u32, ctrl) {
                             Some(AlbumAction::Close) => album.close(),
                             Some(AlbumAction::PreviousPages) => album.previous_pages(),
@@ -1734,6 +1877,10 @@ impl AlbumView {
             WM_SIZE => {
                 unsafe {
                     winapi::um::winuser::InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                // The page's scale changed: the open edit box follows its text area.
+                if let Some(album) = weak.upgrade() {
+                    album.refresh_text_edit();
                 }
                 None
             }
@@ -1946,6 +2093,8 @@ impl AlbumView {
                     }
                 }
                 CanvasLayer::Areas => self.draw_areas(dc, &layout, (!design_mode).then_some(here.first_page)),
+                CanvasLayer::Text if !design_mode => self.draw_text_areas(dc, &layout, here.first_page),
+                CanvasLayer::Text => {}
                 CanvasLayer::SafeMargin => {
                     for (_, page) in &layout.pages {
                         let safe = album_layout::margin_rect(*page, album.margin_mm, layout.scale);
@@ -2115,9 +2264,12 @@ impl AlbumView {
             self.refresh_toolbar();
             return;
         }
-        if album_designs::is_dragging(self.tool.get()) {
+        if album_designs::is_dragging(self.tool.get()) || album_designs::is_dragging(self.text_tool.get()) {
             self.release_capture();
         }
+        self.end_text_edit();
+        self.selected_text.set(None);
+        self.text_tool.set(Tool::Idle);
         self.tool.set(Tool::Idle);
         self.hide_popup();
         self.drop_pick(true);
@@ -2247,6 +2399,13 @@ impl AlbumView {
     /// Album mode: right-clicking a filled photo area offers Remove Photo.
     fn canvas_context_menu(&self, x: i32, y: i32) {
         if self.mode.get() != AlbumMode::Album {
+            return;
+        }
+        if let Some(id) = self.text_at(x, y) {
+            if self.editing_text.get() != Some(id) {
+                self.end_text_edit();
+            }
+            self.show_text_menu(id);
             return;
         }
         let Some((id, here)) = self.area_at(x, y) else { return };
@@ -2490,6 +2649,735 @@ fn fill_polygon_hatched(dc: HDC, points: &[winapi::shared::windef::POINT]) {
     }
 }
 
+impl AlbumView {
+    // ---- Album mode: text areas ----
+
+    /// Builds the in-place edit boxes on the canvas: hidden multi-line EDIT controls, one per
+    /// alignment (an edit box only takes its alignment when it is created). Made after
+    /// `bind_key_handler`, so NWG's key handling (Page Up/Down, Delete) stays out of the
+    /// typing; `bind_text_edit` gives them the keys they need.
+    fn create_text_edits(&self) {
+        use winapi::um::winuser::{
+            CreateWindowExW, GetWindowLongPtrW, SetWindowLongPtrW, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWL_STYLE,
+            WS_CHILD, WS_CLIPCHILDREN,
+        };
+        let Some(canvas) = self.canvas_frame.handle.hwnd() else { return };
+        let class: Vec<u16> = "EDIT\0".encode_utf16().collect();
+        let empty = [0u16];
+        let instance = unsafe { winapi::um::libloaderapi::GetModuleHandleW(std::ptr::null()) };
+        let mut edits = [0usize; 3];
+        for (index, align) in TextAlign::ALL.into_iter().enumerate() {
+            let style = WS_CHILD | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | album_text::edit_align_style(align);
+            let edit = unsafe {
+                CreateWindowExW(0, class.as_ptr(), empty.as_ptr(), style, 0, 0, 10, 10, canvas, std::ptr::null_mut(), instance, std::ptr::null_mut())
+            };
+            if !edit.is_null() {
+                self.bind_text_edit(edit, index);
+                edits[index] = edit as usize;
+            }
+        }
+        self.text_edits.set(edits);
+        // The canvas paints itself by hand; it must leave the edit box's pixels alone.
+        unsafe {
+            let style = GetWindowLongPtrW(canvas, GWL_STYLE);
+            SetWindowLongPtrW(canvas, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
+        }
+    }
+
+    /// An edit box's own keys and focus: Esc ends the edit, the formatting keys
+    /// (`album_shortcuts::resolve_text`) format the text, Ctrl+W still closes the album, and the
+    /// edit ends once focus has moved to another control of the album (not when the whole
+    /// application is switched away from, nor while the Font or Color dialog is open).
+    fn bind_text_edit(&self, edit: HWND, index: usize) {
+        use winapi::um::winuser::{GetFocus, PostMessageW, VK_CONTROL, VK_ESCAPE, WM_CHAR, WM_CONTEXTMENU, WM_KEYDOWN, WM_KILLFOCUS};
+        const TEXT_EDIT_HANDLER_ID: usize = 0x5054_0020;
+        let weak = self.self_weak.borrow().clone();
+        let _ = nwg::bind_raw_event_handler(&nwg::ControlHandle::Hwnd(edit), TEXT_EDIT_HANDLER_ID + index, move |hwnd, msg, w, _l| {
+            let album = weak.upgrade()?;
+            match msg {
+                WM_KEYDOWN => {
+                    let ctrl = keyboard::key_down(VK_CONTROL);
+                    if w as i32 == VK_ESCAPE {
+                        album.end_text_edit();
+                        return Some(0);
+                    }
+                    if let Some(command) = album_shortcuts::resolve_text(w as u32, ctrl) {
+                        album.text_command(command);
+                        return Some(0);
+                    }
+                    if album_shortcuts::resolve(w as u32, ctrl) == Some(AlbumAction::Close) {
+                        album.close();
+                        return Some(0);
+                    }
+                    None
+                }
+                WM_CHAR if album_text::swallows_char(w as u32) => Some(0),
+                WM_KILLFOCUS => {
+                    if w != 0 && !album.text_dialog_open.get() {
+                        if let Some(id) = album.editing_text.get() {
+                            unsafe {
+                                PostMessageW(hwnd, WM_END_TEXT_EDIT, id as usize, 0);
+                            }
+                        }
+                    }
+                    None
+                }
+                WM_END_TEXT_EDIT => {
+                    // Focus may have come back, or moved to the box of another alignment.
+                    let focus = unsafe { GetFocus() } as usize;
+                    if album.editing_text.get() == Some(w as i64) && !album.text_edits.get().contains(&focus) {
+                        album.end_text_edit();
+                    }
+                    Some(0)
+                }
+                WM_CONTEXTMENU => {
+                    if let Some(id) = album.editing_text.get() {
+                        album.show_text_menu(id);
+                    }
+                    Some(0)
+                }
+                _ => None,
+            }
+        });
+    }
+
+    /// Text area `id` as last saved (or as being edited, but for its text).
+    fn text_area(&self, id: i64) -> Option<TextAreaRecord> {
+        self.text_areas.borrow().iter().find(|a| a.id == id).cloned()
+    }
+
+    /// The edit box for `align`.
+    fn edit_for(&self, align: TextAlign) -> Option<HWND> {
+        let index = TextAlign::ALL.iter().position(|a| *a == align)?;
+        let edit = self.text_edits.get()[index];
+        (edit != 0).then_some(edit as HWND)
+    }
+
+    /// The edit box being shown, if any.
+    fn shown_edit(&self) -> Option<HWND> {
+        self.text_edits
+            .get()
+            .into_iter()
+            .find(|e| *e != 0 && unsafe { winapi::um::winuser::IsWindowVisible(*e as HWND) } != 0)
+            .map(|e| e as HWND)
+    }
+
+    /// The canvas state machine's view of the shown page/spread's text areas: they are the
+    /// shapes, and they also snap to the design's photo areas.
+    fn text_context(&self) -> Option<(Context, CanvasLayout, Here)> {
+        let (layout, here) = self.canvas_geometry()?;
+        let shapes = album_text::text_shapes(&self.text_areas.borrow(), here.first_page);
+        let snap_boxes = self.areas.borrow().iter().map(|a| album_designs::geom(a).bounding_box()).collect();
+        let ctx = Context { kind: here.kind, page_mm: here.page_mm, margin_mm: here.album.margin_mm, shapes, snap_boxes };
+        Some((ctx, layout, here))
+    }
+
+    /// The topmost text area under canvas pixel `(x, y)` (Album mode).
+    fn text_at(&self, x: i32, y: i32) -> Option<i64> {
+        if self.mode.get() != AlbumMode::Album {
+            return None;
+        }
+        let (ctx, layout, _) = self.text_context()?;
+        let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (x as f64, y as f64));
+        album_designs::hit_test_shapes(&ctx.shapes, p)
+    }
+
+    /// Album mode's mouse press for the text areas: Add Text Area's drawing, a Ctrl+drag move,
+    /// a Shift+drag turn, or a plain click that starts typing. Returns whether the press was
+    /// theirs (otherwise it goes on to the photo areas).
+    fn text_mouse_down(&self, hwnd: HWND, x: i32, y: i32, ctrl: bool, shift: bool) -> bool {
+        let Some((ctx, layout, _)) = self.text_context() else { return false };
+        let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (x as f64, y as f64));
+        let tool = self.text_tool.get();
+        let hit = album_designs::hit_test_shapes(&ctx.shapes, p);
+        if hit.is_none() && !album_designs::is_armed(tool) {
+            return false;
+        }
+        if let Some(id) = hit {
+            self.select_text(Some(id));
+        }
+        let (next, effect) = album_designs::press(tool, &ctx, p, ctrl, shift);
+        self.text_tool.set(next);
+        if album_designs::is_dragging(next) {
+            unsafe {
+                winapi::um::winuser::SetCapture(hwnd);
+            }
+        }
+        self.apply_text_effect(effect, (x, y));
+        true
+    }
+
+    /// Runs one text-area state-machine step for the canvas pixel `(x, y)`.
+    fn text_step(&self, x: i32, y: i32, step: impl FnOnce(Tool, &Context, album_designs::Point) -> (Tool, Effect)) {
+        let Some((ctx, layout, _)) = self.text_context() else { return };
+        let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (x as f64, y as f64));
+        let (tool, effect) = step(self.text_tool.get(), &ctx, p);
+        self.text_tool.set(tool);
+        self.apply_text_effect(effect, (x, y));
+    }
+
+    /// Carries out what the text areas' state machine asked for; `click` is where the mouse is.
+    fn apply_text_effect(&self, effect: Effect, click: (i32, i32)) {
+        match effect {
+            Effect::None => return,
+            Effect::Preview | Effect::Cancel | Effect::Disarm => self.invalidate_canvas(),
+            Effect::Create(g) => {
+                // One text area per Add Text Area: typing starts in it straight away.
+                self.text_tool.set(Tool::Idle);
+                self.create_text_area(g);
+            }
+            Effect::Commit(id, g) => {
+                if let Some(area) = self.text_area(id) {
+                    self.save_text_area(album_text::with_text_geom(&area, g));
+                }
+            }
+            Effect::OpenPopup(id) => self.start_text_edit(id, Some(click)),
+        }
+        self.refresh_add_area();
+    }
+
+    /// Selects text area `id` (or none), for the formatting keys, Delete and the status line.
+    fn select_text(&self, id: Option<i64>) {
+        if self.selected_text.replace(id) != id {
+            self.invalidate_canvas();
+            self.refresh_toolbar();
+        }
+    }
+
+    /// Esc for the text areas: ends typing, else abandons a draw/move/turn or switches Add Text
+    /// Area off, else deselects. Returns whether there was anything to cancel.
+    fn cancel_text(&self) -> bool {
+        if self.editing_text.get().is_some() {
+            self.end_text_edit();
+            return true;
+        }
+        let tool = self.text_tool.get();
+        if tool != Tool::Idle {
+            if album_designs::is_dragging(tool) {
+                self.release_capture();
+            }
+            let (next, effect) = album_designs::escape(tool);
+            self.text_tool.set(next);
+            self.apply_text_effect(effect, (0, 0));
+            return true;
+        }
+        if self.selected_text.get().is_some() {
+            self.select_text(None);
+            return true;
+        }
+        false
+    }
+
+    /// The canvas's keys for the selected text area (not being typed in): the formatting keys,
+    /// and Delete, which deletes it. Returns whether the key was used.
+    fn text_key(&self, key: u32, ctrl: bool) -> bool {
+        if self.mode.get() != AlbumMode::Album {
+            return false;
+        }
+        let Some(id) = self.selected_text.get() else { return false };
+        match album_shortcuts::resolve_text(key, ctrl) {
+            Some(TextCommand::SelectAll) => false,
+            Some(command) => {
+                self.text_command(command);
+                true
+            }
+            None if album_shortcuts::resolve(key, ctrl) == Some(AlbumAction::DeleteArea) => {
+                self.delete_text_area(id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// After a page flip or a reload: ends typing in, and deselects, a text area that is no
+    /// longer on the shown page/spread (or in Album mode at all).
+    fn drop_text_off_page(&self) {
+        let page = self.here().filter(|_| self.mode.get() == AlbumMode::Album).map(|h| h.first_page);
+        let on_page = |id: i64| self.text_area(id).is_some_and(|a| Some(a.first_page) == page);
+        if self.editing_text.get().is_some_and(|id| !on_page(id)) {
+            self.end_text_edit();
+        }
+        if self.selected_text.get().is_some_and(|id| !on_page(id)) {
+            self.selected_text.set(None);
+        }
+    }
+
+    /// Adds a text area drawn as `g` on the shown page/spread and starts typing in it.
+    fn create_text_area(&self, g: Geom) {
+        let Some(here) = self.here() else { return };
+        let area = album_text::new_text_area(here.album.id, here.first_page, g, &self.text_areas.borrow());
+        match self.open_db().and_then(|db| db.create_text_area(&area)) {
+            Ok(id) => {
+                self.text_areas.borrow_mut().push(TextAreaRecord { id, ..area });
+                self.start_text_edit(id, None);
+            }
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to add the text area: {err}"));
+            }
+        }
+    }
+
+    /// Saves `area` and redraws it.
+    fn save_text_area(&self, area: TextAreaRecord) {
+        if let Err(err) = self.open_db().and_then(|db| db.update_text_area(&area)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to save the text area: {err}"));
+            return;
+        }
+        if let Some(slot) = self.text_areas.borrow_mut().iter_mut().find(|a| a.id == area.id) {
+            *slot = area;
+        }
+        self.invalidate_canvas();
+    }
+
+    /// Deletes text area `id` (the context menu's Delete Text Area, or Delete).
+    fn delete_text_area(&self, id: i64) {
+        if self.editing_text.get() == Some(id) {
+            self.editing_text.set(None);
+            self.hide_text_edits();
+        }
+        if let Err(err) = self.open_db().and_then(|db| db.delete_text_area(id)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to delete the text area: {err}"));
+            return;
+        }
+        self.text_areas.borrow_mut().retain(|a| a.id != id);
+        if self.selected_text.get() == Some(id) {
+            self.selected_text.set(None);
+        }
+        self.refresh_toolbar();
+        self.invalidate_canvas();
+    }
+
+    /// Opens text area `id` for typing: the edit box for its alignment goes over it (upright,
+    /// for a turned one) in its font, with the caret where `click` (canvas pixels) is, or at
+    /// the end of the text.
+    fn start_text_edit(&self, id: i64, click: Option<(i32, i32)>) {
+        use winapi::um::winuser::{SendMessageW, SetFocus, EM_SETSEL};
+        if self.editing_text.get() != Some(id) {
+            self.end_text_edit();
+        }
+        let Some(area) = self.text_area(id) else { return };
+        self.selected_text.set(Some(id));
+        self.editing_text.set(Some(id));
+        let Some(edit) = self.place_text_edit(&area) else {
+            self.editing_text.set(None);
+            return;
+        };
+        set_window_text(edit, &album_text::to_edit_text(&area.text));
+        let caret = click.and_then(|(x, y)| self.caret_at(edit, &area, x, y)).unwrap_or_else(|| window_text(edit).encode_utf16().count());
+        unsafe {
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL as u32, caret, caret as isize);
+        }
+        self.refresh_toolbar();
+        self.invalidate_canvas();
+    }
+
+    /// Puts the edit box for `area`'s alignment over it, in its font at the canvas's scale, and
+    /// hides the others. Returns that box.
+    fn place_text_edit(&self, area: &TextAreaRecord) -> Option<HWND> {
+        use winapi::um::winuser::{SendMessageW, SetWindowPos, ShowWindow, EC_LEFTMARGIN, EC_RIGHTMARGIN, EM_SETMARGINS, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_SETFONT};
+        let (layout, _) = self.canvas_geometry()?;
+        let edit = self.edit_for(TextAlign::from_key(&area.align))?;
+        let r = album_text::edit_rect_px(&album_text::text_geom(area), album_designs::design_origin_px(&layout), layout.scale);
+        let font = create_text_font(area, layout.scale);
+        unsafe {
+            SendMessageW(edit, WM_SETFONT, font as usize, 1);
+            let old = self.edit_font.replace(font as usize);
+            if old != 0 {
+                winapi::um::wingdi::DeleteObject(old as _);
+            }
+            SendMessageW(edit, EM_SETMARGINS as u32, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
+            SetWindowPos(edit, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+            for other in self.text_edits.get() {
+                if other != 0 && other != edit as usize {
+                    ShowWindow(other as HWND, SW_HIDE);
+                }
+            }
+        }
+        Some(edit)
+    }
+
+    /// The character the caret goes before for a click at canvas pixel `(x, y)` on `area`
+    /// (taken in the area's own, unturned frame, where the edit box shows its text).
+    fn caret_at(&self, edit: HWND, area: &TextAreaRecord, x: i32, y: i32) -> Option<usize> {
+        use winapi::um::winuser::{SendMessageW, EM_CHARFROMPOS};
+        let (layout, _) = self.canvas_geometry()?;
+        let origin = album_designs::design_origin_px(&layout);
+        let g = album_text::text_geom(area);
+        let (u, v) = album_designs::area_uv(&g, album_designs::px_to_mm(origin, layout.scale, (x as f64, y as f64)));
+        let r = album_text::edit_rect_px(&g, origin, layout.scale);
+        let ex = (u.clamp(0.0, 1.0) * (r.right - r.left) as f64).round() as u16;
+        let ey = (v.clamp(0.0, 1.0) * (r.bottom - r.top) as f64).round() as u16;
+        let result = unsafe { SendMessageW(edit, EM_CHARFROMPOS as u32, 0, ((ey as isize) << 16) | ex as isize) };
+        Some((result & 0xFFFF) as usize)
+    }
+
+    /// Ends typing: the text is saved (if it changed) and the edit box hidden; the canvas draws
+    /// the text again.
+    fn end_text_edit(&self) {
+        let Some(id) = self.editing_text.take() else { return };
+        let Some(edit) = self.shown_edit() else { return };
+        let text = window_text(edit);
+        let had_focus = unsafe { winapi::um::winuser::GetFocus() } == edit;
+        self.hide_text_edits();
+        if had_focus {
+            if let Some(canvas) = self.canvas_frame.handle.hwnd() {
+                unsafe {
+                    winapi::um::winuser::SetFocus(canvas);
+                }
+            }
+        }
+        if let Some(area) = self.text_area(id) {
+            if area.text != text {
+                self.save_text_area(TextAreaRecord { text, ..area });
+            }
+        }
+        self.refresh_toolbar();
+        self.invalidate_canvas();
+    }
+
+    fn hide_text_edits(&self) {
+        for edit in self.text_edits.get() {
+            if edit != 0 {
+                unsafe {
+                    winapi::um::winuser::ShowWindow(edit as HWND, winapi::um::winuser::SW_HIDE);
+                }
+            }
+        }
+    }
+
+    /// Re-lays the open edit box after its text area's format or the canvas's size changed,
+    /// keeping what has been typed and the selection (moving them over to the box for the
+    /// new alignment if that changed).
+    fn refresh_text_edit(&self) {
+        use winapi::um::winuser::{InvalidateRect, SendMessageW, SetFocus, EM_GETSEL, EM_SETSEL};
+        let Some(id) = self.editing_text.get() else { return };
+        let (Some(area), Some(old)) = (self.text_area(id), self.shown_edit()) else { return };
+        let text = window_text(old);
+        let (mut start, mut end) = (0u32, 0u32);
+        unsafe {
+            SendMessageW(old, EM_GETSEL as u32, &mut start as *mut u32 as usize, &mut end as *mut u32 as isize);
+        }
+        let had_focus = unsafe { winapi::um::winuser::GetFocus() } == old;
+        let Some(edit) = self.place_text_edit(&area) else { return };
+        unsafe {
+            if edit != old {
+                set_window_text(edit, &text);
+                SendMessageW(edit, EM_SETSEL as u32, start as usize, end as isize);
+                if had_focus {
+                    SetFocus(edit);
+                }
+            }
+            InvalidateRect(edit, std::ptr::null(), 1);
+        }
+    }
+
+    /// Puts the focus back in the open edit box (after a dialog or the context menu).
+    fn refocus_text_edit(&self) {
+        if self.editing_text.get().is_some() {
+            if let Some(edit) = self.shown_edit() {
+                unsafe {
+                    winapi::um::winuser::SetFocus(edit);
+                }
+            }
+        }
+    }
+
+    /// The text area's context menu, at the mouse pointer: Font..., Size, Alignment, Bold,
+    /// Italic, Underline, Text Color..., the clipboard commands while typing, and Delete Text
+    /// Area. A standard Win32 popup menu, built afresh so its checks and greyed items match the
+    /// text area.
+    fn show_text_menu(&self, id: i64) {
+        use winapi::um::winuser::{
+            AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, IsClipboardFormatAvailable, SendMessageW, TrackPopupMenu,
+            CF_UNICODETEXT, EM_GETSEL, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON,
+        };
+        let Some(area) = self.text_area(id) else { return };
+        self.select_text(Some(id));
+        let edit = self.shown_edit().filter(|_| self.editing_text.get() == Some(id));
+        let has_selection = edit.is_some_and(|e| {
+            let (mut start, mut end) = (0u32, 0u32);
+            unsafe {
+                SendMessageW(e, EM_GETSEL as u32, &mut start as *mut u32 as usize, &mut end as *mut u32 as isize);
+            }
+            start != end
+        });
+        let can_paste = edit.is_some() && unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } != 0;
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let item = |menu, flags: u32, command: TextCommand, label: &str| unsafe {
+            AppendMenuW(menu, MF_STRING | flags, album_text::menu_id(command) as usize, wide(label).as_ptr());
+        };
+        let enabled = |on: bool| if on { 0 } else { MF_GRAYED };
+        let checked = |on: bool| if on { MF_CHECKED } else { 0 };
+        let command = unsafe {
+            let menu = CreatePopupMenu();
+            item(menu, 0, TextCommand::Font, ui_labels::TEXT_MENU_FONT);
+            let sizes = CreatePopupMenu();
+            let current = album_text::size_index(area.font_size_pt);
+            for (i, pt) in album_text::FONT_SIZES.iter().enumerate() {
+                item(sizes, checked(current == Some(i)), TextCommand::Size(i), &album_text::format_size(*pt));
+            }
+            AppendMenuW(menu, MF_STRING | MF_POPUP, sizes as usize, wide(ui_labels::TEXT_MENU_SIZE).as_ptr());
+            let aligns = CreatePopupMenu();
+            item(aligns, 0, TextCommand::Align(TextAlign::Left), ui_labels::TEXT_MENU_ALIGN_LEFT);
+            item(aligns, 0, TextCommand::Align(TextAlign::Center), ui_labels::TEXT_MENU_ALIGN_CENTER);
+            item(aligns, 0, TextCommand::Align(TextAlign::Right), ui_labels::TEXT_MENU_ALIGN_RIGHT);
+            CheckMenuRadioItem(
+                aligns,
+                album_text::menu_id(TextCommand::Align(TextAlign::Left)),
+                album_text::menu_id(TextCommand::Align(TextAlign::Right)),
+                album_text::menu_id(TextCommand::Align(TextAlign::from_key(&area.align))),
+                MF_BYCOMMAND,
+            );
+            AppendMenuW(menu, MF_STRING | MF_POPUP, aligns as usize, wide(ui_labels::TEXT_MENU_ALIGNMENT).as_ptr());
+            item(menu, checked(area.bold), TextCommand::Bold, ui_labels::TEXT_MENU_BOLD);
+            item(menu, checked(area.italic), TextCommand::Italic, ui_labels::TEXT_MENU_ITALIC);
+            item(menu, checked(area.underline), TextCommand::Underline, ui_labels::TEXT_MENU_UNDERLINE);
+            item(menu, 0, TextCommand::Color, ui_labels::TEXT_MENU_COLOR);
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            item(menu, enabled(has_selection), TextCommand::Cut, ui_labels::TEXT_MENU_CUT);
+            item(menu, enabled(has_selection), TextCommand::Copy, ui_labels::TEXT_MENU_COPY);
+            item(menu, enabled(can_paste), TextCommand::Paste, ui_labels::TEXT_MENU_PASTE);
+            item(menu, enabled(edit.is_some()), TextCommand::SelectAll, ui_labels::TEXT_MENU_SELECT_ALL);
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            item(menu, 0, TextCommand::Delete, ui_labels::TEXT_MENU_DELETE);
+            let (x, y) = nwg::GlobalCursor::position();
+            let owner = self.canvas_frame.handle.hwnd().unwrap_or(std::ptr::null_mut());
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, owner, std::ptr::null());
+            // Destroys the submenus with it.
+            DestroyMenu(menu);
+            chosen as u32
+        };
+        self.refocus_text_edit();
+        if let Some(command) = album_text::command_for_id(command) {
+            self.text_command(command);
+        }
+    }
+
+    /// Carries out a context-menu command or formatting key on the selected text area.
+    fn text_command(&self, command: TextCommand) {
+        use winapi::um::winuser::{SendMessageW, EM_SETSEL, WM_COPY, WM_CUT, WM_PASTE};
+        let Some(id) = self.selected_text.get() else { return };
+        let edit = self.shown_edit().filter(|_| self.editing_text.get() == Some(id));
+        let send = |msg: u32, w: usize, l: isize| {
+            if let Some(edit) = edit {
+                unsafe {
+                    SendMessageW(edit, msg, w, l);
+                }
+            }
+        };
+        match command {
+            TextCommand::Font => self.choose_text_font(id),
+            TextCommand::Color => self.choose_text_color(id),
+            TextCommand::Cut => send(WM_CUT, 0, 0),
+            TextCommand::Copy => send(WM_COPY, 0, 0),
+            TextCommand::Paste => send(WM_PASTE, 0, 0),
+            TextCommand::SelectAll => send(EM_SETSEL as u32, 0, -1),
+            TextCommand::Delete => self.delete_text_area(id),
+            TextCommand::Size(_) | TextCommand::Align(_) | TextCommand::Bold | TextCommand::Italic | TextCommand::Underline => {
+                let Some(area) = self.text_area(id) else { return };
+                self.save_text_area(album_text::apply_format(&area, command));
+                self.refresh_text_edit();
+            }
+        }
+    }
+
+    /// Font...: the standard Windows Font dialog, starting at the text area's font, size,
+    /// style, underline and colour; OK saves what was chosen.
+    fn choose_text_font(&self, id: i64) {
+        use winapi::um::commdlg::{ChooseFontW, CF_EFFECTS, CF_INITTOLOGFONTSTRUCT, CF_NOVERTFONTS, CF_SCREENFONTS, CHOOSEFONTW};
+        use winapi::um::wingdi::{GetDeviceCaps, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, LOGFONTW, LOGPIXELSY};
+        let Some(area) = self.text_area(id) else { return };
+        let dpi = unsafe {
+            let dc = winapi::um::winuser::GetDC(std::ptr::null_mut());
+            let dpi = GetDeviceCaps(dc, LOGPIXELSY);
+            winapi::um::winuser::ReleaseDC(std::ptr::null_mut(), dc);
+            dpi.max(1)
+        };
+        let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
+        lf.lfHeight = -((area.font_size_pt * dpi as f64 / 72.0).round() as i32);
+        lf.lfWeight = if area.bold { FW_BOLD } else { FW_NORMAL };
+        lf.lfItalic = area.italic as u8;
+        lf.lfUnderline = area.underline as u8;
+        for (to, from) in lf.lfFaceName.iter_mut().zip(area.font_face.encode_utf16().take(31)) {
+            *to = from;
+        }
+        let mut cf: CHOOSEFONTW = unsafe { std::mem::zeroed() };
+        cf.lStructSize = std::mem::size_of::<CHOOSEFONTW>() as u32;
+        cf.hwndOwner = self.window.handle.hwnd().unwrap_or(std::ptr::null_mut());
+        cf.lpLogFont = &mut lf;
+        cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_EFFECTS | CF_NOVERTFONTS;
+        cf.rgbColors = album_designs::rgb_to_colorref(area.color);
+        self.text_dialog_open.set(true);
+        let chosen = unsafe { ChooseFontW(&mut cf) } != 0;
+        self.text_dialog_open.set(false);
+        if chosen {
+            let face_len = lf.lfFaceName.iter().position(|c| *c == 0).unwrap_or(lf.lfFaceName.len());
+            let face = String::from_utf16_lossy(&lf.lfFaceName[..face_len]);
+            self.save_text_area(TextAreaRecord {
+                font_face: if face.is_empty() { area.font_face.clone() } else { face },
+                font_size_pt: album_text::points_from_tenths(cf.iPointSize),
+                bold: lf.lfWeight >= FW_SEMIBOLD,
+                italic: lf.lfItalic != 0,
+                underline: lf.lfUnderline != 0,
+                color: album_designs::colorref_to_rgb(cf.rgbColors),
+                ..area
+            });
+            self.refresh_text_edit();
+        }
+        self.refocus_text_edit();
+    }
+
+    /// Text Color...: the standard Windows colour dialog, starting at the text's colour.
+    fn choose_text_color(&self, id: i64) {
+        use winapi::um::commdlg::{ChooseColorW, CHOOSECOLORW, CC_FULLOPEN, CC_RGBINIT};
+        let Some(area) = self.text_area(id) else { return };
+        let mut custom = *self.custom_colors.borrow();
+        let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+        cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+        cc.hwndOwner = self.window.handle.hwnd().unwrap_or(std::ptr::null_mut());
+        cc.rgbResult = album_designs::rgb_to_colorref(area.color);
+        cc.lpCustColors = custom.as_mut_ptr();
+        cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+        self.text_dialog_open.set(true);
+        let chosen = unsafe { ChooseColorW(&mut cc) } != 0;
+        self.text_dialog_open.set(false);
+        *self.custom_colors.borrow_mut() = custom;
+        if chosen {
+            self.save_text_area(TextAreaRecord { color: album_designs::colorref_to_rgb(cc.rgbResult), ..area });
+            self.refresh_text_edit();
+        }
+        self.refocus_text_edit();
+    }
+
+    /// The shown page/spread's text areas, furthest back first: each one's text in its font,
+    /// turned with the area, inside a dotted guide outline (solid while selected); the one being
+    /// typed in is left to its edit box. While Add Text Area draws, the rubber band; while
+    /// turning, the centre and a dotted guide line to the cursor.
+    fn draw_text_areas(&self, dc: HDC, layout: &CanvasLayout, first_page: i64) {
+        use winapi::um::wingdi::{PS_DOT, PS_SOLID};
+        let origin = album_designs::design_origin_px(layout);
+        let to_px = |p: album_designs::Point| {
+            let (x, y) = album_designs::mm_to_px(origin, layout.scale, p);
+            (x.round() as i32, y.round() as i32)
+        };
+        let tool = self.text_tool.get();
+        let live = match tool {
+            Tool::Moving { id, current, .. } | Tool::Rotating { id, current, .. } => Some((id, current)),
+            _ => None,
+        };
+        let areas = self.text_areas.borrow();
+        for area in album_text::text_on_page(&areas, first_page) {
+            if self.editing_text.get() == Some(area.id) {
+                continue;
+            }
+            let g = match live {
+                Some((id, current)) if id == area.id => current,
+                _ => album_text::text_geom(area),
+            };
+            if !area.text.is_empty() {
+                draw_turned_text(dc, area, &g, origin, layout.scale);
+            }
+            let outline: Vec<(i32, i32)> = g.corners().into_iter().map(to_px).collect();
+            let selected = self.selected_text.get() == Some(area.id) || live.is_some_and(|(id, _)| id == area.id);
+            let style = if selected { PS_SOLID } else { PS_DOT };
+            with_pen_style(dc, TEXT_GUIDE_COLOR, 1, style as i32, || polygon(dc, &outline));
+        }
+        match tool {
+            Tool::Drawing { anchor, corner } => {
+                let (a, b) = (to_px(anchor), to_px(corner));
+                with_pen_style(dc, TEXT_GUIDE_COLOR, 1, PS_DOT as i32, || polygon(dc, &[a, (b.0, a.1), b, (a.0, b.1)]));
+            }
+            Tool::Rotating { current, cursor, .. } => {
+                let (c, p) = (to_px(current.center), to_px(cursor));
+                with_pen_style(dc, TEXT_GUIDE_COLOR, 1, PS_DOT as i32, || line(dc, c, p));
+                with_pen_style(dc, TEXT_GUIDE_COLOR, 2, PS_SOLID as i32, || polygon(dc, &[(c.0 - 2, c.1 - 2), (c.0 + 2, c.1 - 2), (c.0 + 2, c.1 + 2), (c.0 - 2, c.1 + 2)]));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A font (`HFONT`) for `area`'s text at canvas `scale` (pixels per mm): its face, its size in
+/// points at real printed size, and its bold, italic and underline. The caller deletes it.
+fn create_text_font(area: &TextAreaRecord, scale: f64) -> winapi::shared::windef::HFONT {
+    use winapi::um::wingdi::{CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_BOLD, FW_NORMAL, OUT_DEFAULT_PRECIS};
+    let height = album_text::pt_to_px(area.font_size_pt, scale).round().max(1.0) as i32;
+    let face: Vec<u16> = area.font_face.encode_utf16().take(31).chain(std::iter::once(0)).collect();
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            if area.bold { FW_BOLD } else { FW_NORMAL },
+            area.italic as u32,
+            area.underline as u32,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            (DEFAULT_PITCH | FF_DONTCARE) as u32,
+            face.as_ptr(),
+        )
+    }
+}
+
+/// Draws `area`'s text inside its geometry `g` (turned with it), laid out as the edit box lays
+/// it out, in its font and colour.
+fn draw_turned_text(dc: HDC, area: &TextAreaRecord, g: &Geom, origin: album_designs::Point, scale: f64) {
+    use winapi::um::wingdi::{DeleteObject, ModifyWorldTransform, SelectObject, SetBkMode, SetGraphicsMode, SetTextColor, SetWorldTransform, GM_ADVANCED, MWT_IDENTITY, TRANSPARENT, XFORM};
+    let (cx, cy) = album_designs::mm_to_px(origin, scale, g.center);
+    let (w, h) = (g.size.0 * scale, g.size.1 * scale);
+    let (sin, cos) = g.rotation_deg.to_radians().sin_cos();
+    let wide: Vec<u16> = album_text::to_edit_text(&area.text).encode_utf16().collect();
+    let font = create_text_font(area, scale);
+    unsafe {
+        let old_mode = SetGraphicsMode(dc, GM_ADVANCED as i32);
+        // Turn about the area's centre, clockwise on screen (as `Geom::corners`).
+        let turn = XFORM {
+            eM11: cos as f32,
+            eM12: sin as f32,
+            eM21: -sin as f32,
+            eM22: cos as f32,
+            eDx: (cx - cx * cos + cy * sin) as f32,
+            eDy: (cy - cx * sin - cy * cos) as f32,
+        };
+        SetWorldTransform(dc, &turn);
+        let old_font = SelectObject(dc, font as _);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, album_designs::rgb_to_colorref(area.color));
+        let left = (cx - w / 2.0).round() as i32;
+        let top = (cy - h / 2.0).round() as i32;
+        let mut rect = winapi::shared::windef::RECT { left, top, right: left + w.round() as i32, bottom: top + h.round() as i32 };
+        winapi::um::winuser::DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut rect, album_text::draw_text_flags(TextAlign::from_key(&area.align)));
+        SelectObject(dc, old_font);
+        DeleteObject(font as _);
+        ModifyWorldTransform(dc, std::ptr::null(), MWT_IDENTITY as u32);
+        SetGraphicsMode(dc, old_mode);
+    }
+}
+
+/// A window's text.
+fn window_text(hwnd: HWND) -> String {
+    use winapi::um::winuser::{GetWindowTextLengthW, GetWindowTextW};
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut buffer = vec![0u16; len + 1];
+        let copied = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32).max(0) as usize;
+        String::from_utf16_lossy(&buffer[..copied])
+    }
+}
+
+fn set_window_text(hwnd: HWND, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        winapi::um::winuser::SetWindowTextW(hwnd, wide.as_ptr());
+    }
+}
+
 /// A Ctrl+drag of a placed photo: its area and page/spread, where the drag began (canvas
 /// pixels) and the crop it began with.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2559,6 +3447,8 @@ fn render_thumbnail(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas
                     }
                 }
                 CanvasLayer::Areas => draw_thumbnail_areas(mem, origin, scale, areas, is_new),
+                // Text areas belong to the album's pages, not to its designs.
+                CanvasLayer::Text => {}
                 CanvasLayer::SafeMargin => {
                     for page in &pages {
                         let safe = album_layout::margin_rect(*page, margin_mm, scale);

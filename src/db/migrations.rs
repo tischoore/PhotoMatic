@@ -27,7 +27,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0019_add_area_photo_crop.sql")),
             M::up(include_str!("migrations/0020_add_area_corner_radius.sql")),
             M::up(include_str!("migrations/0021_add_area_border.sql")),
-            // M::up(include_str!("migrations/0022_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0022_add_album_text_areas.sql")),
+            // M::up(include_str!("migrations/0023_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -342,5 +343,29 @@ mod tests {
         let border: (f64, i64) =
             conn.query_row("SELECT border_width_mm, border_color FROM album_design_areas", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(border, (0.0, 0));
+    }
+
+    #[test]
+    fn upgrading_a_pre_text_database_adds_an_empty_text_areas_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations_through_0013().to_latest(&mut conn).unwrap();
+        for sql in [
+            include_str!("migrations/0014_add_image_corrected_date_taken.sql"),
+            include_str!("migrations/0015_add_image_color_blend.sql"),
+            include_str!("migrations/0016_add_album_settings.sql"),
+            include_str!("migrations/0017_add_album_designs.sql"),
+            include_str!("migrations/0018_add_album_area_photos.sql"),
+            include_str!("migrations/0019_add_area_photo_crop.sql"),
+            include_str!("migrations/0020_add_area_corner_radius.sql"),
+            include_str!("migrations/0021_add_area_border.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 21).unwrap();
+
+        apply(&mut conn).unwrap();
+
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM album_text_areas", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
     }
 }

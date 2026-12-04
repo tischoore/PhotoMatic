@@ -168,8 +168,11 @@ pub const ALBUM_ADD_PAGES: &str = "+ Add Pa&ges";
 pub const ALBUM_PORTRAIT: &str = "Portrai&t";
 pub const ALBUM_LANDSCAPE: &str = "&Landscape";
 pub const ALBUM_DOUBLE_SIDED: &str = "&Double-sided";
-/// The toolbar's push-button toggle that arms drawing photo areas on the pages.
+/// The toolbar's push-button toggle that arms drawing photo areas on the pages (Design mode).
 pub const ALBUM_ADD_PHOTO_AREA: &str = "Add Photo A&rea";
+/// The same toggle in Album mode, where it arms drawing text areas: the button changes label
+/// with the mode (as Next turns into "+ Add Pages"), so it keeps the same access key.
+pub const ALBUM_ADD_TEXT_AREA: &str = "Add Text A&rea";
 /// The toolbar's push-button toggle between Design mode (down) and Album mode.
 pub const ALBUM_DESIGN_MODE: &str = "Desig&n Mode";
 /// Design mode's forward control on the last design: the "+" that adds a design.
@@ -177,6 +180,7 @@ pub const ALBUM_ADD_DESIGN: &str = "+ Ne&w Design";
 
 // ---- Album window: View menu and the merged Album menu's twin of the toggle ----
 pub const ALBUM_VIEW_ADD_PHOTO_AREA: &str = "Add Photo &Area";
+pub const ALBUM_VIEW_ADD_TEXT_AREA: &str = "Add &Text Area";
 pub const ALBUM_VIEW_DESIGN_MODE: &str = "De&sign Mode";
 
 // ---- Album window: the Designs strip's context menu, and the photo-area popup ----
@@ -189,6 +193,25 @@ pub const ALBUM_NEW_PAGE_DESIGN: &str = "One &Page Design";
 pub const ALBUM_NEW_SPREAD_DESIGN: &str = "&Spread Design";
 /// Album mode: right-clicking a filled photo area.
 pub const ALBUM_REMOVE_PHOTO: &str = "&Remove Photo";
+
+// ---- Album window: a text area's context menu (Album mode) ----
+// Ctrl+B/I/U, Ctrl+L/E/R and Ctrl+A are wired in `album_shortcuts::resolve_text`; Cut, Copy and
+// Paste are the edit box's own Ctrl+X/C/V; Delete is the album's Delete key.
+pub const TEXT_MENU_FONT: &str = "&Font...";
+pub const TEXT_MENU_SIZE: &str = "&Size";
+pub const TEXT_MENU_ALIGNMENT: &str = "A&lignment";
+pub const TEXT_MENU_ALIGN_LEFT: &str = "&Left	Ctrl+L";
+pub const TEXT_MENU_ALIGN_CENTER: &str = "&Center	Ctrl+E";
+pub const TEXT_MENU_ALIGN_RIGHT: &str = "&Right	Ctrl+R";
+pub const TEXT_MENU_BOLD: &str = "&Bold	Ctrl+B";
+pub const TEXT_MENU_ITALIC: &str = "&Italic	Ctrl+I";
+pub const TEXT_MENU_UNDERLINE: &str = "&Underline	Ctrl+U";
+pub const TEXT_MENU_COLOR: &str = "Text C&olor...";
+pub const TEXT_MENU_CUT: &str = "Cu&t	Ctrl+X";
+pub const TEXT_MENU_COPY: &str = "Cop&y	Ctrl+C";
+pub const TEXT_MENU_PASTE: &str = "&Paste	Ctrl+V";
+pub const TEXT_MENU_SELECT_ALL: &str = "Select &All	Ctrl+A";
+pub const TEXT_MENU_DELETE: &str = "&Delete Text Area	Del";
 
 // ---- Image Viewer: toolbar and Properties pane controls ----
 // Not "&Prev": while docked, the viewer's controls share Alt+letters with the main window's
@@ -365,6 +388,7 @@ mod tests {
                 ALBUM_VIEW_PREVIOUS,
                 ALBUM_VIEW_NEXT,
                 ALBUM_VIEW_ADD_PHOTO_AREA,
+                ALBUM_VIEW_ADD_TEXT_AREA,
                 ALBUM_VIEW_DESIGN_MODE,
                 ALBUM_VIEW_PROPERTIES_PANE,
                 ALBUM_VIEW_DOCK,
@@ -374,6 +398,7 @@ mod tests {
                 ALBUM_VIEW_PREVIOUS,
                 ALBUM_VIEW_NEXT,
                 ALBUM_VIEW_ADD_PHOTO_AREA,
+                ALBUM_VIEW_ADD_TEXT_AREA,
                 ALBUM_VIEW_DESIGN_MODE,
                 ALBUM_VIEW_PROPERTIES_PANE,
                 ALBUM_POP_OUT,
@@ -382,11 +407,38 @@ mod tests {
             &[ALBUM_DESIGN_DELETE][..],
             &[ALBUM_NEW_PAGE_DESIGN, ALBUM_NEW_SPREAD_DESIGN][..],
             &[ALBUM_REMOVE_PHOTO][..],
+            &[
+                TEXT_MENU_FONT,
+                TEXT_MENU_SIZE,
+                TEXT_MENU_ALIGNMENT,
+                TEXT_MENU_BOLD,
+                TEXT_MENU_ITALIC,
+                TEXT_MENU_UNDERLINE,
+                TEXT_MENU_COLOR,
+                TEXT_MENU_CUT,
+                TEXT_MENU_COPY,
+                TEXT_MENU_PASTE,
+                TEXT_MENU_SELECT_ALL,
+                TEXT_MENU_DELETE,
+            ][..],
+            &[TEXT_MENU_ALIGN_LEFT, TEXT_MENU_ALIGN_CENTER, TEXT_MENU_ALIGN_RIGHT][..],
             // The photo-area popup is a window of its own, with its own access keys.
             &[ALBUM_POPUP_DELETE, ALBUM_POPUP_BORDER_COLOR][..],
         ] {
             assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");
         }
+    }
+
+    /// The Add Photo Area / Add Text Area toggle is one button that changes label with the
+    /// mode, so in Album mode its Add Text Area label must be just as unique.
+    #[test]
+    fn the_album_mode_toolbar_toggle_keeps_a_unique_mnemonic() {
+        let mut album_mode = ALBUM_CONTROLS;
+        album_mode[7] = ALBUM_ADD_TEXT_AREA;
+        let floating = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &album_mode[..9]);
+        assert!(duplicates(&floating).is_empty(), "duplicate mnemonic in {floating:?}");
+        let docked = with_menu_bar(&MAIN_MENU_BAR, &album_mode);
+        assert!(duplicates(&docked).is_empty(), "duplicate mnemonic in {docked:?}");
     }
 
     #[test]

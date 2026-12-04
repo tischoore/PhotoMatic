@@ -4,6 +4,7 @@ mod about_modal;
 mod album_designs;
 mod album_layout;
 mod album_shortcuts;
+mod album_text;
 mod album_view;
 mod app;
 mod collection_modal;

@@ -162,6 +162,28 @@ pub fn hit_test(areas: &[DesignAreaRecord], p: Point) -> Option<i64> {
     paint_order(areas).into_iter().rev().find(|a| geom(a).contains_point(p)).map(|a| a.id)
 }
 
+/// Something the canvas's mouse can draw, move and rotate: a design's photo area (Design mode)
+/// or a page's text area (Album mode).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub id: i64,
+    pub geom: Geom,
+    /// Higher is in front; ties go to the newer (higher id).
+    pub layer: i64,
+}
+
+/// A design's photo areas as `Shape`s.
+pub fn area_shapes(areas: &[DesignAreaRecord]) -> Vec<Shape> {
+    areas.iter().map(|a| Shape { id: a.id, geom: geom(a), layer: a.layer }).collect()
+}
+
+/// The topmost shape under `p` (highest layer, then the newest), if any.
+pub fn hit_test_shapes(shapes: &[Shape], p: Point) -> Option<i64> {
+    let mut sorted: Vec<&Shape> = shapes.iter().collect();
+    sorted.sort_by_key(|s| (s.layer, s.id));
+    sorted.into_iter().rev().find(|s| s.geom.contains_point(p)).map(|s| s.id)
+}
+
 // ---- Staying on the pages ----
 
 const EPSILON: f64 = 1e-6;
@@ -227,8 +249,17 @@ pub fn snap_threshold(margin_mm: f64) -> f64 {
 
 /// Every line a design's areas snap to: each page's edges (the gutter included), each page's
 /// safe-margin lines, and the bounding-box edges of the design's other areas (all but
-/// `except`, the area being moved).
+/// `except`, the area being moved). The canvas builds the same lines from its `Context`'s
+/// shapes (`snap_targets_for`); this design-area form is what the snapping tests read.
+#[cfg(test)]
 pub fn snap_targets(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas: &[DesignAreaRecord], except: Option<i64>) -> SnapTargets {
+    let boxes: Vec<MmRect> = areas.iter().filter(|a| Some(a.id) != except).map(|a| geom(a).bounding_box()).collect();
+    snap_targets_for(kind, page_mm, margin_mm, &boxes)
+}
+
+/// Every line something on a `kind` page/spread snaps to: each page's edges (the gutter
+/// included), each page's safe-margin lines, and the edges of `boxes` (the other things on it).
+pub fn snap_targets_for(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, boxes: &[MmRect]) -> SnapTargets {
     let pages = match kind {
         DesignKind::Page => 1,
         DesignKind::Spread => 2,
@@ -239,8 +270,7 @@ pub fn snap_targets(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas
         t.xs.extend([left, left + page_mm.0, left + margin_mm, left + page_mm.0 - margin_mm]);
     }
     t.ys.extend([0.0, page_mm.1, margin_mm, page_mm.1 - margin_mm]);
-    for area in areas.iter().filter(|a| Some(a.id) != except) {
-        let b = geom(area).bounding_box();
+    for b in boxes {
         t.xs.extend([b.left, b.right]);
         t.ys.extend([b.top, b.bottom]);
     }
@@ -435,12 +465,14 @@ pub enum CanvasLayer {
     Pages,
     /// The photo areas: placed photos, borders, outlines and letters.
     Areas,
+    /// Album mode's text areas, in front of the photos.
+    Text,
     /// The red safe-margin lines, always on top so they stay visible over photos and borders.
     SafeMargin,
 }
 
 /// The order `CanvasLayer`s are drawn in.
-pub const CANVAS_PAINT_ORDER: [CanvasLayer; 3] = [CanvasLayer::Pages, CanvasLayer::Areas, CanvasLayer::SafeMargin];
+pub const CANVAS_PAINT_ORDER: [CanvasLayer; 4] = [CanvasLayer::Pages, CanvasLayer::Areas, CanvasLayer::Text, CanvasLayer::SafeMargin];
 
 // ---- Rounded corners ----
 
@@ -676,22 +708,33 @@ pub enum Effect {
     Disarm,
 }
 
-/// What the canvas's design looks like right now, for the state machine.
-pub struct Context<'a> {
+/// What the canvas looks like right now, for the state machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Context {
     pub kind: DesignKind,
     pub page_mm: (f64, f64),
     pub margin_mm: f64,
-    /// The design's areas (empty when the page/spread has no design yet).
-    pub areas: &'a [DesignAreaRecord],
+    /// What the mouse can move and rotate: the design's photo areas in Design mode (empty when
+    /// the page/spread has no design yet), the page/spread's text areas in Album mode.
+    pub shapes: Vec<Shape>,
+    /// Fixed boxes that moved and drawn shapes also snap to (Album mode: the photo areas).
+    pub snap_boxes: Vec<MmRect>,
 }
 
-impl Context<'_> {
+impl Context {
+    /// Design mode's context: the design's photo areas are the shapes.
+    pub fn for_areas(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas: &[DesignAreaRecord]) -> Context {
+        Context { kind, page_mm, margin_mm, shapes: area_shapes(areas), snap_boxes: Vec::new() }
+    }
+
     fn extent(&self) -> (f64, f64) {
         design_extent(self.kind, self.page_mm)
     }
 
     fn targets(&self, except: Option<i64>) -> SnapTargets {
-        snap_targets(self.kind, self.page_mm, self.margin_mm, self.areas, except)
+        let mut boxes: Vec<MmRect> = self.shapes.iter().filter(|s| Some(s.id) != except).map(|s| s.geom.bounding_box()).collect();
+        boxes.extend(self.snap_boxes.iter().copied());
+        snap_targets_for(self.kind, self.page_mm, self.margin_mm, &boxes)
     }
 
     fn threshold(&self) -> f64 {
@@ -718,14 +761,14 @@ pub fn press(tool: Tool, ctx: &Context, p: Point, ctrl: bool, shift: bool) -> (T
         },
         Tool::Moving { .. } | Tool::Rotating { .. } => (tool, Effect::None),
         Tool::Idle | Tool::AddArmed => {
-            let hit = hit_test(ctx.areas, p).and_then(|id| ctx.areas.iter().find(|a| a.id == id));
+            let hit = hit_test_shapes(&ctx.shapes, p).and_then(|id| ctx.shapes.iter().find(|s| s.id == id));
             match hit {
                 Some(area) if ctrl => {
-                    let g = geom(area);
+                    let g = area.geom;
                     (Tool::Moving { id: area.id, grab: (g.center.0 - p.0, g.center.1 - p.1), current: g, armed }, Effect::Preview)
                 }
                 Some(area) if shift => {
-                    let g = geom(area);
+                    let g = area.geom;
                     (Tool::Rotating { id: area.id, start: p, cursor: p, base_deg: g.rotation_deg, current: g, armed }, Effect::Preview)
                 }
                 _ if armed && on_pages(p, ctx.extent()) => {
@@ -1405,8 +1448,8 @@ mod tests {
 
     // ---- interaction ----
 
-    fn ctx(areas: &[DesignAreaRecord]) -> Context<'_> {
-        Context { kind: DesignKind::Spread, page_mm: A4, margin_mm: 10.0, areas }
+    fn ctx(areas: &[DesignAreaRecord]) -> Context {
+        Context::for_areas(DesignKind::Spread, A4, 10.0, areas)
     }
 
     #[test]
@@ -1687,6 +1730,37 @@ mod tests {
         assert_eq!(CANVAS_PAINT_ORDER.last(), Some(&CanvasLayer::SafeMargin));
         let at = |layer| CANVAS_PAINT_ORDER.iter().position(|l| *l == layer).unwrap();
         assert!(at(CanvasLayer::Pages) < at(CanvasLayer::Areas));
+    }
+
+    #[test]
+    fn text_is_drawn_over_the_photo_areas() {
+        let at = |layer| CANVAS_PAINT_ORDER.iter().position(|l| *l == layer).unwrap();
+        assert!(at(CanvasLayer::Areas) < at(CanvasLayer::Text));
+    }
+
+    #[test]
+    fn shapes_snap_to_the_extra_snap_boxes() {
+        let shape = Shape { id: 1, geom: rect((100.0, 100.0), (20.0, 20.0), 0.0), layer: 1 };
+        let c = Context {
+            kind: DesignKind::Page,
+            page_mm: A4,
+            margin_mm: 10.0,
+            shapes: vec![shape],
+            snap_boxes: vec![MmRect { left: 120.0, top: 150.0, right: 180.0, bottom: 200.0 }],
+        };
+        let (tool, _) = press(Tool::Idle, &c, (100.0, 100.0), true, false);
+        // Right edge lands at 119.4, within 1 mm of the box's left edge at 120.
+        let (tool, _) = drag(tool, &c, (109.4, 100.0));
+        let Tool::Moving { current, .. } = tool else { panic!() };
+        assert!(close(current.center, (110.0, 100.0)), "{:?}", current.center);
+    }
+
+    #[test]
+    fn the_topmost_shape_is_hit() {
+        let g = rect((50.0, 50.0), (40.0, 40.0), 0.0);
+        let shapes = [Shape { id: 1, geom: g, layer: 2 }, Shape { id: 2, geom: g, layer: 1 }, Shape { id: 3, geom: g, layer: 2 }];
+        assert_eq!(hit_test_shapes(&shapes, (50.0, 50.0)), Some(3));
+        assert_eq!(hit_test_shapes(&shapes, (150.0, 50.0)), None);
     }
 
     #[test]
