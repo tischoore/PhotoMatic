@@ -63,6 +63,99 @@ impl Quality {
 pub struct AlbumExportOptions {
     pub output: PathBuf,
     pub quality: Quality,
+    /// The PDF's paper size (width, height) in mm: the album's own page size, or a larger or
+    /// smaller one with the same aspect ratio (the album is scaled to it, never stretched).
+    pub page_mm: (f64, f64),
+}
+
+// ---- Output paper size ----
+
+/// How far (relative) a paper's aspect ratio may differ from the album's and still count as the
+/// same: ISO sizes are rounded to whole mm, so C10 (28 × 40) is 1 % off A4 (210 × 297), while
+/// Executive is 2.3 % and Letter 9 % off.
+pub const ASPECT_TOLERANCE: f64 = 0.015;
+
+/// What marks the album's own paper in the Paper size combo.
+pub const ALBUM_SIZE_SUFFIX: &str = "\u{2014} album size";
+
+/// The Paper size combo's last entry, which unlocks the Width and Height boxes.
+pub const CUSTOM_PAPER_LABEL: &str = "Custom";
+
+/// The smallest and largest Custom paper side, in mm.
+pub const CUSTOM_SIZE_RANGE_MM: (f64, f64) = (10.0, 5000.0);
+
+/// Whether `size` has `album_mm`'s aspect ratio (within `ASPECT_TOLERANCE`).
+pub fn same_aspect(album_mm: (f64, f64), size: (f64, f64)) -> bool {
+    if album_mm.0 <= 0.0 || album_mm.1 <= 0.0 || size.0 <= 0.0 || size.1 <= 0.0 {
+        return false;
+    }
+    let (album, other) = (album_mm.0 / album_mm.1, size.0 / size.1);
+    ((other - album) / album).abs() <= ASPECT_TOLERANCE
+}
+
+/// The paper sizes an album `album_mm` big can be exported to: every `PAPER_SIZES` entry with
+/// the album's aspect ratio, turned to the album's orientation, as (paper, (width, height) mm),
+/// in the Paper size combo's order.
+pub fn matching_paper_sizes(album_mm: (f64, f64)) -> Vec<(&'static album_layout::PaperSize, (f64, f64))> {
+    let orientation = if album_mm.0 > album_mm.1 { album_layout::Orientation::Landscape } else { album_layout::Orientation::Portrait };
+    album_layout::PAPER_SIZES
+        .iter()
+        .map(|paper| (paper, album_layout::page_dimensions_mm(paper, orientation)))
+        .filter(|(_, size)| same_aspect(album_mm, *size))
+        .collect()
+}
+
+/// The Export dialog's text for a paper `size_mm` big (in the album's orientation), e.g.
+/// "A3 (297 × 420 mm)".
+pub fn paper_choice_label(paper: &album_layout::PaperSize, size_mm: (f64, f64)) -> String {
+    let name = paper.label.split(" (").next().unwrap_or(paper.label);
+    format!("{name} ({} × {} mm)", format_mm(size_mm.0), format_mm(size_mm.1))
+}
+
+/// A length in mm for the dialog: at most one decimal, none when it is whole.
+pub fn format_mm(mm: f64) -> String {
+    let rounded = (mm * 10.0).round() / 10.0;
+    if rounded.fract() == 0.0 { format!("{rounded:.0}") } else { format!("{rounded:.1}") }
+}
+
+/// The Height that goes with Custom `width_mm` on an album `album_mm` big.
+pub fn locked_height(width_mm: f64, album_mm: (f64, f64)) -> f64 {
+    width_mm * album_mm.1 / album_mm.0
+}
+
+/// The Width that goes with Custom `height_mm` on an album `album_mm` big.
+pub fn locked_width(height_mm: f64, album_mm: (f64, f64)) -> f64 {
+    height_mm * album_mm.0 / album_mm.1
+}
+
+/// Parses a Custom Width or Height box: a number of mm (`.` or `,` as the decimal separator)
+/// within `CUSTOM_SIZE_RANGE_MM`.
+pub fn parse_custom_size(text: &str) -> Result<f64, String> {
+    let (min, max) = CUSTOM_SIZE_RANGE_MM;
+    let message = || format!("Please enter a paper size between {} and {} mm.", format_mm(min), format_mm(max));
+    let value: f64 = text.trim().replace(',', ".").parse().map_err(|_| message())?;
+    if value.is_finite() && (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(message())
+    }
+}
+
+/// The factor the album's pages are scaled by to fill paper `target_mm`: the largest that fits,
+/// so nothing is ever stretched or cut off.
+pub fn output_scale(album_mm: (f64, f64), target_mm: (f64, f64)) -> f64 {
+    (target_mm.0 / album_mm.0).min(target_mm.1 / album_mm.1)
+}
+
+/// Where (mm from the paper's top-left) the scaled page starts, centred on paper `target_mm`:
+/// only a rounded ISO size leaves a gap at all, and then a fraction of a mm.
+pub fn content_offset_mm(album_mm: (f64, f64), target_mm: (f64, f64), scale: f64) -> (f64, f64) {
+    ((target_mm.0 - album_mm.0 * scale) / 2.0, (target_mm.1 - album_mm.1 * scale) / 2.0)
+}
+
+/// The Export dialog's scale line, e.g. "Scale: 141%".
+pub fn scale_label(album_mm: (f64, f64), target_mm: (f64, f64)) -> String {
+    format!("Scale: {:.0}%", output_scale(album_mm, target_mm) * 100.0)
 }
 
 /// The only file type the export writes, for now.
@@ -205,9 +298,11 @@ pub fn page_size_pt(page_mm: (f64, f64)) -> (f64, f64) {
 }
 
 /// The transform from design mm (origin top-left, y down) to PDF points (origin bottom-left,
-/// y up) for a page `page_mm` big starting `x_offset_mm` into the design.
-pub fn page_matrix(page_mm: (f64, f64), x_offset_mm: f64) -> Matrix {
-    [PT_PER_MM, 0.0, 0.0, -PT_PER_MM, -x_offset_mm * PT_PER_MM, page_mm.1 * PT_PER_MM]
+/// y up) for a paper `paper_mm` big showing the page that starts `x_offset_mm` into the design,
+/// scaled by `scale` and placed `offset_mm` from the paper's top-left (`content_offset_mm`).
+pub fn page_matrix(paper_mm: (f64, f64), x_offset_mm: f64, scale: f64, offset_mm: (f64, f64)) -> Matrix {
+    let k = PT_PER_MM * scale;
+    [k, 0.0, 0.0, -k, (offset_mm.0 - x_offset_mm * scale) * PT_PER_MM, (paper_mm.1 - offset_mm.1) * PT_PER_MM]
 }
 
 /// Applies `m` to point `p`.
@@ -501,6 +596,9 @@ fn write_pdf(
     let mut pdf = PdfWriter::new(BufWriter::new(file)).map_err(|e| e.to_string())?;
     let decoder = native_windows_gui::ImageDecoder::new().map_err(|e| format!("Could not start the image decoder: {e}"))?;
     let page_mm = album_layout::album_page_mm(&snapshot.album);
+    let paper_mm = options.page_mm;
+    let scale = output_scale(page_mm, paper_mm);
+    let offset = content_offset_mm(page_mm, paper_mm, scale);
 
     for (index, plan) in plans.iter().enumerate() {
         let areas = design_areas(&snapshot.areas, plan.design_id);
@@ -514,7 +612,7 @@ fn write_pdf(
 
         let mut c = ContentBuilder::new();
         c.save();
-        c.transform(page_matrix(page_mm, plan.x_offset_mm));
+        c.transform(page_matrix(paper_mm, plan.x_offset_mm, scale, offset));
         for area in &areas {
             let radii = area_radii(&areas, area);
             let g = album_designs::geom(area);
@@ -528,7 +626,9 @@ fn write_pdf(
                     None => Err("The picture is no longer in the project".to_string()),
                     Some(record) => {
                         let src = crate::explorer::resolve_path(&snapshot.source_dir, &record.path);
-                        export::prepare_album_photo(&decoder, &src, record, g.size, album_designs::photo_crop(photo), options.quality)
+                        // The printed size, so the resolution cap holds on larger paper too.
+                        let printed_mm = (g.size.0 * scale, g.size.1 * scale);
+                        export::prepare_album_photo(&decoder, &src, record, printed_mm, album_designs::photo_crop(photo), options.quality)
                             .and_then(|prepared| embed_photo(&mut pdf, prepared))
                     }
                 };
@@ -556,7 +656,7 @@ fn write_pdf(
             draw_text(&mut c, text, &text_outline(text));
         }
         c.restore();
-        pdf.add_page(page_size_pt(page_mm), &c).map_err(|e| format!("Could not write page {}: {e}", plan.page))?;
+        pdf.add_page(page_size_pt(paper_mm), &c).map_err(|e| format!("Could not write page {}: {e}", plan.page))?;
         outcome.pages_written += 1;
     }
 
@@ -693,13 +793,97 @@ mod tests {
 
     #[test]
     fn the_page_matrix_flips_design_mm_into_pdf_points() {
-        let m = page_matrix((210.0, 297.0), 0.0);
+        let m = page_matrix((210.0, 297.0), 0.0, 1.0, (0.0, 0.0));
         assert!(close(apply(m, (0.0, 0.0)), (0.0, 297.0 * PT_PER_MM)));
         assert!(close(apply(m, (210.0, 297.0)), (210.0 * PT_PER_MM, 0.0)));
         // The right-hand page of a spread starts a page width into the design.
-        let right = page_matrix((210.0, 297.0), 210.0);
+        let right = page_matrix((210.0, 297.0), 210.0, 1.0, (0.0, 0.0));
         assert!(close(apply(right, (210.0, 0.0)), (0.0, 297.0 * PT_PER_MM)));
         assert_eq!(page_size_pt((25.4, 25.4)), (72.0, 72.0));
+    }
+
+    #[test]
+    fn a_scaled_page_matrix_fills_the_larger_paper() {
+        // A 100 × 200 mm page on 200 × 400 mm paper: everything twice as big.
+        let m = page_matrix((200.0, 400.0), 0.0, 2.0, (0.0, 0.0));
+        assert!(close(apply(m, (0.0, 0.0)), (0.0, 400.0 * PT_PER_MM)));
+        assert!(close(apply(m, (100.0, 200.0)), (200.0 * PT_PER_MM, 0.0)));
+        assert!(close(apply(m, (10.0, 10.0)), (20.0 * PT_PER_MM, 380.0 * PT_PER_MM)));
+        // The right-hand page of a spread is shifted by a scaled page width.
+        let right = page_matrix((200.0, 400.0), 100.0, 2.0, (0.0, 0.0));
+        assert!(close(apply(right, (100.0, 0.0)), (0.0, 400.0 * PT_PER_MM)));
+        // A centring offset moves the page's top-left in from the paper's.
+        let centred = page_matrix((202.0, 404.0), 0.0, 2.0, (1.0, 2.0));
+        assert!(close(apply(centred, (0.0, 0.0)), (1.0 * PT_PER_MM, 402.0 * PT_PER_MM)));
+    }
+
+    fn keys(sizes: &[(&'static album_layout::PaperSize, (f64, f64))]) -> Vec<&'static str> {
+        sizes.iter().map(|(p, _)| p.key).collect()
+    }
+
+    #[test]
+    fn an_iso_album_can_be_exported_to_every_iso_size_but_not_to_letter() {
+        let matches = matching_paper_sizes((210.0, 297.0));
+        let keys = keys(&matches);
+        for series in ["A", "B", "C"] {
+            for n in 0..=10 {
+                assert!(keys.contains(&format!("{series}{n}").as_str()), "{series}{n}");
+            }
+        }
+        assert_eq!(keys.len(), 33);
+        assert!(!keys.contains(&"LETTER") && !keys.contains(&"LEGAL") && !keys.contains(&"EXECUTIVE"));
+        assert!(matches.iter().all(|(_, (w, h))| w < h), "portrait");
+    }
+
+    #[test]
+    fn a_landscape_album_is_offered_landscape_paper() {
+        let matches = matching_paper_sizes((297.0, 210.0));
+        let a3 = matches.iter().find(|(p, _)| p.key == "A3").unwrap();
+        assert_eq!(a3.1, (420.0, 297.0));
+        assert_eq!(paper_choice_label(a3.0, a3.1), "A3 (420 × 297 mm)");
+    }
+
+    #[test]
+    fn a_letter_album_has_only_its_own_paper() {
+        assert_eq!(keys(&matching_paper_sizes((215.9, 279.4))), ["LETTER"]);
+        assert_eq!(paper_choice_label(album_layout::paper_size("LETTER"), (215.9, 279.4)), "Letter (215.9 × 279.4 mm)");
+    }
+
+    #[test]
+    fn custom_width_and_height_stay_locked_to_the_albums_aspect() {
+        let album = (210.0, 297.0);
+        assert!((locked_height(420.0, album) - 594.0).abs() < 1e-9);
+        assert!((locked_width(594.0, album) - 420.0).abs() < 1e-9);
+        assert!((locked_width(locked_height(333.3, album), album) - 333.3).abs() < 1e-9);
+        assert!(same_aspect(album, (500.0, locked_height(500.0, album))));
+        assert!(!same_aspect(album, (215.9, 279.4)));
+    }
+
+    #[test]
+    fn custom_sizes_are_numbers_of_mm_in_range() {
+        assert_eq!(parse_custom_size("297"), Ok(297.0));
+        assert_eq!(parse_custom_size("297,5"), Ok(297.5));
+        assert_eq!(parse_custom_size(" 420.0 "), Ok(420.0));
+        for bad in ["", "0", "-5", "9.9", "5001", "wide", "NaN"] {
+            assert!(parse_custom_size(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(format_mm(297.0), "297");
+        assert_eq!(format_mm(707.1067), "707.1");
+    }
+
+    #[test]
+    fn exporting_a4_as_a3_scales_up_without_stretching() {
+        let (a4, a3) = ((210.0, 297.0), (297.0, 420.0));
+        let scale = output_scale(a4, a3);
+        // The tighter side (420 / 297) decides, so the page fits A3 both ways.
+        assert!((scale - 420.0 / 297.0).abs() < 1e-9);
+        assert!(a4.0 * scale <= a3.0 + 1e-9 && a4.1 * scale <= a3.1 + 1e-9);
+        let offset = content_offset_mm(a4, a3, scale);
+        assert!(offset.0 >= 0.0 && offset.1 >= 0.0 && offset.0 < 0.1 && offset.1 < 0.1);
+        assert_eq!(scale_label(a4, a3), "Scale: 141%");
+        // The album's own size: unscaled, not moved.
+        assert_eq!(output_scale(a4, a4), 1.0);
+        assert_eq!(content_offset_mm(a4, a4, 1.0), (0.0, 0.0));
     }
 
     /// Where image pixel `(px, py)` of an `image`-pixel image lands under `m` (PDF's image unit

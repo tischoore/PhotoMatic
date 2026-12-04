@@ -2453,7 +2453,7 @@ impl App {
             }
         };
         let suggested = album_export::default_output_path(&snapshot.source_dir, &snapshot.album.name);
-        let handle = album_export_modal::open(suggested, self.album_export_options_notice.sender());
+        let handle = album_export_modal::open(suggested, crate::album_layout::album_page_mm(&snapshot.album), self.album_export_options_notice.sender());
         *self.album_export_dialog.borrow_mut() = Some((handle, snapshot));
     }
 

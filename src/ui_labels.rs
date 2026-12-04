@@ -205,6 +205,11 @@ pub const ALBUM_EXPORT: &str = "E&xport...";
 // ---- The album's Export dialog and its progress window ----
 pub const ALBUM_EXPORT_FILE: &str = "Output &file:";
 pub const ALBUM_EXPORT_BROWSE: &str = "&Browse...";
+/// The output paper (only sizes with the album's aspect ratio, or Custom with linked Width and
+/// Height).
+pub const ALBUM_EXPORT_PAPER: &str = "&Paper size:";
+pub const ALBUM_EXPORT_WIDTH: &str = "&Width:";
+pub const ALBUM_EXPORT_HEIGHT: &str = "H&eight:";
 pub const ALBUM_EXPORT_HIGH: &str = "&High";
 pub const ALBUM_EXPORT_MEDIUM: &str = "&Medium";
 pub const ALBUM_EXPORT_LOW: &str = "&Low";
@@ -448,6 +453,9 @@ mod tests {
             &[
                 ALBUM_EXPORT_FILE,
                 ALBUM_EXPORT_BROWSE,
+                ALBUM_EXPORT_PAPER,
+                ALBUM_EXPORT_WIDTH,
+                ALBUM_EXPORT_HEIGHT,
                 ALBUM_EXPORT_HIGH,
                 ALBUM_EXPORT_MEDIUM,
                 ALBUM_EXPORT_LOW,

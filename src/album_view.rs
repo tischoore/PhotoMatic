@@ -2661,7 +2661,7 @@ impl AlbumView {
         self.end_text_edit();
         let Some(snapshot) = self.export_snapshot() else { return };
         let suggested = album_export::default_output_path(&snapshot.source_dir, &snapshot.album.name);
-        let handle = album_export_modal::open(suggested, self.export_options_notice.sender());
+        let handle = album_export_modal::open(suggested, crate::album_layout::album_page_mm(&snapshot.album), self.export_options_notice.sender());
         *self.export_dialog.borrow_mut() = Some((handle, snapshot));
     }
 

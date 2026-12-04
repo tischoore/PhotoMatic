@@ -813,7 +813,7 @@ mod tests {
             let seen = std::cell::RefCell::new(Vec::new());
             let outcome = album_export::export_album(
                 &snapshot,
-                &AlbumExportOptions { output: output.clone(), quality },
+                &AlbumExportOptions { output: output.clone(), quality, page_mm: (210.0, 297.0) },
                 &|p| seen.borrow_mut().push(p),
                 &AtomicBool::new(false),
             );
@@ -851,7 +851,7 @@ mod tests {
         snapshot.photos = vec![snapshot.photos[0].clone(), AreaPhotoRecord { area_id: 11, ..snapshot.photos[0].clone() }];
         snapshot.text_areas.clear();
         let output = dir.join("album.pdf");
-        let outcome = album_export::export_album(&snapshot, &AlbumExportOptions { output: output.clone(), quality: Quality::Low }, &|_| {}, &AtomicBool::new(false));
+        let outcome = album_export::export_album(&snapshot, &AlbumExportOptions { output: output.clone(), quality: Quality::Low, page_mm: (210.0, 297.0) }, &|_| {}, &AtomicBool::new(false));
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
         let bytes = std::fs::read(&output).unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -863,6 +863,28 @@ mod tests {
     }
 
     #[test]
+    fn an_a5_album_exports_onto_a3_paper() {
+        init_com();
+        let dir = temp_dir("a3_paper");
+        write_test_jpeg(&dir.join("a.jpg"), (64, 48));
+        let mut snapshot = snapshot(&dir);
+        snapshot.album.page_count = 1;
+        let output = dir.join("album.pdf");
+        let options = AlbumExportOptions { output: output.clone(), quality: Quality::Low, page_mm: (297.0, 420.0) };
+        let outcome = album_export::export_album(&snapshot, &options, &|_| {}, &AtomicBool::new(false));
+        assert!(!outcome.failed, "{:?}", outcome.errors);
+        let text = String::from_utf8_lossy(&std::fs::read(&output).unwrap()).to_string();
+        let pt = |mm: f64| crate::pdf::num(mm * album_export::PT_PER_MM);
+        let a3 = format!("/MediaBox [0 0 {} {}]", pt(297.0), pt(420.0));
+        assert!(text.contains(&a3), "expected {a3}");
+        // Scaled up twice (420 / 210, the tighter side), not drawn at A5 size.
+        let k = crate::pdf::num(album_export::PT_PER_MM * album_export::output_scale((148.0, 210.0), (297.0, 420.0)));
+        assert_eq!(album_export::output_scale((148.0, 210.0), (297.0, 420.0)), 2.0);
+        assert!(text.contains(&format!("{k} 0 0 -{k}")), "the page is scaled by {k}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_cancelled_export_leaves_no_file_behind() {
         init_com();
         let dir = temp_dir("cancelled");
@@ -870,7 +892,7 @@ mod tests {
         let output = dir.join("album.pdf");
         let outcome = album_export::export_album(
             &snapshot(&dir),
-            &AlbumExportOptions { output: output.clone(), quality: Quality::Low },
+            &AlbumExportOptions { output: output.clone(), quality: Quality::Low, page_mm: (210.0, 297.0) },
             &|_| {},
             &AtomicBool::new(true),
         );
