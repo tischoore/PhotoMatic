@@ -307,6 +307,184 @@ pub fn snap_box(b: MmRect, t: &SnapTargets, threshold: f64) -> (f64, f64) {
     (axis(b.left, b.right, &t.xs), axis(b.top, b.bottom, &t.ys))
 }
 
+// ---- Resizing and size snapping ----
+
+/// One of the 8 handles around the selected photo area, PowerPoint-style: its 4 corners and
+/// the middles of its 4 sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHandle {
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+    NW,
+}
+
+impl ResizeHandle {
+    pub const ALL: [ResizeHandle; 8] =
+        [ResizeHandle::NW, ResizeHandle::N, ResizeHandle::NE, ResizeHandle::E, ResizeHandle::SE, ResizeHandle::S, ResizeHandle::SW, ResizeHandle::W];
+
+    /// Which way the handle points along the area's own axes: −1, 0 or 1 for x (right) and y
+    /// (down).
+    pub fn dir(self) -> (i8, i8) {
+        match self {
+            ResizeHandle::N => (0, -1),
+            ResizeHandle::NE => (1, -1),
+            ResizeHandle::E => (1, 0),
+            ResizeHandle::SE => (1, 1),
+            ResizeHandle::S => (0, 1),
+            ResizeHandle::SW => (-1, 1),
+            ResizeHandle::W => (-1, 0),
+            ResizeHandle::NW => (-1, -1),
+        }
+    }
+}
+
+/// A point in `g`'s own frame (mm from its centre, along its turned axes) to design mm.
+fn from_local(g: &Geom, local: Point) -> Point {
+    let (sin, cos) = g.rotation_deg.to_radians().sin_cos();
+    (g.center.0 + local.0 * cos - local.1 * sin, g.center.1 + local.0 * sin + local.1 * cos)
+}
+
+/// A design point in mm to `g`'s own frame (mm from its centre, along its turned axes).
+fn to_local(g: &Geom, p: Point) -> Point {
+    let (sin, cos) = g.rotation_deg.to_radians().sin_cos();
+    let (dx, dy) = (p.0 - g.center.0, p.1 - g.center.1);
+    (dx * cos + dy * sin, -dx * sin + dy * cos)
+}
+
+/// Where `g`'s 8 handles are (design mm), on its turned outline.
+pub fn handle_points(g: &Geom) -> [(ResizeHandle, Point); 8] {
+    let (hw, hh) = (g.size.0 / 2.0, g.size.1 / 2.0);
+    ResizeHandle::ALL.map(|h| {
+        let (dx, dy) = h.dir();
+        (h, from_local(g, (dx as f64 * hw, dy as f64 * hh)))
+    })
+}
+
+/// The handle of `g` within `tolerance` mm of `p` (the nearest, if several).
+pub fn handle_at(g: &Geom, p: Point, tolerance: f64) -> Option<ResizeHandle> {
+    handle_points(g)
+        .into_iter()
+        .map(|(h, q)| (h, (q.0 - p.0).hypot(q.1 - p.1)))
+        .filter(|(_, d)| *d <= tolerance)
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(h, _)| h)
+}
+
+/// The double-arrow cursor for a handle: which way it resizes on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleCursor {
+    /// Up–down (`IDC_SIZENS`).
+    NS,
+    /// Left–right (`IDC_SIZEWE`).
+    EW,
+    /// Top-left–bottom-right (`IDC_SIZENWSE`).
+    NWSE,
+    /// Top-right–bottom-left (`IDC_SIZENESW`).
+    NESW,
+}
+
+/// The cursor for `handle` on an area turned `rotation_deg`: the handle's direction, turned with
+/// the area and rounded to the nearest 45°.
+pub fn handle_cursor(handle: ResizeHandle, rotation_deg: f64) -> HandleCursor {
+    let (dx, dy) = handle.dir();
+    let angle = normalize_deg((dy as f64).atan2(dx as f64).to_degrees() + rotation_deg);
+    match ((angle / 45.0).round() as i64).rem_euclid(4) {
+        0 => HandleCursor::EW,
+        1 => HandleCursor::NWSE,
+        2 => HandleCursor::NS,
+        _ => HandleCursor::NESW,
+    }
+}
+
+/// `v` snapped to the nearest of `lengths` within `threshold` (unchanged if none is that close).
+pub fn snap_length(v: f64, lengths: &[f64], threshold: f64) -> f64 {
+    nearest(v, lengths, threshold).unwrap_or(v)
+}
+
+/// The widths and heights (their own, unturned) of every shape but `except` — what a resized
+/// or drawn area's size snaps to.
+pub fn other_sizes(shapes: &[Shape], except: Option<i64>) -> (Vec<f64>, Vec<f64>) {
+    shapes.iter().filter(|s| Some(s.id) != except).map(|s| s.geom.size).unzip()
+}
+
+/// The shapes (other than `except`) with the same width or height as `g` — the ones the canvas
+/// outlines dashed while resizing, to show what was matched.
+pub fn size_matches(g: &Geom, shapes: &[Shape], except: i64) -> Vec<i64> {
+    let same = |a: f64, b: f64| (a - b).abs() <= EPSILON * 1000.0;
+    shapes
+        .iter()
+        .filter(|s| s.id != except && (same(s.geom.size.0, g.size.0) || same(s.geom.size.1, g.size.1)))
+        .map(|s| s.id)
+        .collect()
+}
+
+/// Whether `g` is not turned at all: only an unturned area snaps its edges to the lines while
+/// resizing (a turned edge isn't parallel to them).
+fn is_unturned(g: &Geom) -> bool {
+    let d = normalize_deg(g.rotation_deg);
+    d < EPSILON || (360.0 - d) < EPSILON
+}
+
+/// `start` resized by dragging `handle` to `cursor`: the opposite side(s) stay put and only the
+/// handle's axes change. The new width/height snaps to the other shapes' widths/heights, and an
+/// unturned area's moving edge also snaps to the lines (page edges, margins, other areas'
+/// edges), whichever is the smaller adjustment; no side gets shorter than `MIN_AREA_MM`. `None`
+/// when the result would leave the pages (the drag keeps its last good size).
+pub fn resize(start: &Geom, handle: ResizeHandle, cursor: Point, ctx: &Context, except: i64) -> Option<Geom> {
+    let local = to_local(start, cursor);
+    let (widths, heights) = other_sizes(&ctx.shapes, Some(except));
+    let lines = ctx.targets(Some(except));
+    let threshold = ctx.threshold();
+    let unturned = is_unturned(start);
+    // One axis: (new length, new centre offset along the axis).
+    let axis = |dir: i8, half: f64, cursor_local: f64, sizes: &[f64], lines: &[f64], centre: f64| -> (f64, f64) {
+        if dir == 0 {
+            return (half * 2.0, 0.0);
+        }
+        let d = dir as f64;
+        let fixed = -d * half;
+        let raw = (cursor_local - fixed) * d;
+        let by_size = snap_length(raw, sizes, threshold);
+        let by_line = if unturned {
+            let edge = centre + fixed + d * raw;
+            nearest(edge, lines, threshold).map_or(raw, |l| (l - centre - fixed) * d)
+        } else {
+            raw
+        };
+        let snapped = closer_snap(raw, by_line, by_size);
+        let length = snapped.max(MIN_AREA_MM);
+        (length, fixed + d * length / 2.0)
+    };
+    let (dx, dy) = handle.dir();
+    let (w, cx) = axis(dx, start.size.0 / 2.0, local.0, &widths, &lines.xs, start.center.0);
+    let (h, cy) = axis(dy, start.size.1 / 2.0, local.1, &heights, &lines.ys, start.center.1);
+    let resized = Geom { center: from_local(start, (cx, cy)), size: (w, h), rotation_deg: start.rotation_deg };
+    fits(&resized, ctx.extent()).then_some(resized)
+}
+
+/// `g` given `size`, keeping its own top-left corner where it is (for a turned area, the corner
+/// that is top-left before turning) — the popup's Width and Height boxes.
+pub fn resized_keeping_top_left(g: &Geom, size: (f64, f64)) -> Geom {
+    let top_left = g.corners()[0];
+    let probe = Geom { center: (0.0, 0.0), size, rotation_deg: g.rotation_deg };
+    let offset = from_local(&probe, (size.0 / 2.0, size.1 / 2.0));
+    Geom { center: (top_left.0 + offset.0, top_left.1 + offset.1), size, rotation_deg: g.rotation_deg }
+}
+
+/// Parses the popup's Width or Height box: a number of mm (`.` or `,` as the decimal separator),
+/// at least `MIN_AREA_MM`.
+pub fn parse_area_size(text: &str) -> Result<f64, ()> {
+    match text.trim().replace(',', ".").parse::<f64>() {
+        Ok(mm) if mm.is_finite() && mm >= MIN_AREA_MM => Ok(mm),
+        _ => Err(()),
+    }
+}
+
 // ---- Drawing and rotating ----
 
 /// The smallest side (mm) a drawn area may have; anything smaller is treated as a stray click.
@@ -723,6 +901,8 @@ pub enum Tool {
     Moving { id: i64, grab: Point, current: Geom, armed: bool },
     /// Shift+drag: area `id` turns about its centre as the cursor sweeps from `start`.
     Rotating { id: i64, start: Point, cursor: Point, base_deg: f64, current: Geom, armed: bool },
+    /// Dragging one of the selected area's handles: area `id` resizes from `start`.
+    Resizing { id: i64, handle: ResizeHandle, start: Geom, current: Geom, armed: bool },
 }
 
 impl Default for Tool {
@@ -736,7 +916,7 @@ pub fn is_armed(tool: Tool) -> bool {
     match tool {
         Tool::Idle => false,
         Tool::AddArmed | Tool::Drawing { .. } => true,
-        Tool::Moving { armed, .. } | Tool::Rotating { armed, .. } => armed,
+        Tool::Moving { armed, .. } | Tool::Rotating { armed, .. } | Tool::Resizing { armed, .. } => armed,
     }
 }
 
@@ -746,6 +926,7 @@ pub fn set_armed(tool: Tool, on: bool) -> Tool {
     match tool {
         Tool::Moving { id, grab, current, .. } => Tool::Moving { id, grab, current, armed: on },
         Tool::Rotating { id, start, cursor, base_deg, current, .. } => Tool::Rotating { id, start, cursor, base_deg, current, armed: on },
+        Tool::Resizing { id, handle, start, current, .. } => Tool::Resizing { id, handle, start, current, armed: on },
         Tool::Drawing { .. } if on => tool,
         _ if on => Tool::AddArmed,
         _ => Tool::Idle,
@@ -768,6 +949,8 @@ pub enum Effect {
     Cancel,
     /// Add Photo Area was switched off.
     Disarm,
+    /// A plain click on empty canvas: the selected area (and its handles) is deselected.
+    Deselect,
 }
 
 /// What the canvas looks like right now, for the state machine.
@@ -781,12 +964,21 @@ pub struct Context {
     pub shapes: Vec<Shape>,
     /// Fixed boxes that moved and drawn shapes also snap to (Album mode: the photo areas).
     pub snap_boxes: Vec<MmRect>,
+    /// The selected shape, whose resize handles a press can grab (Design mode).
+    pub selected: Option<i64>,
+    /// How close (mm) a press must come to a handle to grab it.
+    pub handle_tolerance_mm: f64,
 }
 
 impl Context {
     /// Design mode's context: the design's photo areas are the shapes.
     pub fn for_areas(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas: &[DesignAreaRecord]) -> Context {
-        Context { kind, page_mm, margin_mm, shapes: area_shapes(areas), snap_boxes: Vec::new() }
+        Context { kind, page_mm, margin_mm, shapes: area_shapes(areas), snap_boxes: Vec::new(), selected: None, handle_tolerance_mm: 0.0 }
+    }
+
+    /// This context with shape `selected`'s handles grabbable within `tolerance_mm`.
+    pub fn with_selection(self, selected: Option<i64>, tolerance_mm: f64) -> Context {
+        Context { selected, handle_tolerance_mm: tolerance_mm, ..self }
     }
 
     fn extent(&self) -> (f64, f64) {
@@ -806,23 +998,72 @@ impl Context {
     fn corner(&self, p: Point) -> Point {
         clamp_point(snap_point(p, &self.targets(None), self.threshold()), self.extent())
     }
+
+    /// A new shape's second corner at `p`, drawn from `anchor`: snapped to the lines as any
+    /// corner is, or — where that is the closer adjustment — so its width or height matches
+    /// another shape's (`snap_drawn_corner`).
+    fn drawn_corner(&self, anchor: Point, p: Point) -> Point {
+        let (widths, heights) = other_sizes(&self.shapes, None);
+        let lined = snap_point(p, &self.targets(None), self.threshold());
+        clamp_point(snap_drawn_corner(anchor, p, lined, &widths, &heights, self.threshold()), self.extent())
+    }
+}
+
+/// Of two snapped values for `raw` (the line snap and the size snap, each `raw` itself when
+/// nothing was in reach), the one that moved and is closer; the line snap on a tie.
+fn closer_snap(raw: f64, by_line: f64, by_size: f64) -> f64 {
+    let line_moved = (by_line - raw).abs() > EPSILON;
+    let size_moved = (by_size - raw).abs() > EPSILON;
+    match (line_moved, size_moved) {
+        (true, true) if (by_size - raw).abs() < (by_line - raw).abs() => by_size,
+        (false, true) => by_size,
+        _ => by_line,
+    }
+}
+
+/// A drawn shape's second corner: `raw` is where the cursor is, `lined` the same point snapped
+/// to the lines. Per axis, the corner goes to whichever is nearer `raw` of the line snap and the
+/// position that makes the side as long as one of `widths`/`heights` (within `threshold`).
+pub fn snap_drawn_corner(anchor: Point, raw: Point, lined: Point, widths: &[f64], heights: &[f64], threshold: f64) -> Point {
+    let axis = |a: f64, r: f64, l: f64, lengths: &[f64]| {
+        let length = (r - a).abs();
+        let sized = a + (r - a).signum() * snap_length(length, lengths, threshold);
+        closer_snap(r, l, sized)
+    };
+    (axis(anchor.0, raw.0, lined.0, widths), axis(anchor.1, raw.1, lined.1, heights))
 }
 
 /// Whether `tool` is a press-drag-release operation (the canvas captures the mouse for it).
 pub fn is_dragging(tool: Tool) -> bool {
-    matches!(tool, Tool::Moving { .. } | Tool::Rotating { .. })
+    matches!(tool, Tool::Moving { .. } | Tool::Rotating { .. } | Tool::Resizing { .. })
+}
+
+/// The shape being moved, rotated or resized and its live geometry, if any.
+pub fn live_geom(tool: Tool) -> Option<(i64, Geom)> {
+    match tool {
+        Tool::Moving { id, current, .. } | Tool::Rotating { id, current, .. } | Tool::Resizing { id, current, .. } => Some((id, current)),
+        _ => None,
+    }
 }
 
 /// The mouse button went down at `p` (mm), with Ctrl/Shift as given.
 pub fn press(tool: Tool, ctx: &Context, p: Point, ctrl: bool, shift: bool) -> (Tool, Effect) {
     let armed = !matches!(tool, Tool::Idle);
     match tool {
-        Tool::Drawing { anchor, .. } => match rect_from_corners(anchor, ctx.corner(p)) {
+        Tool::Drawing { anchor, .. } => match rect_from_corners(anchor, ctx.drawn_corner(anchor, p)) {
             Some(g) => (Tool::AddArmed, Effect::Create(g)),
             None => (Tool::AddArmed, Effect::Cancel),
         },
-        Tool::Moving { .. } | Tool::Rotating { .. } => (tool, Effect::None),
+        Tool::Moving { .. } | Tool::Rotating { .. } | Tool::Resizing { .. } => (tool, Effect::None),
         Tool::Idle | Tool::AddArmed => {
+            // The selected shape's handles come first: they sit on (and just outside) its edge.
+            let selected = ctx.selected.and_then(|id| ctx.shapes.iter().find(|s| s.id == id));
+            if let Some(shape) = selected.filter(|_| !ctrl && !shift) {
+                if let Some(handle) = handle_at(&shape.geom, p, ctx.handle_tolerance_mm) {
+                    let g = shape.geom;
+                    return (Tool::Resizing { id: shape.id, handle, start: g, current: g, armed }, Effect::Preview);
+                }
+            }
             let hit = hit_test_shapes(&ctx.shapes, p).and_then(|id| ctx.shapes.iter().find(|s| s.id == id));
             match hit {
                 Some(area) if ctrl => {
@@ -838,6 +1079,7 @@ pub fn press(tool: Tool, ctx: &Context, p: Point, ctrl: bool, shift: bool) -> (T
                     (Tool::Drawing { anchor, corner: anchor }, Effect::Preview)
                 }
                 Some(area) if !armed => (tool, Effect::OpenPopup(area.id)),
+                None if !armed => (tool, Effect::Deselect),
                 _ => (tool, Effect::None),
             }
         }
@@ -847,7 +1089,11 @@ pub fn press(tool: Tool, ctx: &Context, p: Point, ctrl: bool, shift: bool) -> (T
 /// The mouse moved to `p` (mm).
 pub fn drag(tool: Tool, ctx: &Context, p: Point) -> (Tool, Effect) {
     match tool {
-        Tool::Drawing { anchor, .. } => (Tool::Drawing { anchor, corner: ctx.corner(p) }, Effect::Preview),
+        Tool::Drawing { anchor, .. } => (Tool::Drawing { anchor, corner: ctx.drawn_corner(anchor, p) }, Effect::Preview),
+        Tool::Resizing { id, handle, start, current, armed } => {
+            let current = resize(&start, handle, p, ctx, id).unwrap_or(current);
+            (Tool::Resizing { id, handle, start, current, armed }, Effect::Preview)
+        }
         Tool::Moving { id, grab, current, armed } => {
             let moved = Geom { center: (p.0 + grab.0, p.1 + grab.1), ..current };
             let (dx, dy) = snap_box(moved.bounding_box(), &ctx.targets(Some(id)), ctx.threshold());
@@ -866,7 +1112,7 @@ pub fn drag(tool: Tool, ctx: &Context, p: Point) -> (Tool, Effect) {
 /// The mouse button came up: a move or rotation is saved (drawing is click, click instead).
 pub fn release(tool: Tool) -> (Tool, Effect) {
     match tool {
-        Tool::Moving { id, current, armed, .. } | Tool::Rotating { id, current, armed, .. } => {
+        Tool::Moving { id, current, armed, .. } | Tool::Rotating { id, current, armed, .. } | Tool::Resizing { id, current, armed, .. } => {
             (if armed { Tool::AddArmed } else { Tool::Idle }, Effect::Commit(id, current))
         }
         _ => (tool, Effect::None),
@@ -878,7 +1124,9 @@ pub fn release(tool: Tool) -> (Tool, Effect) {
 pub fn escape(tool: Tool) -> (Tool, Effect) {
     match tool {
         Tool::Drawing { .. } => (Tool::AddArmed, Effect::Cancel),
-        Tool::Moving { armed, .. } | Tool::Rotating { armed, .. } => (if armed { Tool::AddArmed } else { Tool::Idle }, Effect::Cancel),
+        Tool::Moving { armed, .. } | Tool::Rotating { armed, .. } | Tool::Resizing { armed, .. } => {
+            (if armed { Tool::AddArmed } else { Tool::Idle }, Effect::Cancel)
+        }
         Tool::AddArmed => (Tool::Idle, Effect::Disarm),
         Tool::Idle => (Tool::Idle, Effect::None),
     }
@@ -1486,6 +1734,156 @@ mod tests {
         Context::for_areas(DesignKind::Spread, A4, 10.0, areas)
     }
 
+    // ---- resizing ----
+
+    fn close_pt(a: Point, b: Point) -> bool {
+        (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+    }
+
+    fn plain(center: Point, size: (f64, f64)) -> Geom {
+        Geom { center, size, rotation_deg: 0.0 }
+    }
+
+    #[test]
+    fn handles_sit_on_the_corners_and_side_middles_and_turn_with_the_area() {
+        let g = plain((100.0, 100.0), (40.0, 20.0));
+        let at = |h: ResizeHandle| handle_points(&g).into_iter().find(|(k, _)| *k == h).unwrap().1;
+        assert!(close_pt(at(ResizeHandle::NW), (80.0, 90.0)));
+        assert!(close_pt(at(ResizeHandle::E), (120.0, 100.0)));
+        assert!(close_pt(at(ResizeHandle::S), (100.0, 110.0)));
+        assert_eq!(handle_at(&g, (119.0, 101.0), 2.0), Some(ResizeHandle::E));
+        assert_eq!(handle_at(&g, (100.0, 100.0), 2.0), None);
+        // Turned 90° clockwise, the E handle points down.
+        let turned = Geom { rotation_deg: 90.0, ..g };
+        assert_eq!(handle_at(&turned, (100.0, 120.0), 2.0), Some(ResizeHandle::E));
+    }
+
+    #[test]
+    fn handle_cursors_follow_the_handles_direction_on_screen() {
+        assert_eq!(handle_cursor(ResizeHandle::E, 0.0), HandleCursor::EW);
+        assert_eq!(handle_cursor(ResizeHandle::N, 0.0), HandleCursor::NS);
+        assert_eq!(handle_cursor(ResizeHandle::SE, 0.0), HandleCursor::NWSE);
+        assert_eq!(handle_cursor(ResizeHandle::NE, 0.0), HandleCursor::NESW);
+        assert_eq!(handle_cursor(ResizeHandle::E, 90.0), HandleCursor::NS);
+        assert_eq!(handle_cursor(ResizeHandle::E, 45.0), HandleCursor::NWSE);
+    }
+
+    #[test]
+    fn dragging_a_side_handle_moves_only_that_side() {
+        let g = plain((100.0, 100.0), (40.0, 20.0));
+        let c = ctx(&[]);
+        let r = resize(&g, ResizeHandle::E, (133.3, 50.0), &c, 1).unwrap();
+        assert!((r.size.0 - 53.3).abs() < 1e-9 && r.size.1 == 20.0);
+        assert!(close_pt(r.corners()[0], g.corners()[0]), "the left side stays put");
+        // A corner handle moves both sides; the opposite corner stays put.
+        let r = resize(&g, ResizeHandle::NW, (70.3, 80.3), &c, 1).unwrap();
+        assert!(close_pt(r.corners()[2], g.corners()[2]));
+        assert!(close_pt(r.corners()[0], (70.3, 80.3)));
+    }
+
+    #[test]
+    fn a_resized_area_keeps_a_minimum_size_and_stays_on_the_pages() {
+        let g = plain((100.0, 100.0), (40.0, 20.0));
+        let c = ctx(&[]);
+        // Dragged past the opposite side: the minimum size, not a flip.
+        let r = resize(&g, ResizeHandle::E, (10.0, 100.0), &c, 1).unwrap();
+        assert!((r.size.0 - MIN_AREA_MM).abs() < 1e-9);
+        assert!(close_pt(r.corners()[0], g.corners()[0]));
+        // Off the pages: refused.
+        assert_eq!(resize(&g, ResizeHandle::N, (100.0, -30.0), &c, 1), None);
+    }
+
+    #[test]
+    fn a_turned_area_resizes_along_its_own_axes() {
+        let g = Geom { center: (150.0, 150.0), size: (40.0, 20.0), rotation_deg: 30.0 };
+        let c = ctx(&[]);
+        let se = g.corners()[2];
+        let (sin, cos) = 30f64.to_radians().sin_cos();
+        // Pull the SE corner 10 mm further along the area's own x axis.
+        let r = resize(&g, ResizeHandle::SE, (se.0 + 10.0 * cos, se.1 + 10.0 * sin), &c, 1).unwrap();
+        assert!((r.size.0 - 50.0).abs() < 1e-6 && (r.size.1 - 20.0).abs() < 1e-6);
+        assert!(close_pt(r.corners()[0], g.corners()[0]), "the NW corner stays put");
+    }
+
+    #[test]
+    fn a_resized_side_snaps_to_another_areas_width_or_height() {
+        // Another area 30 × 25 mm well away from everything.
+        let other = area(2, (300.0, 200.0), (30.0, 25.0), 1, 1);
+        let c = ctx(std::slice::from_ref(&other));
+        let g = plain((100.13, 100.17), (40.0, 20.0));
+        // Shrink the width to 30.6 mm (0.6 short): it snaps to 30.
+        let left = g.corners()[0].0;
+        let r = resize(&g, ResizeHandle::E, (left + 30.6, 100.0), &c, 1).unwrap();
+        assert!((r.size.0 - 30.0).abs() < 1e-9, "{r:?}");
+        // Grow the height to 25.4 mm: it snaps to 25.
+        let top = g.corners()[0].1;
+        let r = resize(&g, ResizeHandle::S, (100.0, top + 25.4), &c, 1).unwrap();
+        assert!((r.size.1 - 25.0).abs() < 1e-9);
+        let resized_shape = Shape { id: 1, geom: r, layer: 1 };
+        assert_eq!(size_matches(&resized_shape.geom, &area_shapes(&[other]), 1), vec![2]);
+    }
+
+    #[test]
+    fn a_resized_edge_still_snaps_to_lines_when_that_is_closer() {
+        // The safe margin's right line on page 1 is at 200 mm.
+        let other = area(2, (300.0, 200.0), (30.0, 25.0), 1, 1);
+        let c = ctx(std::slice::from_ref(&other));
+        let g = plain((160.0, 100.0), (40.0, 20.0));
+        let r = resize(&g, ResizeHandle::E, (199.4, 100.0), &c, 1).unwrap();
+        assert!((r.corners()[1].0 - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_drawn_area_snaps_its_size_to_another_areas() {
+        // Line snapping left the corner alone; 0.5 mm off a 30 mm width snaps to it.
+        assert_eq!(snap_drawn_corner((50.0, 50.0), (80.5, 70.0), (80.5, 70.0), &[30.0], &[25.0], 1.0), (80.0, 70.0));
+        // Drawing up and left works the same way.
+        assert_eq!(snap_drawn_corner((50.0, 50.0), (20.4, 25.3), (20.4, 25.3), &[30.0], &[25.0], 1.0), (20.0, 25.0));
+        // A line closer than the size wins.
+        assert_eq!(snap_drawn_corner((50.0, 50.0), (80.9, 70.0), (81.0, 70.0), &[30.0], &[], 1.0), (81.0, 70.0));
+    }
+
+    #[test]
+    fn typing_a_size_keeps_the_top_left_corner() {
+        let g = plain((100.0, 100.0), (40.0, 20.0));
+        let r = resized_keeping_top_left(&g, (60.0, 30.0));
+        assert!(close_pt(r.corners()[0], (80.0, 90.0)));
+        assert_eq!(r.size, (60.0, 30.0));
+        let turned = Geom { rotation_deg: 30.0, ..g };
+        let r = resized_keeping_top_left(&turned, (60.0, 10.0));
+        assert!(close_pt(r.corners()[0], turned.corners()[0]));
+        assert_eq!(r.rotation_deg, 30.0);
+        assert_eq!(parse_area_size("42,5"), Ok(42.5));
+        assert!(parse_area_size("0.5").is_err() && parse_area_size("").is_err() && parse_area_size("x").is_err());
+    }
+
+    #[test]
+    fn pressing_a_handle_of_the_selected_area_resizes_it() {
+        let a = area(1, (100.0, 100.0), (40.0, 20.0), 1, 0);
+        let c = ctx(std::slice::from_ref(&a)).with_selection(Some(1), 2.0);
+        let (tool, effect) = press(Tool::Idle, &c, (120.5, 100.0), false, false);
+        assert_eq!(effect, Effect::Preview);
+        assert!(matches!(tool, Tool::Resizing { id: 1, handle: ResizeHandle::E, .. }));
+        let (tool, _) = drag(tool, &c, (130.0, 100.0));
+        let (tool, effect) = release(tool);
+        assert_eq!(tool, Tool::Idle);
+        let Effect::Commit(1, g) = effect else { panic!("{effect:?}") };
+        assert!((g.size.0 - 50.0).abs() < 1e-9);
+        // Esc abandons a resize.
+        let (tool, _) = press(Tool::Idle, &c, (120.5, 100.0), false, false);
+        assert_eq!(escape(tool), (Tool::Idle, Effect::Cancel));
+        // Without a selection the same press opens the popup instead (inside the area).
+        let unselected = ctx(std::slice::from_ref(&a));
+        assert_eq!(press(Tool::Idle, &unselected, (119.5, 100.0), false, false).1, Effect::OpenPopup(1));
+    }
+
+    #[test]
+    fn a_click_on_empty_canvas_deselects() {
+        let a = area(1, (100.0, 100.0), (40.0, 20.0), 1, 0);
+        let c = ctx(std::slice::from_ref(&a)).with_selection(Some(1), 2.0);
+        assert_eq!(press(Tool::Idle, &c, (300.0, 250.0), false, false), (Tool::Idle, Effect::Deselect));
+    }
+
     #[test]
     fn two_clicks_while_armed_create_an_area() {
         let c = ctx(&[]);
@@ -1524,7 +1922,8 @@ mod tests {
     fn a_plain_click_on_an_area_opens_its_popup() {
         let areas = vec![area(7, (100.0, 100.0), (60.0, 60.0), 1, 0)];
         assert_eq!(press(Tool::Idle, &ctx(&areas), (100.0, 100.0), false, false), (Tool::Idle, Effect::OpenPopup(7)));
-        assert_eq!(press(Tool::Idle, &ctx(&areas), (300.0, 100.0), false, false), (Tool::Idle, Effect::None));
+        // A click beside it deselects whatever was selected.
+        assert_eq!(press(Tool::Idle, &ctx(&areas), (300.0, 100.0), false, false), (Tool::Idle, Effect::Deselect));
     }
 
     #[test]
@@ -1817,6 +2216,8 @@ mod tests {
             margin_mm: 10.0,
             shapes: vec![shape],
             snap_boxes: vec![MmRect { left: 120.0, top: 150.0, right: 180.0, bottom: 200.0 }],
+            selected: None,
+            handle_tolerance_mm: 0.0,
         };
         let (tool, _) = press(Tool::Idle, &c, (100.0, 100.0), true, false);
         // Right edge lands at 119.4, within 1 mm of the box's left edge at 120.

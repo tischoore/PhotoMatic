@@ -54,6 +54,13 @@ const ROW_HEIGHT: f32 = 24.0;
 const ROW_GAP: f32 = 8.0;
 const SECTION_GAP: f32 = 14.0;
 const INFO_HEIGHT: f32 = 36.0;
+/// A resize handle's size on the canvas, in pixels (odd, so it centres on its point).
+const HANDLE_PX: i32 = 7;
+/// How far (pixels) from a handle's centre a press still grabs it.
+const HANDLE_GRAB_PX: f64 = 5.0;
+/// The dashed outline on the areas whose width or height a resized area matches.
+const SNAP_GUIDE_COLOR: (u8, u8, u8) = (0, 120, 215);
+
 /// The Designs strip never shrinks below about one row of thumbnails.
 const DESIGNS_MIN_HEIGHT: f32 = 110.0;
 
@@ -212,6 +219,11 @@ pub struct AlbumView {
     tool: Cell<Tool>,
     /// The photo area whose popup is open.
     popup_area: Cell<Option<i64>>,
+    /// The selected photo area (Design mode), which shows its 8 resize handles. Set when its
+    /// popup opens and, unlike `popup_area`, kept when the popup closes (it closes on the very
+    /// click that grabs a handle); cleared by a click on empty canvas, Esc, or a change of mode,
+    /// design or album.
+    selected_area: Cell<Option<i64>>,
     /// The Designs strip's items in order: a design's id, or `None` for New Design.
     strip_items: RefCell<Vec<Option<i64>>>,
     /// The strip's current image list (`HIMAGELIST`), replaced on every rebuild.
@@ -555,7 +567,7 @@ pub struct AlbumView {
     // ---- The photo-area popup: a small tool window shown beside a clicked area ----
     #[nwg_control(
         parent: Some(&data.window),
-        size: (292, 280),
+        size: (292, 344),
         position: (0, 0),
         title: "Photo Area",
         flags: "WINDOW",
@@ -581,34 +593,49 @@ pub struct AlbumView {
     #[nwg_control(parent: area_popup, text: "", position: (144, 73), size: (120, 24))]
     popup_layer_input: nwg::TextInput,
 
-    #[nwg_control(parent: area_popup, text: "Corner radius (mm):", position: (12, 108), size: (128, 22))]
+    #[nwg_control(parent: area_popup, text: "Width (mm):", position: (12, 108), size: (128, 22))]
+    popup_width_caption: nwg::Label,
+
+    /// The area's width; saved on Enter or when focus leaves it (`commit_size`), keeping its
+    /// top-left corner where it is; an invalid width, or one that won't fit the pages, reverts.
+    #[nwg_control(parent: area_popup, text: "", position: (144, 105), size: (120, 24))]
+    popup_width_input: nwg::TextInput,
+
+    #[nwg_control(parent: area_popup, text: "Height (mm):", position: (12, 140), size: (128, 22))]
+    popup_height_caption: nwg::Label,
+
+    /// The area's height; as Width.
+    #[nwg_control(parent: area_popup, text: "", position: (144, 137), size: (120, 24))]
+    popup_height_input: nwg::TextInput,
+
+    #[nwg_control(parent: area_popup, text: "Corner radius (mm):", position: (12, 172), size: (128, 22))]
     popup_radius_caption: nwg::Label,
 
     /// Rounds the area's corners; saved on Enter or when focus leaves it
     /// (`commit_corner_radius`); an invalid radius reverts.
-    #[nwg_control(parent: area_popup, text: "", position: (144, 105), size: (120, 24))]
+    #[nwg_control(parent: area_popup, text: "", position: (144, 169), size: (120, 24))]
     popup_radius_input: nwg::TextInput,
 
-    #[nwg_control(parent: area_popup, text: "Border width (mm):", position: (12, 140), size: (128, 22))]
+    #[nwg_control(parent: area_popup, text: "Border width (mm):", position: (12, 204), size: (128, 22))]
     popup_border_caption: nwg::Label,
 
     /// The border's width, drawn inside the area's edge; saved on Enter or when focus leaves
     /// it (`commit_border_width`); an invalid width reverts.
-    #[nwg_control(parent: area_popup, text: "", position: (144, 137), size: (120, 24))]
+    #[nwg_control(parent: area_popup, text: "", position: (144, 201), size: (120, 24))]
     popup_border_input: nwg::TextInput,
 
-    #[nwg_control(parent: area_popup, text: "Border color:", position: (12, 174), size: (128, 22))]
+    #[nwg_control(parent: area_popup, text: "Border color:", position: (12, 238), size: (128, 22))]
     popup_color_caption: nwg::Label,
 
     /// The border color, painted through `WM_CTLCOLORSTATIC` in the popup's handler.
-    #[nwg_control(parent: area_popup, text: "", position: (144, 171), size: (36, 24), ex_flags: winapi::um::winuser::WS_EX_STATICEDGE)]
+    #[nwg_control(parent: area_popup, text: "", position: (144, 235), size: (36, 24), ex_flags: winapi::um::winuser::WS_EX_STATICEDGE)]
     popup_color_swatch: nwg::Label,
 
-    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_BORDER_COLOR, position: (186, 169), size: (78, 28))]
+    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_BORDER_COLOR, position: (186, 233), size: (78, 28))]
     #[nwg_events(OnButtonClick: [AlbumView::choose_border_color])]
     popup_color_button: nwg::Button,
 
-    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_DELETE, position: (154, 208), size: (110, 28))]
+    #[nwg_control(parent: area_popup, text: ui_labels::ALBUM_POPUP_DELETE, position: (154, 272), size: (110, 28))]
     #[nwg_events(OnButtonClick: [AlbumView::delete_popup_area])]
     popup_delete_button: nwg::Button,
 
@@ -663,9 +690,11 @@ impl AlbumView {
         *self.db_path.borrow_mut() = session.db_path;
         *self.source_dir.borrow_mut() = session.source_dir;
         *self.album.borrow_mut() = Some(session.album);
+        self.selected_area.set(None);
         self.photo_cache.borrow_mut().clear();
         self.end_text_edit();
         self.selected_text.set(None);
+        self.selected_area.set(None);
         self.text_tool.set(Tool::Idle);
         self.tool.set(Tool::Idle);
         self.mode.set(AlbumMode::Album);
@@ -1007,10 +1036,21 @@ impl AlbumView {
             Effect::Preview | Effect::Cancel => self.invalidate_canvas(),
             Effect::Create(g) => self.create_area(g),
             Effect::Commit(id, g) => self.commit_area(id, g),
-            Effect::OpenPopup(id) => self.show_popup(id),
+            Effect::OpenPopup(id) => {
+                self.selected_area.set(Some(id));
+                self.show_popup(id);
+            }
             Effect::Disarm => self.invalidate_canvas(),
+            Effect::Deselect => self.deselect_area(),
         }
         self.refresh_add_area();
+    }
+
+    /// Hides the selected area's handles.
+    fn deselect_area(&self) {
+        if self.selected_area.take().is_some() {
+            self.invalidate_canvas();
+        }
     }
 
     /// The toolbar's Add Photo Area / Add Text Area toggle was clicked.
@@ -1083,6 +1123,7 @@ impl AlbumView {
         let tool = self.tool.get();
         if tool == Tool::Idle {
             self.hide_popup();
+            self.deselect_area();
             return;
         }
         let (next, effect) = album_designs::escape(tool);
@@ -1119,7 +1160,9 @@ impl AlbumView {
     fn canvas_step(&self, x: i32, y: i32, step: impl FnOnce(Tool, &Context, album_designs::Point) -> (Tool, Effect)) {
         let Some((layout, here)) = self.canvas_geometry() else { return };
         let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (x as f64, y as f64));
-        let ctx = Context::for_areas(here.kind, here.page_mm, here.album.margin_mm, &self.areas.borrow());
+        let selected = self.selected_area.get().filter(|_| self.mode.get() == AlbumMode::Design);
+        let ctx = Context::for_areas(here.kind, here.page_mm, here.album.margin_mm, &self.areas.borrow())
+            .with_selection(selected, HANDLE_GRAB_PX / layout.scale.max(1e-9));
         let (tool, effect) = step(self.tool.get(), &ctx, p);
         self.tool.set(tool);
         self.apply_effect(effect);
@@ -1177,7 +1220,8 @@ impl AlbumView {
             self.text_step(x, y, album_designs::drag);
             return;
         }
-        if matches!(self.tool.get(), Tool::Drawing { .. } | Tool::Moving { .. } | Tool::Rotating { .. }) {
+        let tool = self.tool.get();
+        if matches!(tool, Tool::Drawing { .. }) || album_designs::is_dragging(tool) {
             self.canvas_step(x, y, album_designs::drag);
         }
     }
@@ -1223,6 +1267,21 @@ impl AlbumView {
         }
     }
 
+    /// The selected area's handle under the mouse pointer (Design mode), with the area's rotation.
+    fn handle_under_cursor(&self, hwnd: HWND) -> Option<(album_designs::ResizeHandle, f64)> {
+        let id = self.selected_area.get()?;
+        let area = self.areas.borrow().iter().find(|a| a.id == id).cloned()?;
+        let (layout, _) = self.canvas_geometry()?;
+        let mut pt = winapi::shared::windef::POINT { x: 0, y: 0 };
+        unsafe {
+            winapi::um::winuser::GetCursorPos(&mut pt);
+            winapi::um::winuser::ScreenToClient(hwnd, &mut pt);
+        }
+        let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (pt.x as f64, pt.y as f64));
+        let g = album_designs::geom(&area);
+        album_designs::handle_at(&g, p, HANDLE_GRAB_PX / layout.scale.max(1e-9)).map(|h| (h, g.rotation_deg))
+    }
+
     /// The canvas's cursor: a cross-hair while adding areas, the move cursor while moving or
     /// rotating (or with Ctrl over an area), the arrow otherwise.
     fn canvas_cursor(&self, hwnd: HWND) -> bool {
@@ -1258,7 +1317,19 @@ impl AlbumView {
             }
             return true;
         }
-        let cursor = if album_designs::is_dragging(tool) {
+        let handle = match tool {
+            Tool::Resizing { handle, current, .. } => Some((handle, current.rotation_deg)),
+            Tool::Idle | Tool::AddArmed => self.handle_under_cursor(hwnd),
+            _ => None,
+        };
+        let cursor = if let Some((handle, rotation)) = handle {
+            Some(match album_designs::handle_cursor(handle, rotation) {
+                album_designs::HandleCursor::NS => winapi::um::winuser::IDC_SIZENS,
+                album_designs::HandleCursor::EW => winapi::um::winuser::IDC_SIZEWE,
+                album_designs::HandleCursor::NWSE => winapi::um::winuser::IDC_SIZENWSE,
+                album_designs::HandleCursor::NESW => winapi::um::winuser::IDC_SIZENESW,
+            })
+        } else if album_designs::is_dragging(tool) {
             Some(IDC_SIZEALL)
         } else if album_designs::is_armed(tool) {
             Some(IDC_CROSS)
@@ -1322,6 +1393,8 @@ impl AlbumView {
         self.popup_letter_combo.set_collection((0..areas.len() as i64).map(album_designs::order_letter).collect());
         self.popup_letter_combo.set_selection(Some(area.letter_order as usize));
         self.popup_layer_input.set_text(&area.layer.to_string());
+        self.popup_width_input.set_text(&album_designs::format_mm(area.width_mm));
+        self.popup_height_input.set_text(&album_designs::format_mm(area.height_mm));
         self.popup_radius_input.set_text(&album_designs::format_mm(area.corner_radius_mm));
         self.popup_border_input.set_text(&album_designs::format_mm(area.border_width_mm));
         if let Some(swatch) = self.popup_color_swatch.handle.hwnd() {
@@ -1380,6 +1453,28 @@ impl AlbumView {
         }
     }
 
+    /// Commits the popup's Width (`width`) or Height box (Enter, or focus leaving it): a size of
+    /// at least `MIN_AREA_MM` is saved with the area's own top-left corner kept where it is
+    /// (`resized_keeping_top_left`), if the area still fits the pages; anything else is put back.
+    fn commit_size(&self, width: bool) {
+        let Some(id) = self.popup_area.get() else { return };
+        if self.filling.get() {
+            return;
+        }
+        let Some(area) = self.areas.borrow().iter().find(|a| a.id == id).cloned() else { return };
+        let Some(here) = self.here() else { return };
+        let (input, old) = if width { (&self.popup_width_input, area.width_mm) } else { (&self.popup_height_input, area.height_mm) };
+        let g = album_designs::geom(&area);
+        let resized = album_designs::parse_area_size(&input.text()).ok().filter(|v| (v - old).abs() > 1e-9).map(|v| {
+            let size = if width { (v, g.size.1) } else { (g.size.0, v) };
+            album_designs::resized_keeping_top_left(&g, size)
+        });
+        match resized {
+            Some(r) if album_designs::fits(&r, album_designs::design_extent(here.kind, here.page_mm)) => self.commit_area(id, r),
+            _ => input.set_text(&album_designs::format_mm(old)),
+        }
+    }
+
     /// Commits the popup's Corner radius box (Enter, or focus leaving it): a radius of 0 mm or
     /// more is saved (capped at half the area's shorter side), anything else is put back.
     fn commit_corner_radius(&self) {
@@ -1421,8 +1516,13 @@ impl AlbumView {
         if self.filling.get() {
             return;
         }
+        let (width, height) = (self.popup_width_input.text(), self.popup_height_input.text());
         let (radius, border) = (self.popup_radius_input.text(), self.popup_border_input.text());
         self.commit_layer();
+        self.popup_width_input.set_text(&width);
+        self.commit_size(true);
+        self.popup_height_input.set_text(&height);
+        self.commit_size(false);
         self.popup_radius_input.set_text(&radius);
         self.commit_corner_radius();
         self.popup_border_input.set_text(&border);
@@ -1484,6 +1584,7 @@ impl AlbumView {
     fn delete_popup_area(&self) {
         let Some(id) = self.popup_area.get() else { return };
         self.hide_popup();
+        self.selected_area.set(None);
         self.change_designs(|db, _| {
             db.delete_area(id)?;
             let rest: Vec<DesignAreaRecord> = self.areas.borrow().iter().filter(|a| a.id != id).cloned().collect();
@@ -2330,6 +2431,14 @@ impl AlbumView {
                     album.commit_layer();
                     return None;
                 }
+                WM_COMMAND if HIWORD(w as u32) == EN_KILLFOCUS && album.popup_width_input.handle.hwnd() == Some(l as HWND) => {
+                    album.commit_size(true);
+                    return None;
+                }
+                WM_COMMAND if HIWORD(w as u32) == EN_KILLFOCUS && album.popup_height_input.handle.hwnd() == Some(l as HWND) => {
+                    album.commit_size(false);
+                    return None;
+                }
                 WM_COMMAND if HIWORD(w as u32) == EN_KILLFOCUS && album.popup_radius_input.handle.hwnd() == Some(l as HWND) => {
                     album.commit_corner_radius();
                     return None;
@@ -2526,10 +2635,7 @@ impl AlbumView {
             (x.round() as i32, y.round() as i32)
         };
         let tool = self.tool.get();
-        let live = match tool {
-            Tool::Moving { id, current, .. } | Tool::Rotating { id, current, .. } => Some((id, current)),
-            _ => None,
-        };
+        let live = album_designs::live_geom(tool);
         let font = unsafe { winapi::um::wingdi::GetStockObject(winapi::um::wingdi::DEFAULT_GUI_FONT as i32) };
         let areas = self.areas.borrow();
         // Every area's geometry as drawn (a moving or turning one where it is now), for
@@ -2597,7 +2703,25 @@ impl AlbumView {
                 with_pen_style(dc, AREA_COLOR, 1, PS_DOT as i32, || line(dc, c, p));
                 with_pen_style(dc, AREA_COLOR, 2, PS_SOLID as i32, || polygon(dc, &[(c.0 - 2, c.1 - 2), (c.0 + 2, c.1 - 2), (c.0 + 2, c.1 + 2), (c.0 - 2, c.1 + 2)]));
             }
+            Tool::Resizing { id, current, .. } => {
+                // The areas whose width or height the resized one now matches, dashed.
+                let shapes: Vec<album_designs::Shape> = album_designs::area_shapes(&areas);
+                for other in album_designs::size_matches(&current, &shapes, id) {
+                    if let Some(g) = geoms.iter().find(|(gid, _)| *gid == other).map(|(_, g)| *g) {
+                        let outline: Vec<(i32, i32)> = g.corners().into_iter().map(to_px).collect();
+                        with_pen_style(dc, SNAP_GUIDE_COLOR, 1, PS_DOT as i32, || polygon(dc, &outline));
+                    }
+                }
+            }
             _ => {}
+        }
+        // The selected area's resize handles (Design mode), where it is drawn now.
+        if self.mode.get() == AlbumMode::Design {
+            if let Some((_, g)) = self.selected_area.get().and_then(|id| geoms.iter().find(|(gid, _)| *gid == id)) {
+                for (_, p) in album_designs::handle_points(g) {
+                    draw_handle(dc, to_px(p));
+                }
+            }
         }
     }
 }
@@ -2663,6 +2787,7 @@ impl AlbumView {
             self.tool.set(Tool::AddArmed);
         }
         self.hide_popup();
+        self.selected_area.set(None);
         self.design_index.set(index);
         self.refresh();
     }
@@ -3224,7 +3349,7 @@ impl AlbumView {
         let (layout, here) = self.canvas_geometry()?;
         let shapes = album_text::text_shapes(&self.text_areas.borrow(), here.first_page);
         let snap_boxes = self.areas.borrow().iter().map(|a| album_designs::geom(a).bounding_box()).collect();
-        let ctx = Context { kind: here.kind, page_mm: here.page_mm, margin_mm: here.album.margin_mm, shapes, snap_boxes };
+        let ctx = Context { kind: here.kind, page_mm: here.page_mm, margin_mm: here.album.margin_mm, shapes, snap_boxes, selected: None, handle_tolerance_mm: 0.0 };
         Some((ctx, layout, here))
     }
 
@@ -3275,7 +3400,7 @@ impl AlbumView {
     /// Carries out what the text areas' state machine asked for; `click` is where the mouse is.
     fn apply_text_effect(&self, effect: Effect, click: (i32, i32)) {
         match effect {
-            Effect::None => return,
+            Effect::None | Effect::Deselect => return,
             Effect::Preview | Effect::Cancel | Effect::Disarm => self.invalidate_canvas(),
             Effect::Create(g) => {
                 // One text area per Add Text Area: typing starts in it straight away.
@@ -3998,6 +4123,21 @@ fn with_pen_style(dc: HDC, color: (u8, u8, u8), width: i32, style: i32, draw: im
         draw();
         SelectObject(dc, old);
         DeleteObject(pen as _);
+    }
+}
+
+/// One resize handle centred on `at`: a `HANDLE_PX` square, white with a dark frame.
+fn draw_handle(dc: HDC, at: (i32, i32)) {
+    use winapi::um::wingdi::{CreateSolidBrush, DeleteObject, RGB};
+    let half = HANDLE_PX / 2;
+    let rect = winapi::shared::windef::RECT { left: at.0 - half, top: at.1 - half, right: at.0 - half + HANDLE_PX, bottom: at.1 - half + HANDLE_PX };
+    unsafe {
+        let fill = CreateSolidBrush(RGB(255, 255, 255));
+        let frame = CreateSolidBrush(RGB(64, 64, 64));
+        winapi::um::winuser::FillRect(dc, &rect, fill);
+        winapi::um::winuser::FrameRect(dc, &rect, frame);
+        DeleteObject(fill as _);
+        DeleteObject(frame as _);
     }
 }
 
