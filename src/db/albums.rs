@@ -112,6 +112,35 @@ pub fn update_album(conn: &Connection, album: &AlbumRecord) -> Result<(), DbErro
     Ok(())
 }
 
+/// The tables holding what sits on an album's pages, each keyed by `album_id` and the
+/// `first_page` of its page/spread.
+const PAGE_TABLES: [&str; 3] = ["album_spread_designs", "album_area_photos", "album_text_areas"];
+
+/// Remove Page: takes pages `removed` (first, last) out of the album, in one transaction —
+/// deletes what sat on them (design selections, photos, text areas), moves everything on later
+/// pages up by the number removed (as `album_layout::shifted_page`), and saves `album`, which is
+/// the album as it is afterwards (`album_layout::with_pages_removed`). The designs themselves
+/// are kept.
+pub fn remove_pages(conn: &Connection, album: &AlbumRecord, removed: (i64, i64)) -> Result<(), DbError> {
+    let (first, last) = removed;
+    let count = last - first + 1;
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    for table in PAGE_TABLES {
+        tx.execute(&format!("DELETE FROM {table} WHERE album_id = ?1 AND first_page BETWEEN ?2 AND ?3"), rusqlite::params![album.id, first, last])
+            .map_err(DbError::Sqlite)?;
+        // Through negative numbers, so no row ever lands on a key another still holds.
+        tx.execute(
+            &format!("UPDATE {table} SET first_page = -(first_page - ?3) WHERE album_id = ?1 AND first_page > ?2"),
+            rusqlite::params![album.id, last, count],
+        )
+        .map_err(DbError::Sqlite)?;
+        tx.execute(&format!("UPDATE {table} SET first_page = -first_page WHERE album_id = ?1 AND first_page < 0"), rusqlite::params![album.id])
+            .map_err(DbError::Sqlite)?;
+    }
+    update_album(&tx, album)?;
+    tx.commit().map_err(DbError::Sqlite)
+}
+
 /// Deletes one album with its designs, their photo areas and its page/spread selections, in
 /// one transaction — backs the Albums tree node's Delete context menu item.
 pub fn delete_album(conn: &Connection, id: i64) -> Result<(), DbError> {
@@ -199,6 +228,78 @@ mod tests {
         update_album(&conn, &album).unwrap();
 
         assert_eq!(get_album(&conn, id).unwrap().unwrap(), album);
+    }
+
+    #[test]
+    fn removing_a_spread_drops_its_content_and_moves_later_pages_up() {
+        use crate::db::{designs, text_areas};
+        let (conn, collection_id) = migrated_conn_with_collection();
+        let id = create_album(&conn, collection_id, "A").unwrap();
+        let album = AlbumRecord { page_count: 7, current_page: 4, ..get_album(&conn, id).unwrap().unwrap() };
+        update_album(&conn, &album).unwrap();
+        let design = designs::create_design(&conn, id, "spread").unwrap();
+        let area = designs::create_area(
+            &conn,
+            &crate::db::models::DesignAreaRecord {
+                id: 0,
+                guid: String::new(),
+                design_id: design,
+                center_x_mm: 50.0,
+                center_y_mm: 60.0,
+                width_mm: 40.0,
+                height_mm: 30.0,
+                rotation_deg: 0.0,
+                layer: 1,
+                letter_order: 0,
+                corner_radius_mm: 0.0,
+                border_width_mm: 0.0,
+                border_color: 0,
+            },
+        )
+        .unwrap();
+        // Something on every spread: 1, 2–3, 4–5 (removed), 6–7.
+        for page in [1, 2, 4, 6] {
+            designs::select_design(&conn, id, page, design).unwrap();
+            designs::place_photo(&conn, id, page, area, &format!("k{page}")).unwrap();
+            let g = crate::album_designs::Geom { center: (50.0, 50.0), size: (40.0, 10.0), rotation_deg: 0.0 };
+            let text = crate::db::models::TextAreaRecord { text: format!("p{page}"), ..crate::album_text::new_text_area(id, page, g, &[]) };
+            text_areas::create_text_area(&conn, &text).unwrap();
+        }
+
+        let after = crate::album_layout::with_pages_removed(&album, (4, 5));
+        remove_pages(&conn, &after, (4, 5)).unwrap();
+
+        let mut pages: Vec<i64> = designs::spread_designs(&conn, id).unwrap().into_iter().map(|(p, _)| p).collect();
+        pages.sort();
+        assert_eq!(pages, vec![1, 2, 4]);
+        let mut photos: Vec<(i64, String)> = designs::area_photos(&conn, id).unwrap().into_iter().map(|p| (p.first_page, p.image_key)).collect();
+        photos.sort();
+        assert_eq!(photos, vec![(1, "k1".to_string()), (2, "k2".to_string()), (4, "k6".to_string())]);
+        let mut texts: Vec<(i64, String)> = text_areas::list_text_areas(&conn, id).unwrap().into_iter().map(|t| (t.first_page, t.text)).collect();
+        texts.sort();
+        assert_eq!(texts, vec![(1, "p1".to_string()), (2, "p2".to_string()), (4, "p6".to_string())]);
+        let saved = get_album(&conn, id).unwrap().unwrap();
+        assert_eq!((saved.page_count, saved.current_page), (5, 4));
+    }
+
+    #[test]
+    fn removing_a_page_moves_neighbouring_keys_up_without_colliding() {
+        use crate::db::designs;
+        let (conn, collection_id) = migrated_conn_with_collection();
+        let id = create_album(&conn, collection_id, "A").unwrap();
+        let album = AlbumRecord { page_count: 5, double_sided: false, current_page: 2, ..get_album(&conn, id).unwrap().unwrap() };
+        update_album(&conn, &album).unwrap();
+        let design = designs::create_design(&conn, id, "page").unwrap();
+        for page in 1..=5 {
+            designs::select_design(&conn, id, page, design).unwrap();
+        }
+
+        remove_pages(&conn, &crate::album_layout::with_pages_removed(&album, (2, 2)), (2, 2)).unwrap();
+
+        let mut pages: Vec<i64> = designs::spread_designs(&conn, id).unwrap().into_iter().map(|(p, _)| p).collect();
+        pages.sort();
+        assert_eq!(pages, vec![1, 2, 3, 4]);
+        assert_eq!(get_album(&conn, id).unwrap().unwrap().page_count, 4);
     }
 
     #[test]

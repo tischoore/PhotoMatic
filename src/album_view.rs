@@ -72,6 +72,8 @@ const TEXT_GUIDE_COLOR: (u8, u8, u8) = (128, 128, 128);
 const WM_END_TEXT_EDIT: u32 = winapi::um::winuser::WM_APP + 0x16;
 /// The text area menu's Export item (clear of `album_text::menu_id`'s ids).
 const EXPORT_MENU_ID: u32 = 0x300;
+/// The text-area menu's Remove Page... (beside Export).
+const REMOVE_PAGE_MENU_ID: u32 = 0x301;
 /// Ruler tick lengths in pixels, by tick kind.
 const CM_TICK_PX: i32 = 10;
 const HALF_CM_TICK_PX: i32 = 7;
@@ -499,6 +501,10 @@ pub struct AlbumView {
     #[nwg_control(parent: area_menu)]
     area_menu_sep: nwg::MenuSeparator,
 
+    #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_REMOVE_PAGE)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::remove_shown_pages])]
+    area_menu_remove_page: nwg::MenuItem,
+
     #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_EXPORT)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::export_album])]
     area_menu_export: nwg::MenuItem,
@@ -506,6 +512,10 @@ pub struct AlbumView {
     /// Album mode: right-clicking the canvas anywhere else.
     #[nwg_control(parent: window, popup: true)]
     canvas_menu: nwg::Menu,
+
+    #[nwg_control(parent: canvas_menu, text: ui_labels::ALBUM_REMOVE_PAGE)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::remove_shown_pages])]
+    canvas_menu_remove_page: nwg::MenuItem,
 
     #[nwg_control(parent: canvas_menu, text: ui_labels::ALBUM_EXPORT)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::export_album])]
@@ -1671,9 +1681,15 @@ impl AlbumView {
     /// The unlock warning: a standard Yes/No message box with a warning icon and No as the
     /// default button (`nwg::modal_message` can't choose the default button).
     fn confirm_unlock(&self) -> bool {
+        self.confirm_warning(UNLOCK_WARNING)
+    }
+
+    /// A standard Yes/No warning box over the album asking `question`, with No as the default
+    /// button; true on Yes.
+    fn confirm_warning(&self, question: &str) -> bool {
         use winapi::um::winuser::{MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO};
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-        let (text, title) = (wide(UNLOCK_WARNING), wide("PhotoMatic"));
+        let (text, title) = (wide(question), wide("PhotoMatic"));
         let owner = self.window.handle.hwnd().unwrap_or(std::ptr::null_mut());
         unsafe { MessageBoxW(owner, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
     }
@@ -2578,6 +2594,9 @@ impl AlbumView {
             return;
         }
         let (sx, sy) = nwg::GlobalCursor::position();
+        let can_remove = self.removable_pages().is_some();
+        self.area_menu_remove_page.set_enabled(can_remove);
+        self.canvas_menu_remove_page.set_enabled(can_remove);
         match self.area_at(x, y) {
             Some((id, here)) if album_designs::photo_for(&self.photos.borrow(), here.first_page, id).is_some() => {
                 self.area_context.set(Some(id));
@@ -2595,6 +2614,40 @@ impl AlbumView {
             nwg::simple_message("PhotoMatic", &format!("Failed to remove the photo: {err}"));
         }
         self.refresh();
+    }
+
+    // ---- Remove Page ----
+
+    /// The pages Remove Page would take out of the album shown (Album mode only).
+    fn removable_pages(&self) -> Option<(i64, i64)> {
+        if self.mode.get() != AlbumMode::Album {
+            return None;
+        }
+        self.album.borrow().as_ref().and_then(album_layout::removable_pages)
+    }
+
+    /// The canvas menus' Remove Page...: after a Yes (No is the default), takes the shown page
+    /// out of the album — the whole spread when double-sided — with its photos and text, moves
+    /// the later pages up, and lowers a fixed page count with it (`album_layout::removable_pages`,
+    /// `with_pages_removed`).
+    fn remove_shown_pages(&self) {
+        self.end_text_edit();
+        let Some(removed) = self.removable_pages() else { return };
+        let Some(album) = self.album.borrow().clone() else { return };
+        if !self.confirm_warning(&album_layout::remove_pages_question(removed)) {
+            return;
+        }
+        self.drop_pick(true);
+        self.selected_text.set(None);
+        let updated = album_layout::with_pages_removed(&album, removed);
+        if let Err(err) = self.open_db().and_then(|db| db.remove_pages(&updated, removed)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to remove the page: {err}"));
+            self.refresh();
+            return;
+        }
+        *self.album.borrow_mut() = Some(updated);
+        self.refresh();
+        self.emit(AlbumEvent::SettingsChanged);
     }
 
     // ---- Export ----
@@ -3360,6 +3413,8 @@ impl AlbumView {
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             item(menu, 0, TextCommand::Delete, ui_labels::TEXT_MENU_DELETE);
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            let can_remove = self.removable_pages().is_some();
+            AppendMenuW(menu, MF_STRING | enabled(can_remove), REMOVE_PAGE_MENU_ID as usize, wide(ui_labels::ALBUM_REMOVE_PAGE).as_ptr());
             AppendMenuW(menu, MF_STRING, EXPORT_MENU_ID as usize, wide(ui_labels::ALBUM_EXPORT).as_ptr());
             let (x, y) = nwg::GlobalCursor::position();
             let owner = self.canvas_frame.handle.hwnd().unwrap_or(std::ptr::null_mut());
@@ -3371,6 +3426,8 @@ impl AlbumView {
         self.refocus_text_edit();
         if command == EXPORT_MENU_ID {
             self.export_album();
+        } else if command == REMOVE_PAGE_MENU_ID {
+            self.remove_shown_pages();
         } else if let Some(command) = album_text::command_for_id(command) {
             self.text_command(command);
         }

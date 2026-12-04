@@ -195,6 +195,8 @@ pub const ALBUM_NEW_PAGE_DESIGN: &str = "One &Page Design";
 pub const ALBUM_NEW_SPREAD_DESIGN: &str = "&Spread Design";
 /// Album mode: right-clicking a filled photo area.
 pub const ALBUM_REMOVE_PHOTO: &str = "&Remove Photo";
+/// Removes the page (or, double-sided, the whole spread) shown; asks first.
+pub const ALBUM_REMOVE_PAGE: &str = "Re&move Page...";
 /// Album mode: every canvas context menu (empty spot, photo area, text area) ends with Export,
 /// as does the Library tree's album menu.
 /// No Windows-standard accelerator exists for Export, so it has a mnemonic only.
@@ -423,8 +425,8 @@ mod tests {
             ][..],
             &[ALBUM_DESIGN_DELETE][..],
             &[ALBUM_NEW_PAGE_DESIGN, ALBUM_NEW_SPREAD_DESIGN][..],
-            &[ALBUM_REMOVE_PHOTO, ALBUM_EXPORT][..],
-            &[ALBUM_EXPORT][..],
+            &[ALBUM_REMOVE_PHOTO, ALBUM_REMOVE_PAGE, ALBUM_EXPORT][..],
+            &[ALBUM_REMOVE_PAGE, ALBUM_EXPORT][..],
             &[
                 TEXT_MENU_FONT,
                 TEXT_MENU_SIZE,
@@ -438,6 +440,7 @@ mod tests {
                 TEXT_MENU_PASTE,
                 TEXT_MENU_SELECT_ALL,
                 TEXT_MENU_DELETE,
+                ALBUM_REMOVE_PAGE,
                 ALBUM_EXPORT,
             ][..],
             &[TEXT_MENU_ALIGN_LEFT, TEXT_MENU_ALIGN_CENTER, TEXT_MENU_ALIGN_RIGHT][..],

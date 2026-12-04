@@ -323,6 +323,64 @@ pub fn locked_change_allowed(before: &AlbumRecord, after: &AlbumRecord) -> bool 
             && before.double_sided == after.double_sided)
 }
 
+// ---- Removing pages ----
+
+/// The pages (first, last) Remove Page takes out of `album` on the page/spread it shows: the
+/// page when single-sided; when double-sided the whole spread (so every later spread keeps its
+/// two pages together), or a lone last page alone. `None` where nothing can be removed: the
+/// front page of a double-sided album (removing it would move every later page to the other
+/// side, breaking up every spread), or the album's only page(s) — an album keeps at least one.
+pub fn removable_pages(album: &AlbumRecord) -> Option<(i64, i64)> {
+    let spread = spread_at(album_spread_index(album), album.page_count, album.double_sided);
+    let (first, last) = match (spread.left, spread.right) {
+        (Some(l), Some(r)) => (l, r),
+        (Some(p), None) => (p, p),
+        (None, Some(p)) if !album.double_sided => (p, p),
+        _ => return None,
+    };
+    (album.page_count.max(1) - (last - first + 1) >= 1).then_some((first, last))
+}
+
+/// Where something stored against page/spread `first_page` ends up once pages `removed`
+/// (first, last) are taken out: gone (`None`) inside them, moved up by their number after them,
+/// unchanged before them. The rule `db::albums::remove_pages` carries out in SQL.
+#[cfg(test)]
+pub fn shifted_page(first_page: i64, removed: (i64, i64)) -> Option<i64> {
+    let (first, last) = removed;
+    if first_page < first {
+        Some(first_page)
+    } else if first_page <= last {
+        None
+    } else {
+        Some(first_page - (last - first + 1))
+    }
+}
+
+/// `album` without pages `removed` (first, last): fewer pages — and a fixed page count lowered
+/// with them — showing the page/spread that now sits where the removed one was (or the new last
+/// one). The settings lock is left as it is.
+pub fn with_pages_removed(album: &AlbumRecord, removed: (i64, i64)) -> AlbumRecord {
+    let count = removed.1 - removed.0 + 1;
+    let page_count = (album.page_count - count).max(1);
+    let page_limit = album.page_limit.map(|_| page_count);
+    let shrunk = AlbumRecord { page_count, page_limit, ..album.clone() };
+    let index = spread_index_for_page(removed.0.min(page_count), page_count, album.double_sided);
+    with_spread(&shrunk, index)
+}
+
+/// Remove Page's confirmation question.
+pub fn remove_pages_question(removed: (i64, i64)) -> String {
+    let (what, its) = if removed.0 == removed.1 {
+        (format!("page {}", removed.0), "Its")
+    } else {
+        (format!("pages {}\u{2013}{} (the whole spread)", removed.0, removed.1), "Their")
+    };
+    format!(
+        "Remove {what} from the album?\n\n{its} photos and text are removed too, and the later pages move up. \
+         This can't be undone."
+    )
+}
+
 /// Shows spread `index` (clamped to the album's spreads).
 pub fn with_spread(album: &AlbumRecord, index: i64) -> AlbumRecord {
     let spread = spread_at(index, album.page_count, album.double_sided);
@@ -804,6 +862,63 @@ mod tests {
             current_page: 1,
             settings_locked: false,
         }
+    }
+
+    fn showing(page_count: i64, double_sided: bool, current_page: i64) -> AlbumRecord {
+        AlbumRecord { page_count, double_sided, current_page, ..album() }
+    }
+
+    #[test]
+    fn remove_page_takes_the_shown_page_or_the_whole_spread() {
+        // Single-sided: the page shown.
+        assert_eq!(removable_pages(&showing(5, false, 3)), Some((3, 3)));
+        assert_eq!(removable_pages(&showing(5, false, 1)), Some((1, 1)));
+        // Double-sided: both pages of a spread, a lone last page alone.
+        assert_eq!(removable_pages(&showing(5, true, 2)), Some((2, 3)));
+        assert_eq!(removable_pages(&showing(4, true, 4)), Some((4, 4)));
+    }
+
+    #[test]
+    fn the_front_page_and_the_last_remaining_pages_cannot_be_removed() {
+        assert_eq!(removable_pages(&showing(5, true, 1)), None, "double-sided front page");
+        assert_eq!(removable_pages(&showing(1, false, 1)), None, "the only page");
+        assert_eq!(removable_pages(&showing(1, true, 1)), None);
+    }
+
+    #[test]
+    fn stored_pages_are_dropped_or_moved_up_past_the_removed_ones() {
+        assert_eq!(shifted_page(1, (2, 3)), Some(1));
+        assert_eq!(shifted_page(2, (2, 3)), None);
+        assert_eq!(shifted_page(3, (2, 3)), None);
+        assert_eq!(shifted_page(4, (2, 3)), Some(2));
+        assert_eq!(shifted_page(7, (4, 4)), Some(6));
+    }
+
+    #[test]
+    fn removing_pages_shrinks_the_album_and_shows_what_moved_into_place() {
+        // A middle spread: the next spread moves into its place and is shown.
+        let after = with_pages_removed(&showing(7, true, 4), (4, 5));
+        assert_eq!((after.page_count, after.current_page, after.page_limit), (5, 4, None));
+        // The last spread: the new last spread is shown.
+        let after = with_pages_removed(&showing(5, true, 4), (4, 5));
+        assert_eq!((after.page_count, after.current_page), (3, 2));
+        // Single-sided last page.
+        let after = with_pages_removed(&showing(3, false, 3), (3, 3));
+        assert_eq!((after.page_count, after.current_page), (2, 2));
+    }
+
+    #[test]
+    fn removing_pages_lowers_a_fixed_page_count_even_while_locked() {
+        let fixed = AlbumRecord { page_limit: Some(6), settings_locked: true, ..showing(6, false, 2) };
+        let after = with_pages_removed(&fixed, (2, 2));
+        assert_eq!((after.page_count, after.page_limit), (5, Some(5)));
+        assert!(after.settings_locked);
+    }
+
+    #[test]
+    fn the_remove_question_names_the_pages() {
+        assert!(remove_pages_question((4, 4)).starts_with("Remove page 4 from the album?\n\nIts photos"));
+        assert!(remove_pages_question((2, 3)).starts_with("Remove pages 2\u{2013}3 (the whole spread) from the album?\n\nTheir photos"));
     }
 
     #[test]

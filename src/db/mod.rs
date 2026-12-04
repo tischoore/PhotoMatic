@@ -307,6 +307,11 @@ impl ProjectDb {
         albums::update_album(&self.conn, album)
     }
 
+    /// Remove Page: see `albums::remove_pages`.
+    pub fn remove_pages(&self, album: &models::AlbumRecord, removed: (i64, i64)) -> Result<(), DbError> {
+        albums::remove_pages(&self.conn, album, removed)
+    }
+
     /// Deletes one album — backs the Albums tree node's Delete context menu item.
     pub fn delete_album(&self, id: i64) -> Result<(), DbError> {
         albums::delete_album(&self.conn, id)
