@@ -151,13 +151,17 @@ pub struct CollectionRecord {
 
 /// A row in the `album_designs` table: one page or spread layout of an album, which any number
 /// of the album's pages/spreads may select. `kind` is `"page"` (one page) or `"spread"` (two
-/// facing pages), as `crate::album_designs::DesignKind` parses it.
-#[derive(Debug, Clone, PartialEq)]
+/// facing pages), as `crate::album_designs::DesignKind` parses it. `name` is what the Designs
+/// strip shows (renamable); `is_default` marks the album's Default Page / Default Spread, which
+/// new pages use and which can't be deleted.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct DesignRecord {
     pub id: i64,
     pub guid: String,
     pub album_id: i64,
     pub kind: String,
+    pub name: String,
+    pub is_default: bool,
 }
 
 /// A row in the `album_design_areas` table: one photo area of a design, a rectangle in mm

@@ -29,7 +29,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0021_add_area_border.sql")),
             M::up(include_str!("migrations/0022_add_album_text_areas.sql")),
             M::up(include_str!("migrations/0023_add_album_settings_locked.sql")),
-            // M::up(include_str!("migrations/0024_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0024_add_album_design_name_default.sql")),
+            // M::up(include_str!("migrations/0025_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -395,5 +396,64 @@ mod tests {
 
         let locked: bool = conn.query_row("SELECT settings_locked FROM album_settings", [], |r| r.get(0)).unwrap();
         assert!(!locked);
+    }
+
+    #[test]
+    fn upgrading_a_pre_default_design_database_names_the_designs_and_adds_defaults() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations_through_0013().to_latest(&mut conn).unwrap();
+        for sql in [
+            include_str!("migrations/0014_add_image_corrected_date_taken.sql"),
+            include_str!("migrations/0015_add_image_color_blend.sql"),
+            include_str!("migrations/0016_add_album_settings.sql"),
+            include_str!("migrations/0017_add_album_designs.sql"),
+            include_str!("migrations/0018_add_album_area_photos.sql"),
+            include_str!("migrations/0019_add_area_photo_crop.sql"),
+            include_str!("migrations/0020_add_area_corner_radius.sql"),
+            include_str!("migrations/0021_add_area_border.sql"),
+            include_str!("migrations/0022_add_album_text_areas.sql"),
+            include_str!("migrations/0023_add_album_settings_locked.sql"),
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 23).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        // Two albums of 3 single-sided pages; album 1 has two designs (page 1 uses the first),
+        // album 2 one.
+        for (id, guid) in [(1, "a"), (2, "b")] {
+            conn.execute(
+                "INSERT INTO album_settings (id, guid, collection_id, name, created_at, page_count, double_sided) VALUES (?1, ?2, 1, 'A', '2026-01-01', 3, 0)",
+                rusqlite::params![id, guid],
+            )
+            .unwrap();
+        }
+        for (id, album) in [(10, 1), (11, 2), (12, 1)] {
+            conn.execute(
+                "INSERT INTO album_designs (id, guid, album_id, kind, created_at) VALUES (?1, ?2, ?3, 'page', '2026-01-01')",
+                rusqlite::params![id, format!("d{id}"), album],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO album_spread_designs (album_id, first_page, design_id) VALUES (1, 1, 10)", []).unwrap();
+
+        apply(&mut conn).unwrap();
+        let names: Vec<(i64, String, bool)> = conn
+            .prepare("SELECT id, name, is_default FROM album_designs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(names, [(10, "Design 1".to_string(), false), (11, "Design 1".to_string(), false), (12, "Design 2".to_string(), false)]);
+
+        // What `ProjectDb::open` then does for every album: the defaults, and blank pages filled.
+        for album in crate::db::albums::list_albums(&conn).unwrap() {
+            crate::db::designs::ensure_defaults(&conn, &album).unwrap();
+        }
+        let designs = crate::db::designs::list_designs(&conn, 1).unwrap();
+        assert_eq!(designs[0].name, "Default Page");
+        assert!(designs[0].is_default);
+        let default = designs[0].id;
+        assert_eq!(crate::db::designs::spread_designs(&conn, 1).unwrap(), [(1, 10), (2, default), (3, default)]);
     }
 }

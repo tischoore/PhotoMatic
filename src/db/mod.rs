@@ -26,10 +26,15 @@ pub struct ProjectDb {
     conn: Connection,
 }
 
+/// The schema version that added default designs (migration 0024).
+const DEFAULT_DESIGNS_SCHEMA: i64 = 24;
+
 #[derive(Debug)]
 pub enum DbError {
     Sqlite(rusqlite::Error),
     Migration(rusqlite_migration::Error),
+    /// A change the data rules don't allow (e.g. deleting a default design).
+    Refused(&'static str),
 }
 
 impl fmt::Display for DbError {
@@ -37,6 +42,7 @@ impl fmt::Display for DbError {
         match self {
             DbError::Sqlite(err) => write!(f, "{err}"),
             DbError::Migration(err) => write!(f, "{err}"),
+            DbError::Refused(reason) => write!(f, "{reason}"),
         }
     }
 }
@@ -59,7 +65,16 @@ impl ProjectDb {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let mut conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         migrations::apply(&mut conn)?;
+        // Albums from before default designs (schema 24) get theirs, and their pages/spreads
+        // without a design get the default, once, on the upgrade. Albums made since get them
+        // when created and keep them up to date (`designs::ensure_defaults`).
+        if version < DEFAULT_DESIGNS_SCHEMA {
+            for album in albums::list_albums(&conn)? {
+                designs::ensure_defaults(&conn, &album)?;
+            }
+        }
         Ok(ProjectDb { conn })
     }
 
@@ -283,8 +298,13 @@ impl ProjectDb {
 
     /// Creates an album for `collection_id` with default settings and a new GUID — backs the
     /// collection context menu's Create Album. Returns its new id.
+    /// The album starts with its default designs, page 1 using Default Page.
     pub fn create_album(&self, collection_id: i64, name: &str) -> Result<i64, DbError> {
-        albums::create_album(&self.conn, collection_id, name)
+        let id = albums::create_album(&self.conn, collection_id, name)?;
+        if let Some(album) = albums::get_album(&self.conn, id)? {
+            designs::ensure_defaults(&self.conn, &album)?;
+        }
+        Ok(id)
     }
 
     /// A single album by id.
@@ -317,7 +337,8 @@ impl ProjectDb {
         albums::delete_album(&self.conn, id)
     }
 
-    /// Creates an empty design of `kind` (`"page"`/`"spread"`) in an album. Returns its id.
+    /// Creates an empty design of `kind` (`"page"`/`"spread"`) in an album, named the next
+    /// "Design N". Returns its id.
     pub fn create_design(&self, album_id: i64, kind: &str) -> Result<i64, DbError> {
         designs::create_design(&self.conn, album_id, kind)
     }
@@ -327,9 +348,21 @@ impl ProjectDb {
         designs::list_designs(&self.conn, album_id)
     }
 
-    /// Deletes a design with its areas and selections — the strip's Delete Design.
+    /// Deletes a design with its areas and selections — the strip's Delete Design. A default
+    /// design is refused.
     pub fn delete_design(&self, design_id: i64) -> Result<(), DbError> {
         designs::delete_design(&self.conn, design_id)
+    }
+
+    /// Renames a design — the strip's Rename.
+    pub fn rename_design(&self, design_id: i64, name: &str) -> Result<(), DbError> {
+        designs::rename_design(&self.conn, design_id, name)
+    }
+
+    /// Creates `album`'s missing default designs and gives every page/spread without a fitting
+    /// design its default — see `designs::ensure_defaults`.
+    pub fn ensure_default_designs(&self, album: &models::AlbumRecord) -> Result<(), DbError> {
+        designs::ensure_defaults(&self.conn, album)
     }
 
     /// Every photo area of a design.
@@ -585,7 +618,21 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 23);
+        assert_eq!(db.schema_version().unwrap(), 24);
+    }
+
+    #[test]
+    fn a_new_album_starts_with_its_default_designs() {
+        let path = temp_db_path("new_album_defaults");
+        let db = ProjectDb::open(&path).unwrap();
+        let collection = db.create_collection("Trip", "", "t").unwrap();
+        let album = db.create_album(collection, "Trip Album").unwrap();
+        let designs = db.list_designs(album).unwrap();
+        // New albums are double-sided: Default Page and Default Spread, page 1 using the first.
+        assert_eq!(designs.iter().map(|d| (d.name.as_str(), d.is_default)).collect::<Vec<_>>(), [("Default Page", true), ("Default Spread", true)]);
+        assert_eq!(db.spread_designs(album).unwrap(), [(1, designs[0].id)]);
+        drop(db);
+        std::fs::remove_file(&path).ok();
 
         std::fs::remove_file(&path).ok();
     }

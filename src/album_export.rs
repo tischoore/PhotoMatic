@@ -686,7 +686,7 @@ mod tests {
     }
 
     fn design(id: i64, kind: DesignKind) -> DesignRecord {
-        DesignRecord { id, guid: String::new(), album_id: 1, kind: kind.key().to_string() }
+        DesignRecord { id, album_id: 1, kind: kind.key().to_string(), ..Default::default() }
     }
 
     fn area(id: i64, design_id: i64, center: Point, size: (f64, f64), layer: i64) -> DesignAreaRecord {
@@ -975,7 +975,8 @@ mod tests {
 
         let snapshot = load_snapshot(&db, &album, Path::new("C:\\photos")).unwrap();
         assert_eq!(snapshot.album, album);
-        assert_eq!(snapshot.designs.iter().map(|d| d.id).collect::<Vec<_>>(), [design]);
+        // The album's two default designs (Default Page, Default Spread) come first.
+        assert_eq!(snapshot.designs.iter().map(|d| (d.id == design, d.is_default)).collect::<Vec<_>>(), [(false, true), (false, true), (true, false)]);
         assert_eq!(snapshot.selections, [(1, design)]);
         assert_eq!(snapshot.areas.iter().map(|a| a.id).collect::<Vec<_>>(), [area_id]);
         assert_eq!(snapshot.photos.iter().map(|p| p.image_key.clone()).collect::<Vec<_>>(), [image.key.clone()]);

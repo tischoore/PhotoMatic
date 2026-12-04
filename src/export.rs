@@ -787,7 +787,7 @@ mod tests {
         };
         AlbumSnapshot {
             album,
-            designs: vec![DesignRecord { id: 5, guid: String::new(), album_id: 1, kind: "page".to_string() }],
+            designs: vec![DesignRecord { id: 5, album_id: 1, kind: "page".to_string(), ..Default::default() }],
             selections: vec![(1, 5), (2, 5)],
             areas: vec![area],
             photos: vec![placement(1, "k1"), placement(2, "k2")],

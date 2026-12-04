@@ -17,6 +17,8 @@ pub enum AlbumAction {
     Cancel,
     /// Delete: deletes the photo area whose popup is open (the popup's Delete button's key).
     DeleteArea,
+    /// F2 (the Windows-standard rename key): renames the design shown, in Design mode.
+    RenameDesign,
 }
 
 /// Maps a virtual-key code and Ctrl state to the Album action it stands for. Page Up/Page Down
@@ -31,6 +33,7 @@ pub fn resolve(key: u32, ctrl: bool) -> Option<AlbumAction> {
         nwg::keys::NEXT if !ctrl => Some(AlbumAction::NextPages),
         nwg::keys::ESCAPE if !ctrl => Some(AlbumAction::Cancel),
         nwg::keys::DELETE if !ctrl => Some(AlbumAction::DeleteArea),
+        nwg::keys::F2 if !ctrl => Some(AlbumAction::RenameDesign),
         _ => None,
     }
 }
@@ -66,6 +69,12 @@ pub fn bypasses_dialog_navigation(message: u32, virtual_key: usize, in_album: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f2_renames_the_design() {
+        assert_eq!(resolve(nwg::keys::F2, false), Some(AlbumAction::RenameDesign));
+        assert_eq!(resolve(nwg::keys::F2, true), None);
+    }
 
     #[test]
     fn ctrl_w_closes() {

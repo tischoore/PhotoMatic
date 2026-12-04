@@ -186,6 +186,9 @@ pub const ALBUM_VIEW_ADD_TEXT_AREA: &str = "Add &Text Area";
 pub const ALBUM_VIEW_DESIGN_MODE: &str = "De&sign Mode";
 
 // ---- Album window: the Designs strip's context menu, and the photo-area popup ----
+/// The Designs strip's context menu (Design mode). F2 is the Windows-standard rename key,
+/// wired in `album_shortcuts::resolve`.
+pub const ALBUM_DESIGN_RENAME: &str = "&Rename	F2";
 pub const ALBUM_DESIGN_DELETE: &str = "&Delete Design";
 pub const ALBUM_POPUP_DELETE: &str = "&Delete";
 /// The photo-area popup's border colour button: opens the standard Windows colour dialog.
@@ -428,7 +431,7 @@ mod tests {
                 ALBUM_POP_OUT,
                 ALBUM_CLOSE,
             ][..],
-            &[ALBUM_DESIGN_DELETE][..],
+            &[ALBUM_DESIGN_RENAME, ALBUM_DESIGN_DELETE][..],
             &[ALBUM_NEW_PAGE_DESIGN, ALBUM_NEW_SPREAD_DESIGN][..],
             &[ALBUM_REMOVE_PHOTO, ALBUM_REMOVE_PAGE, ALBUM_EXPORT][..],
             &[ALBUM_REMOVE_PAGE, ALBUM_EXPORT][..],

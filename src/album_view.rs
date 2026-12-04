@@ -457,7 +457,10 @@ pub struct AlbumView {
     designs_caption: nwg::Label,
 
     /// The album's designs that fit the shown page/spread, as thumbnails, plus New Design; the
-    /// design the page/spread uses is the selected item. A click (or Enter) applies an item.
+    /// design the page/spread uses is the selected item. A click (or Enter) applies an item. In
+    /// Design mode a design's name can be edited in place (`LVS_EDITLABELS`, set in `create`):
+    /// F2, the context menu's Rename, a double-click on the name, or a click on the selected
+    /// design's name.
     #[nwg_control(
         parent: properties_frame,
         list_style: nwg::ListViewStyle::Icon,
@@ -466,12 +469,17 @@ pub struct AlbumView {
     #[nwg_events(
         OnListViewClick: [AlbumView::designs_clicked(SELF, EVT_DATA)],
         OnListViewItemActivated: [AlbumView::designs_activated],
+        OnListViewDoubleClick: [AlbumView::designs_double_clicked(SELF, EVT_DATA)],
         OnListViewRightClick: [AlbumView::designs_right_clicked(SELF, EVT_DATA)]
     )]
     designs_list: nwg::ListView,
 
     #[nwg_control(parent: window, popup: true)]
     design_menu: nwg::Menu,
+
+    #[nwg_control(parent: design_menu, text: ui_labels::ALBUM_DESIGN_RENAME)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::rename_context_design])]
+    design_menu_rename: nwg::MenuItem,
 
     #[nwg_control(parent: design_menu, text: ui_labels::ALBUM_DESIGN_DELETE)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::delete_context_design])]
@@ -619,12 +627,16 @@ impl AlbumView {
         album.bind_drag_handler();
         album.bind_cancel_command();
         album.bind_popup_handler();
+        album.bind_strip_label_edit();
         album.designs_list.set_icon_spacing((THUMB_W + 20) as u16, (THUMB_H + 30) as u16);
         // The Explorer look: a selection frame around the thumbnail instead of a tinted image.
         if let Some(hwnd) = album.designs_list.handle.hwnd() {
             let theme: Vec<u16> = "Explorer\0".encode_utf16().collect();
             unsafe {
                 winapi::um::uxtheme::SetWindowTheme(hwnd, theme.as_ptr(), std::ptr::null());
+                use winapi::um::winuser::{GetWindowLongW, SetWindowLongW, GWL_STYLE};
+                let style = GetWindowLongW(hwnd, GWL_STYLE);
+                SetWindowLongW(hwnd, GWL_STYLE, style | winapi::um::commctrl::LVS_EDITLABELS as i32);
             }
         }
     }
@@ -814,8 +826,9 @@ impl AlbumView {
     }
 
     /// Keeps the album's designs in step with a settings change from `before` to `after`: a new
-    /// page size scales every photo area with its page, and a Pages or Double-sided change drops
-    /// the selections that no longer fit a page/spread (the designs themselves are kept).
+    /// page size scales every photo area with its page, a Pages or Double-sided change drops
+    /// the selections that no longer fit a page/spread (the designs themselves are kept), and
+    /// every page/spread left without a design gets its default.
     fn adapt_designs(&self, before: &AlbumRecord, after: &AlbumRecord) -> Result<(), db::DbError> {
         let (old_mm, new_mm) = (album_layout::album_page_mm(before), album_layout::album_page_mm(after));
         let db = self.open_db()?;
@@ -846,16 +859,9 @@ impl AlbumView {
                 db.clear_selections(after.id, &stale)?;
             }
         }
-        if after.page_count > before.page_count {
-            // New pages/spreads take the design of the nearest earlier one of their kind.
-            let (selections, designs) = (db.spread_designs(after.id)?, db.list_designs(after.id)?);
-            for (page, kind) in album_designs::spreads_needing_design(before.page_count, after.page_count, after.double_sided, &selections, &designs) {
-                if let Some(id) = album_designs::inherited_design(page, kind, &selections, &designs) {
-                    db.select_design(after.id, page, id)?;
-                }
-            }
-        }
-        Ok(())
+        // New pages/spreads, and those whose selection just went stale, use the default design
+        // of their kind (a Double-sided switch creates Default Spread first).
+        db.ensure_default_designs(after)
     }
 
     // ---- Designs and photo areas ----
@@ -1544,6 +1550,7 @@ impl AlbumView {
         let current = self.here().and_then(|h| h.design).map(|d| d.id);
         if self.mode.get() == AlbumMode::Design {
             match item {
+                Some(Some(id)) if Some(id) == current => {}
                 Some(Some(id)) => {
                     let index = self.designs.borrow().iter().position(|d| d.id == id).unwrap_or(0);
                     self.show_design(index);
@@ -1576,25 +1583,160 @@ impl AlbumView {
         let item = self.strip_items.borrow().get(row).copied().flatten();
         if let Some(id) = item {
             self.strip_context.set(Some(id));
+            let is_default = self.designs.borrow().iter().any(|d| d.id == id && d.is_default);
+            self.design_menu_delete.set_enabled(!is_default);
             let (x, y) = nwg::GlobalCursor::position();
             self.design_menu.popup(x, y);
         }
     }
 
+    /// The strip's Rename: edits the design's name in place.
+    fn rename_context_design(&self) {
+        if let Some(id) = self.strip_context.take() {
+            self.start_rename(id);
+        }
+    }
+
+    /// A double-click on a design's name (not its thumbnail) renames it.
+    fn designs_double_clicked(&self, data: &nwg::EventData) {
+        if self.mode.get() != AlbumMode::Design {
+            return;
+        }
+        let (row, _) = data.on_list_view_item_index();
+        let Some(id) = self.strip_items.borrow().get(row).copied().flatten() else { return };
+        if self.strip_label_under_cursor() == Some(row) {
+            self.start_rename(id);
+        }
+    }
+
+    /// The strip row whose name (label) is under the mouse pointer, if any.
+    fn strip_label_under_cursor(&self) -> Option<usize> {
+        use winapi::um::commctrl::{LVHITTESTINFO, LVHT_ONITEMLABEL, LVM_HITTEST};
+        let hwnd = self.designs_list.handle.hwnd()?;
+        let mut info: LVHITTESTINFO = unsafe { std::mem::zeroed() };
+        unsafe {
+            winapi::um::winuser::GetCursorPos(&mut info.pt);
+            winapi::um::winuser::ScreenToClient(hwnd, &mut info.pt);
+            let row = winapi::um::winuser::SendMessageW(hwnd, LVM_HITTEST, 0, &mut info as *mut _ as isize);
+            (row >= 0 && info.flags & LVHT_ONITEMLABEL != 0).then_some(row as usize)
+        }
+    }
+
+    /// F2: renames the design shown (Design mode; not while a text area is being edited).
+    fn rename_shown_design(&self) {
+        if self.mode.get() != AlbumMode::Design || self.editing_text.get().is_some() {
+            return;
+        }
+        if let Some(design) = self.here().and_then(|h| h.design) {
+            self.start_rename(design.id);
+        }
+    }
+
+    /// Starts editing design `id`'s name in the strip (Design mode only): selects it, gives the
+    /// strip focus and opens the in-place edit box. Enter saves, Esc cancels.
+    fn start_rename(&self, id: i64) {
+        if self.mode.get() != AlbumMode::Design {
+            return;
+        }
+        let Some(row) = self.strip_items.borrow().iter().position(|i| *i == Some(id)) else { return };
+        let Some(hwnd) = self.designs_list.handle.hwnd() else { return };
+        self.designs_list.select_item(row, true);
+        unsafe {
+            winapi::um::winuser::SetFocus(hwnd);
+            winapi::um::winuser::SendMessageW(hwnd, winapi::um::commctrl::LVM_EDITLABELW, row, 0);
+        }
+    }
+
+    /// Whether strip row `row` may have its name edited: a design (not New Design), in Design
+    /// mode.
+    fn strip_row_renamable(&self, row: usize) -> bool {
+        self.mode.get() == AlbumMode::Design && self.strip_items.borrow().get(row).copied().flatten().is_some()
+    }
+
+    /// Saves the name typed for strip row `row` (`None`: the edit was cancelled). An empty name
+    /// keeps the old one. Returns the name the row now shows.
+    fn finish_rename(&self, row: usize, typed: Option<String>) -> Option<String> {
+        let id = self.strip_items.borrow().get(row).copied().flatten()?;
+        let name = album_designs::parse_design_name(&typed?)?;
+        if let Err(err) = self.open_db().and_then(|db| db.rename_design(id, &name)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to rename the design: {err}"));
+            return None;
+        }
+        // Not `rebuild_strip`: the list is still inside its end-of-edit notification.
+        self.reload_designs();
+        self.refresh_toolbar();
+        Some(name)
+    }
+
+    /// The strip's in-place name editing, handled where the list's notifications arrive (the
+    /// Properties pane): `LVN_BEGINLABELEDITW` allows it only on a design in Design mode and makes
+    /// the edit box keep Enter and Esc (the Album window runs `IsDialogMessageW`, which would
+    /// otherwise turn them into OK/Cancel); `LVN_ENDLABELEDITW` saves the name.
+    fn bind_strip_label_edit(&self) {
+        use winapi::um::commctrl::{LVM_GETEDITCONTROL, LVN_BEGINLABELEDITW, LVN_ENDLABELEDITW, NMLVDISPINFOW};
+        use winapi::um::winuser::{DLGC_WANTALLKEYS, WM_GETDLGCODE, WM_NOTIFY};
+        const STRIP_EDIT_HANDLER_ID: usize = 0x5054_0016;
+        const LABEL_EDIT_HANDLER_ID: usize = 0x5054_0017;
+        let weak = self.self_weak.borrow().clone();
+        let list = self.designs_list.handle.hwnd().map_or(0, |h| h as usize);
+        let _ = nwg::bind_raw_event_handler(&self.properties_frame.handle, STRIP_EDIT_HANDLER_ID, move |_hwnd, msg, _w, l| {
+            if msg != WM_NOTIFY || l == 0 {
+                return None;
+            }
+            let info = unsafe { &*(l as *const NMLVDISPINFOW) };
+            if info.hdr.hwndFrom as usize != list {
+                return None;
+            }
+            let album = weak.upgrade()?;
+            let row = info.item.iItem.max(0) as usize;
+            match info.hdr.code {
+                LVN_BEGINLABELEDITW => {
+                    if !album.strip_row_renamable(row) {
+                        return Some(1);
+                    }
+                    let edit = unsafe { winapi::um::winuser::SendMessageW(list as _, LVM_GETEDITCONTROL, 0, 0) };
+                    if edit != 0 {
+                        let _ = nwg::bind_raw_event_handler(&nwg::ControlHandle::Hwnd(edit as _), LABEL_EDIT_HANDLER_ID, |_h, msg, _w, _l| {
+                            (msg == WM_GETDLGCODE).then_some(DLGC_WANTALLKEYS as isize)
+                        });
+                    }
+                    Some(0)
+                }
+                LVN_ENDLABELEDITW => {
+                    let typed = (!info.item.pszText.is_null()).then(|| unsafe { wide_to_string(info.item.pszText) });
+                    if let Some(name) = album.finish_rename(row, typed) {
+                        album.designs_list.update_item(row, nwg::InsertListViewItem { index: Some(row as i32), column_index: 0, text: Some(name), image: None });
+                    }
+                    // The row's text is set above (trimmed), so the list keeps its own.
+                    Some(0)
+                }
+                _ => None,
+            }
+        });
+    }
+
     /// The strip's Delete Design: after confirming (naming how many pages/spreads use it),
-    /// deletes the design with its areas; those pages/spreads are left without a design.
+    /// deletes the design with its areas; those pages/spreads switch to the default design of
+    /// their kind. A default design can't be deleted (its menu item is greyed out).
     fn delete_context_design(&self) {
         let Some(id) = self.strip_context.take() else { return };
-        let label = design_label(&self.designs.borrow(), id);
+        let Some(design) = self.designs.borrow().iter().find(|d| d.id == id).cloned() else { return };
+        if design.is_default {
+            return;
+        }
+        let kind = DesignKind::from_key(&design.kind);
         let uses = album_designs::usage_count(id, &self.selections.borrow());
         let params = nwg::MessageParams {
             title: "Delete Design",
-            content: &delete_design_prompt(&label, uses),
+            content: &delete_design_prompt(&design.name, uses, album_designs::default_name(kind)),
             buttons: nwg::MessageButtons::YesNo,
             icons: nwg::MessageIcons::Warning,
         };
         if nwg::modal_message(&self.window, &params) == nwg::MessageChoice::Yes {
-            self.change_designs(|db, _| db.delete_design(id));
+            self.change_designs(|db, here| {
+                db.delete_design(id)?;
+                db.ensure_default_designs(&here.album)
+            });
         }
     }
 
@@ -2029,6 +2171,7 @@ impl AlbumView {
                             Some(AlbumAction::NextPages) => album.next_pages(),
                             Some(AlbumAction::Cancel) => album.cancel(),
                             Some(AlbumAction::DeleteArea) => album.delete_popup_area(),
+                            Some(AlbumAction::RenameDesign) => album.rename_shown_design(),
                             None if ctrl => album.emit(AlbumEvent::UnhandledKey(w as u32)),
                             None => return None,
                         }
@@ -2106,6 +2249,9 @@ impl AlbumView {
             // In a text box Delete edits the text; elsewhere it deletes the open popup's area.
             Some(AlbumAction::DeleteArea) if text_box.is_none() => self.delete_popup_area(),
             Some(AlbumAction::DeleteArea) => {}
+            // F2 renames the design shown (Design mode), as in Explorer.
+            Some(AlbumAction::RenameDesign) if text_box.is_none() => self.rename_shown_design(),
+            Some(AlbumAction::RenameDesign) => {}
             None if ctrl => self.emit(AlbumEvent::UnhandledKey(key)),
             None => {}
         }
@@ -3652,11 +3798,21 @@ struct Here {
     design: Option<DesignRecord>,
 }
 
-/// A design's name in the strip and the status line: "Design N", numbered in the order the
-/// album's designs were made (page and spread designs together), so the number never changes.
+/// A design's name in the strip and the status line (its stored, renamable name).
 pub fn design_label(designs: &[DesignRecord], id: i64) -> String {
-    let number = designs.iter().position(|d| d.id == id).map_or(0, |i| i + 1);
-    format!("Design {number}")
+    designs.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default()
+}
+
+/// Reads a NUL-terminated UTF-16 string.
+///
+/// # Safety
+/// `text` must point to a NUL-terminated UTF-16 string.
+unsafe fn wide_to_string(text: *const u16) -> String {
+    let mut len = 0;
+    while *text.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
 }
 
 /// The status line's description of the design in use.
@@ -3666,12 +3822,13 @@ pub fn design_status_text(label: &str, areas: usize, uses: usize) -> String {
     format!("{label}: {areas}, used by {uses}")
 }
 
-/// Delete Design's confirmation: a design shared by several pages/spreads is gone from all.
-pub fn delete_design_prompt(label: &str, uses: usize) -> String {
+/// Delete Design's confirmation: a design shared by several pages/spreads is gone from all,
+/// and they switch to `default_label`, the default design of its kind.
+pub fn delete_design_prompt(label: &str, uses: usize, default_label: &str) -> String {
     match uses {
         0 => format!("Delete {label} and its photo areas? No page or spread uses it."),
-        1 => format!("Delete {label} and its photo areas? The page/spread that uses it will be left without a design."),
-        n => format!("Delete {label} and its photo areas? The {n} pages/spreads that use it will be left without a design."),
+        1 => format!("Delete {label} and its photo areas? The page/spread that uses it will use {default_label} instead."),
+        n => format!("Delete {label} and its photo areas? The {n} pages/spreads that use it will use {default_label} instead."),
     }
 }
 
@@ -3872,15 +4029,16 @@ mod tests {
         assert!(UNLOCK_WARNING.ends_with('?'));
     }
 
-    fn design(id: i64, kind: &str) -> DesignRecord {
-        DesignRecord { id, guid: String::new(), album_id: 1, kind: kind.into() }
+    fn design(id: i64, kind: &str, name: &str) -> DesignRecord {
+        DesignRecord { id, album_id: 1, kind: kind.into(), name: name.into(), ..Default::default() }
     }
 
     #[test]
-    fn designs_are_numbered_in_the_order_they_were_made() {
-        let designs = vec![design(4, "spread"), design(9, "page"), design(12, "spread")];
-        assert_eq!(design_label(&designs, 4), "Design 1");
+    fn a_design_is_labelled_with_its_name() {
+        let designs = vec![design(4, "spread", "Default Spread"), design(9, "page", "Beach"), design(12, "spread", "Design 3")];
+        assert_eq!(design_label(&designs, 9), "Beach");
         assert_eq!(design_label(&designs, 12), "Design 3");
+        assert_eq!(design_label(&designs, 99), "");
     }
 
     #[test]
@@ -3891,9 +4049,9 @@ mod tests {
 
     #[test]
     fn delete_design_says_how_many_pages_lose_it() {
-        assert!(delete_design_prompt("Design 1", 0).contains("No page or spread uses it"));
-        assert!(delete_design_prompt("Design 1", 1).contains("The page/spread that uses it"));
-        assert!(delete_design_prompt("Design 1", 3).contains("The 3 pages/spreads"));
+        assert!(delete_design_prompt("Design 1", 0, "Default Page").contains("No page or spread uses it"));
+        assert!(delete_design_prompt("Design 1", 1, "Default Page").contains("The page/spread that uses it will use Default Page instead"));
+        assert!(delete_design_prompt("Beach", 3, "Default Spread").contains("The 3 pages/spreads that use it will use Default Spread instead"));
     }
 
     #[test]

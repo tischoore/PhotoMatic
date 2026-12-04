@@ -8,7 +8,8 @@
 use rusqlite::Connection;
 
 use super::albums::new_guid;
-use super::models::{AreaPhotoRecord, DesignAreaRecord, DesignRecord};
+use crate::album_designs;
+use super::models::{AlbumRecord, AreaPhotoRecord, DesignAreaRecord, DesignRecord};
 use super::DbError;
 
 const AREA_COLUMNS: &str =
@@ -32,32 +33,84 @@ fn map_area_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DesignAreaRecord> {
     })
 }
 
-/// Creates an empty design of `kind` (`"page"` or `"spread"`) in `album_id`. Returns its id.
-pub fn create_design(conn: &Connection, album_id: i64, kind: &str) -> Result<i64, DbError> {
+fn insert_design(conn: &Connection, album_id: i64, kind: &str, name: &str, is_default: bool) -> Result<i64, DbError> {
     conn.execute(
-        "INSERT INTO album_designs (guid, album_id, kind, created_at) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![new_guid(), album_id, kind, chrono::Utc::now()],
+        "INSERT INTO album_designs (guid, album_id, kind, created_at, name, is_default) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![new_guid(), album_id, kind, chrono::Utc::now(), name, is_default],
     )
     .map_err(DbError::Sqlite)?;
     Ok(conn.last_insert_rowid())
 }
 
-/// Every design of `album_id`, ordered by id ascending — the Album window's Designs strip.
+/// Creates an empty design of `kind` (`"page"` or `"spread"`) in `album_id`, named the next
+/// "Design N" (`album_designs::next_design_name`). Returns its id.
+pub fn create_design(conn: &Connection, album_id: i64, kind: &str) -> Result<i64, DbError> {
+    let name = album_designs::next_design_name(&list_designs(conn, album_id)?);
+    insert_design(conn, album_id, kind, &name, false)
+}
+
+/// Every design of `album_id` — the Album window's Designs strip: the defaults first (Default
+/// Page, then Default Spread), then the others in the order they were made.
 pub fn list_designs(conn: &Connection, album_id: i64) -> Result<Vec<DesignRecord>, DbError> {
     let mut stmt = conn
-        .prepare("SELECT id, guid, album_id, kind FROM album_designs WHERE album_id = ?1 ORDER BY id ASC")
+        .prepare(
+            "SELECT id, guid, album_id, kind, name, is_default FROM album_designs WHERE album_id = ?1              ORDER BY is_default DESC, id ASC",
+        )
         .map_err(DbError::Sqlite)?;
     let rows = stmt
         .query_map(rusqlite::params![album_id], |row| {
-            Ok(DesignRecord { id: row.get(0)?, guid: row.get(1)?, album_id: row.get(2)?, kind: row.get(3)? })
+            Ok(DesignRecord {
+                id: row.get(0)?,
+                guid: row.get(1)?,
+                album_id: row.get(2)?,
+                kind: row.get(3)?,
+                name: row.get(4)?,
+                is_default: row.get(5)?,
+            })
         })
         .map_err(DbError::Sqlite)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
 }
 
+/// Renames a design (the caller has already trimmed `name`; `album_designs::parse_design_name`).
+pub fn rename_design(conn: &Connection, design_id: i64, name: &str) -> Result<(), DbError> {
+    conn.execute("UPDATE album_designs SET name = ?2 WHERE id = ?1", rusqlite::params![design_id, name]).map_err(DbError::Sqlite)?;
+    Ok(())
+}
+
+/// Gives `album` the default designs it needs (`album_designs::default_kinds`: Default Page,
+/// and Default Spread when double-sided) and every page/spread without a design of its kind
+/// its default, in one transaction. Idempotent: run on album creation, on opening the project
+/// (bringing older albums up to date), after a settings change and after Delete Design.
+pub fn ensure_defaults(conn: &Connection, album: &AlbumRecord) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    let mut designs = list_designs(&tx, album.id)?;
+    for kind in album_designs::default_kinds(album.double_sided) {
+        if album_designs::default_for(kind, &designs).is_none() {
+            insert_design(&tx, album.id, kind.key(), album_designs::default_name(kind), true)?;
+            designs = list_designs(&tx, album.id)?;
+        }
+    }
+    let selections = spread_designs(&tx, album.id)?;
+    for (page, kind) in album_designs::pages_missing_design(album.page_count, album.double_sided, &selections, &designs) {
+        if let Some(default) = album_designs::default_for(kind, &designs) {
+            select_design(&tx, album.id, page, default.id)?;
+        }
+    }
+    tx.commit().map_err(DbError::Sqlite)
+}
+
 /// Deletes a design, its areas (and the photos placed in them) and every page/spread selection
-/// of it, in one transaction.
+/// of it, in one transaction. A default design can't be deleted (`DbError::Refused`).
 pub fn delete_design(conn: &Connection, design_id: i64) -> Result<(), DbError> {
+    use rusqlite::OptionalExtension;
+    let is_default: Option<bool> = conn
+        .query_row("SELECT is_default FROM album_designs WHERE id = ?1", rusqlite::params![design_id], |row| row.get(0))
+        .optional()
+        .map_err(DbError::Sqlite)?;
+    if is_default == Some(true) {
+        return Err(DbError::Refused("A default design can't be deleted."));
+    }
     let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
     tx.execute(
         "DELETE FROM album_area_photos WHERE area_id IN (SELECT id FROM album_design_areas WHERE design_id = ?1)",
@@ -308,6 +361,95 @@ mod tests {
             border_width_mm: 0.0,
             border_color: 0,
         }
+    }
+
+    fn get_album(conn: &Connection, id: i64) -> AlbumRecord {
+        crate::db::albums::get_album(conn, id).unwrap().unwrap()
+    }
+
+    fn set_layout(conn: &Connection, id: i64, page_count: i64, double_sided: bool) -> AlbumRecord {
+        let album = AlbumRecord { page_count, double_sided, ..get_album(conn, id) };
+        crate::db::albums::update_album(conn, &album).unwrap();
+        album
+    }
+
+    fn defaults(conn: &Connection, album: i64) -> Vec<(String, String)> {
+        list_designs(conn, album).unwrap().into_iter().filter(|d| d.is_default).map(|d| (d.kind, d.name)).collect()
+    }
+
+    #[test]
+    fn a_single_sided_album_gets_only_a_default_page() {
+        let (conn, id) = album();
+        let album = set_layout(&conn, id, 3, false);
+        ensure_defaults(&conn, &album).unwrap();
+        assert_eq!(defaults(&conn, id), [("page".to_string(), "Default Page".to_string())]);
+        let page = list_designs(&conn, id).unwrap()[0].id;
+        assert_eq!(spread_designs(&conn, id).unwrap(), [(1, page), (2, page), (3, page)]);
+    }
+
+    #[test]
+    fn a_double_sided_album_gets_a_default_page_and_spread_once() {
+        let (conn, id) = album();
+        let album = set_layout(&conn, id, 4, true);
+        ensure_defaults(&conn, &album).unwrap();
+        ensure_defaults(&conn, &album).unwrap();
+        assert_eq!(defaults(&conn, id), [("page".to_string(), "Default Page".to_string()), ("spread".to_string(), "Default Spread".to_string())]);
+        let designs = list_designs(&conn, id).unwrap();
+        let (page, spread) = (designs[0].id, designs[1].id);
+        // [1] [2 3] [4]: the front and the lone last page are pages.
+        assert_eq!(spread_designs(&conn, id).unwrap(), [(1, page), (2, spread), (4, page)]);
+    }
+
+    #[test]
+    fn defaults_fill_only_pages_without_a_fitting_design() {
+        let (conn, id) = album();
+        let album = set_layout(&conn, id, 5, true);
+        let mine = create_design(&conn, id, "spread").unwrap();
+        let wrong = create_design(&conn, id, "page").unwrap();
+        select_design(&conn, id, 2, mine).unwrap();
+        select_design(&conn, id, 4, wrong).unwrap();
+        ensure_defaults(&conn, &album).unwrap();
+        let designs = list_designs(&conn, id).unwrap();
+        let default_spread = designs.iter().find(|d| d.is_default && d.kind == "spread").unwrap().id;
+        let default_page = designs.iter().find(|d| d.is_default && d.kind == "page").unwrap().id;
+        assert_eq!(spread_designs(&conn, id).unwrap(), [(1, default_page), (2, mine), (4, default_spread)]);
+        // The defaults come first in the strip, then the others in the order made.
+        assert_eq!(designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Default Page", "Default Spread", "Design 1", "Design 2"]);
+    }
+
+    #[test]
+    fn a_design_can_be_renamed() {
+        let (conn, id) = album();
+        let d = create_design(&conn, id, "page").unwrap();
+        rename_design(&conn, d, "Beach").unwrap();
+        assert_eq!(list_designs(&conn, id).unwrap()[0].name, "Beach");
+        // New designs are numbered past the highest "Design N".
+        rename_design(&conn, d, "Design 7").unwrap();
+        create_design(&conn, id, "page").unwrap();
+        assert_eq!(list_designs(&conn, id).unwrap()[1].name, "Design 8");
+    }
+
+    #[test]
+    fn a_default_design_cannot_be_deleted() {
+        let (conn, id) = album();
+        ensure_defaults(&conn, &get_album(&conn, id)).unwrap();
+        let default = list_designs(&conn, id).unwrap()[0].clone();
+        assert!(default.is_default);
+        assert!(matches!(delete_design(&conn, default.id), Err(DbError::Refused(_))));
+        assert_eq!(list_designs(&conn, id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_deleted_designs_pages_fall_back_to_the_default() {
+        let (conn, id) = album();
+        let album = set_layout(&conn, id, 3, false);
+        ensure_defaults(&conn, &album).unwrap();
+        let mine = create_design(&conn, id, "page").unwrap();
+        select_design(&conn, id, 2, mine).unwrap();
+        delete_design(&conn, mine).unwrap();
+        ensure_defaults(&conn, &album).unwrap();
+        let page = list_designs(&conn, id).unwrap()[0].id;
+        assert_eq!(spread_designs(&conn, id).unwrap(), [(1, page), (2, page), (3, page)]);
     }
 
     #[test]

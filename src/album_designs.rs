@@ -630,6 +630,63 @@ pub fn stale_selections(page_count: i64, double_sided: bool, selections: &[(i64,
         .collect()
 }
 
+// ---- Default designs and design names ----
+
+/// The name a new album's Default Page design gets.
+pub const DEFAULT_PAGE_NAME: &str = "Default Page";
+/// The name a double-sided album's Default Spread design gets.
+pub const DEFAULT_SPREAD_NAME: &str = "Default Spread";
+/// The longest design name the strip accepts, in characters.
+pub const MAX_DESIGN_NAME_CHARS: usize = 60;
+
+/// The name a new default `kind` design gets.
+pub fn default_name(kind: DesignKind) -> &'static str {
+    match kind {
+        DesignKind::Page => DEFAULT_PAGE_NAME,
+        DesignKind::Spread => DEFAULT_SPREAD_NAME,
+    }
+}
+
+/// The default design kinds an album needs: Default Page always (a single-sided album's every
+/// page, a double-sided album's front and lone last page), Default Spread when double-sided.
+pub fn default_kinds(double_sided: bool) -> Vec<DesignKind> {
+    design_kinds_offered(double_sided)
+}
+
+/// The album's default `kind` design, if it has one.
+pub fn default_for(kind: DesignKind, designs: &[DesignRecord]) -> Option<&DesignRecord> {
+    designs.iter().find(|d| d.is_default && DesignKind::from_key(&d.kind) == kind)
+}
+
+/// The name a new design gets: "Design N", one past the highest "Design N" the album already
+/// has (so a deleted design's number isn't reused while a later one exists).
+pub fn next_design_name(designs: &[DesignRecord]) -> String {
+    let highest = designs
+        .iter()
+        .filter_map(|d| d.name.strip_prefix("Design ").and_then(|n| n.parse::<u32>().ok()))
+        .max()
+        .unwrap_or(0);
+    format!("Design {}", highest + 1)
+}
+
+/// A design name typed in the strip: trimmed, at most `MAX_DESIGN_NAME_CHARS` characters (the
+/// rest is cut off); `None` when nothing is left, which keeps the old name.
+pub fn parse_design_name(text: &str) -> Option<String> {
+    let name: String = text.trim().chars().take(MAX_DESIGN_NAME_CHARS).collect();
+    let name = name.trim_end().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Every page/spread (first page, kind) of an album with `page_count` pages that has no design
+/// of its kind selected — the ones its default design fills.
+pub fn pages_missing_design(page_count: i64, double_sided: bool, selections: &[(i64, i64)], designs: &[DesignRecord]) -> Vec<(i64, DesignKind)> {
+    (0..album_layout::spread_count(page_count, double_sided))
+        .map(|index| album_layout::spread_at(index, page_count, double_sided))
+        .map(|spread| (album_layout::first_page(spread), kind_for(spread, double_sided)))
+        .filter(|(page, kind)| selected_design(*page, *kind, selections, designs).is_none())
+        .collect()
+}
+
 // ---- Thumbnails ----
 
 /// Where a `kind` design's pages go in a `cell` (width, height) pixel thumbnail, centred with
@@ -841,7 +898,7 @@ pub enum AlbumMode {
     Album,
 }
 
-/// Design mode's position text, e.g. "Design 2 of 5 (spread)"; "No designs yet" without any.
+/// Design mode's position text, e.g. "Beach — 2 of 5 (spread)"; "No designs yet" without any.
 pub fn design_position_label(index: usize, designs: &[DesignRecord]) -> String {
     match designs.get(index) {
         None => "No designs yet".to_string(),
@@ -850,7 +907,7 @@ pub fn design_position_label(index: usize, designs: &[DesignRecord]) -> String {
                 DesignKind::Page => "one page",
                 DesignKind::Spread => "spread",
             };
-            format!("Design {} of {} ({kind})", index + 1, designs.len())
+            format!("{} \u{2014} {} of {} ({kind})", design.name, index + 1, designs.len())
         }
     }
 }
@@ -888,34 +945,6 @@ pub fn design_canvas_spread(kind: DesignKind) -> (Spread, bool) {
         DesignKind::Page => (Spread { left: None, right: Some(1) }, false),
         DesignKind::Spread => (Spread { left: Some(2), right: Some(3) }, true),
     }
-}
-
-/// The design a new page/spread starting at `first_page` inherits: the one the nearest earlier
-/// page/spread of the same `kind` uses, if any.
-pub fn inherited_design(first_page: i64, kind: DesignKind, selections: &[(i64, i64)], designs: &[DesignRecord]) -> Option<i64> {
-    selections
-        .iter()
-        .filter(|(page, id)| *page < first_page && designs.iter().any(|d| d.id == *id && DesignKind::from_key(&d.kind) == kind))
-        .max_by_key(|(page, _)| *page)
-        .map(|(_, id)| *id)
-}
-
-/// The pages/spreads (first page, kind) that need a design after the album grew from
-/// `old_count` to `new_count` pages: every page/spread holding a new page (including a last
-/// spread that a new right-hand page completed) that has no fitting design yet.
-pub fn spreads_needing_design(
-    old_count: i64,
-    new_count: i64,
-    double_sided: bool,
-    selections: &[(i64, i64)],
-    designs: &[DesignRecord],
-) -> Vec<(i64, DesignKind)> {
-    (0..album_layout::spread_count(new_count, double_sided))
-        .map(|index| album_layout::spread_at(index, new_count, double_sided))
-        .filter(|spread| spread.left.max(spread.right).unwrap_or(0) > old_count)
-        .map(|spread| (album_layout::first_page(spread), kind_for(spread, double_sided)))
-        .filter(|(page, kind)| selected_design(*page, *kind, selections, designs).is_none())
-        .collect()
 }
 
 /// The photo placed in area `area_id` on the page/spread starting at `first_page`.
@@ -1080,7 +1109,7 @@ mod tests {
     }
 
     fn design(id: i64, kind: &str) -> DesignRecord {
-        DesignRecord { id, guid: String::new(), album_id: 1, kind: kind.into() }
+        DesignRecord { id, album_id: 1, kind: kind.into(), name: format!("Design {id}"), ..Default::default() }
     }
 
     fn close(a: Point, b: Point) -> bool {
@@ -1583,7 +1612,11 @@ mod tests {
     }
 
     fn rec(id: i64, kind: &str) -> DesignRecord {
-        DesignRecord { id, guid: String::new(), album_id: 1, kind: kind.into() }
+        DesignRecord { id, album_id: 1, kind: kind.into(), name: format!("Design {id}"), ..Default::default() }
+    }
+
+    fn named(id: i64, kind: &str, name: &str, is_default: bool) -> DesignRecord {
+        DesignRecord { id, album_id: 1, kind: kind.into(), name: name.into(), is_default, ..Default::default() }
     }
 
     #[test]
@@ -1593,9 +1626,9 @@ mod tests {
 
     #[test]
     fn design_mode_names_the_design_shown_and_its_kind() {
-        let designs = vec![rec(4, "page"), rec(7, "spread")];
-        assert_eq!(design_position_label(0, &designs), "Design 1 of 2 (one page)");
-        assert_eq!(design_position_label(1, &designs), "Design 2 of 2 (spread)");
+        let designs = vec![named(4, "page", "Default Page", true), named(7, "spread", "Beach", false)];
+        assert_eq!(design_position_label(0, &designs), "Default Page \u{2014} 1 of 2 (one page)");
+        assert_eq!(design_position_label(1, &designs), "Beach \u{2014} 2 of 2 (spread)");
         assert_eq!(design_position_label(0, &[]), "No designs yet");
     }
 
@@ -1622,24 +1655,42 @@ mod tests {
     }
 
     #[test]
-    fn a_new_page_inherits_the_nearest_earlier_design_of_its_kind() {
-        let designs = vec![rec(1, "page"), rec(2, "spread"), rec(3, "spread")];
-        let selections = vec![(1, 1), (2, 2), (4, 3)];
-        assert_eq!(inherited_design(6, DesignKind::Spread, &selections, &designs), Some(3));
-        assert_eq!(inherited_design(4, DesignKind::Spread, &selections, &designs), Some(2));
-        assert_eq!(inherited_design(6, DesignKind::Page, &selections, &designs), Some(1));
-        assert_eq!(inherited_design(1, DesignKind::Page, &selections, &designs), None);
+    fn an_album_needs_a_default_page_and_when_double_sided_a_default_spread() {
+        assert_eq!(default_kinds(false), vec![DesignKind::Page]);
+        assert_eq!(default_kinds(true), vec![DesignKind::Page, DesignKind::Spread]);
+        assert_eq!((default_name(DesignKind::Page), default_name(DesignKind::Spread)), ("Default Page", "Default Spread"));
+        let designs = vec![named(1, "page", "Design 1", false), named(2, "page", "Default Page", true), named(3, "spread", "Default Spread", true)];
+        assert_eq!(default_for(DesignKind::Page, &designs).map(|d| d.id), Some(2));
+        assert_eq!(default_for(DesignKind::Spread, &designs).map(|d| d.id), Some(3));
+        assert_eq!(default_for(DesignKind::Spread, &designs[..2]), None);
     }
 
     #[test]
-    fn growing_the_album_lists_the_new_spreads_without_a_design() {
-        let designs = vec![rec(1, "page"), rec(2, "spread")];
-        // 3 pages (1 | 2-3) grow to 5 (1 | 2-3 | 4-5): only 4-5 is new.
-        assert_eq!(spreads_needing_design(3, 5, true, &[(2, 2)], &designs), vec![(4, DesignKind::Spread)]);
-        // 2 pages (1 | 2) grow to 3: page 2 became the spread 2-3 and needs a spread design.
-        assert_eq!(spreads_needing_design(2, 3, true, &[(1, 1), (2, 1)], &designs), vec![(2, DesignKind::Spread)]);
-        // Single-sided: every new page.
-        assert_eq!(spreads_needing_design(1, 3, false, &[], &designs), vec![(2, DesignKind::Page), (3, DesignKind::Page)]);
+    fn a_new_design_is_numbered_past_the_highest_design_number() {
+        assert_eq!(next_design_name(&[]), "Design 1");
+        let designs = vec![named(1, "page", "Default Page", true), named(2, "page", "Design 1", false), named(3, "page", "Design 4", false), named(4, "page", "Beach", false)];
+        assert_eq!(next_design_name(&designs), "Design 5");
+        assert_eq!(next_design_name(&designs[..1]), "Design 1");
+    }
+
+    #[test]
+    fn a_typed_design_name_is_trimmed_and_never_empty() {
+        assert_eq!(parse_design_name("  Beach  "), Some("Beach".to_string()));
+        assert_eq!(parse_design_name("   "), None);
+        assert_eq!(parse_design_name(""), None);
+        let long = "x".repeat(MAX_DESIGN_NAME_CHARS + 10);
+        assert_eq!(parse_design_name(&long).unwrap().chars().count(), MAX_DESIGN_NAME_CHARS);
+    }
+
+    #[test]
+    fn pages_without_a_design_of_their_kind_are_the_ones_to_fill() {
+        let designs = vec![named(1, "page", "Default Page", true), named(2, "spread", "Default Spread", true)];
+        // Double-sided, 5 pages: [1] [2 3] [4 5]. Page 1 has one; 4-5 has a page design (wrong kind).
+        assert_eq!(pages_missing_design(5, true, &[(1, 1), (4, 1)], &designs), vec![(2, DesignKind::Spread), (4, DesignKind::Spread)]);
+        // Double-sided, 4 pages: [1] [2 3] [4]: the front and the lone last page are pages.
+        assert_eq!(pages_missing_design(4, true, &[], &designs), vec![(1, DesignKind::Page), (2, DesignKind::Spread), (4, DesignKind::Page)]);
+        // Single-sided: every page.
+        assert_eq!(pages_missing_design(3, false, &[(2, 1)], &designs), vec![(1, DesignKind::Page), (3, DesignKind::Page)]);
     }
 
     fn photo(first_page: i64, area_id: i64) -> AreaPhotoRecord {
