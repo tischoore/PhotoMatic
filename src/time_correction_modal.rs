@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +25,11 @@ const THUMBNAIL_SIZE: f32 = 128.0;
 const THUMB_BORDER: f32 = 3.0;
 const THUMB_CELL: f32 = THUMBNAIL_SIZE + 2.0 * THUMB_BORDER;
 const THUMB_GAP: f32 = 4.0;
+/// The thumbnail cells a card has: its strip is virtual, these few cells show whichever photos
+/// the strip's scrollbar (counting photos, not pixels) has scrolled to (`show_strip`).
 const THUMBS_VISIBLE_PER_CARD: usize = 4;
+/// How many decoded thumbnails a card keeps before dropping those no longer on screen.
+const DECODED_CACHE: usize = 64;
 const CARD_STRIP_VIEWPORT_WIDTH: f32 =
     THUMBS_VISIBLE_PER_CARD as f32 * THUMB_CELL + (THUMBS_VISIBLE_PER_CARD as f32 - 1.0) * THUMB_GAP;
 const CARD_STRIP_HEIGHT: f32 = THUMB_CELL;
@@ -100,8 +105,6 @@ fn work_area() -> (i32, i32, i32, i32) {
 const FOOTER_BUTTON_WIDTH: f32 = 90.0;
 /// How far one scrollbar arrow click moves the page-level grid: one card row plus its gap.
 const GRID_LINE_STEP: i32 = (CARD_HEIGHT + CARD_GAP) as i32;
-/// How far one scrollbar arrow click moves a card's thumbnail strip: one thumbnail plus its gap.
-const STRIP_LINE_STEP: i32 = (THUMB_CELL + THUMB_GAP) as i32;
 
 /// Handler id for the raw `WM_VSCROLL` subclass bound to `window.handle` (the page-level grid
 /// scrollbar's parent). Must be `> 0xFFFF` (ids at or below that are reserved by NWG itself, see
@@ -186,22 +189,13 @@ fn dispatch() {
 }
 
 /// A `generate_thumbnails` background thread's result, sent back over a channel plus
-/// `thumbnails_notice`. `cancelled` is set when `cancel_flag` was observed before every photo
-/// finished decoding, in which case `bitmaps` is incomplete and must be discarded rather than
-/// used to build cards.
+/// `thumbnails_notice`: every lane's every photo's thumbnail JPEG (`None` when it can't be read),
+/// decoded only when it scrolls into view (`show_strip`). `cancelled` is set when `cancel_flag`
+/// was observed before every photo was done, in which case `jpegs` is incomplete and discarded.
 struct ThumbnailBatchResult {
     cancelled: bool,
-    bitmaps: Vec<Vec<Option<SendBitmap>>>,
+    jpegs: Vec<Vec<Option<Vec<u8>>>>,
 }
-
-/// Wraps `nwg::Bitmap` so a freshly decoded one can cross the channel from `generate_thumbnails`
-/// back to the UI thread. Safe because a GDI bitmap handle (`HBITMAP`), unlike a window handle,
-/// has no thread affinity — Windows allows using or deleting it from any thread. Only the
-/// *decoding* that produces it (WIC, backed by COM) needs its own apartment-threaded COM per
-/// thread — the same reasoning `image_viewer.rs`'s identical `SendBitmap` documents for
-/// `schedule_prefetch`.
-struct SendBitmap(nwg::Bitmap);
-unsafe impl Send for SendBitmap {}
 
 /// Decodes every lane's every photo into a small thumbnail on a background thread, so
 /// `TimeCorrectionDialog::init` can show a spinner immediately instead of blocking the window's
@@ -226,12 +220,12 @@ fn generate_thumbnails(
     // The stored thumbnails, when the project has them; new ones made here are stored too.
     let store = thumbs_path.and_then(|path| thumbnails::ThumbnailDb::open(&path).ok());
     let mut made: Vec<thumbnails::NewThumb> = Vec::new();
-    let mut bitmaps: Vec<Vec<Option<SendBitmap>>> = Vec::with_capacity(groups.len());
+    let mut jpegs: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(groups.len());
     let mut cancelled = false;
     'lanes: for group in &groups {
-        let mut lane_bitmaps = Vec::with_capacity(group.photos.len());
+        let mut lane_jpegs = Vec::with_capacity(group.photos.len());
         let Ok(decoder) = nwg::ImageDecoder::new() else {
-            bitmaps.push(group.photos.iter().map(|_| None).collect());
+            jpegs.push(group.photos.iter().map(|_| None).collect());
             continue;
         };
         for photo in &group.photos {
@@ -241,17 +235,11 @@ fn generate_thumbnails(
             }
 
             let path = explorer::resolve_path(&source_dir, &photo.path);
-            let rotation = photo.rotation.unwrap_or(0);
-            let color_params = color_correction::from_record(photo);
-            let size = (THUMBNAIL_SIZE as u32, THUMBNAIL_SIZE as u32);
-            let bitmap = match &store {
-                Some(store) => {
-                    let thumb = stored_or_made(store, &decoder, &photo.key, &path, &mut made);
-                    thumb.and_then(|jpeg| image_viewer::decode_bytes_and_fit(&decoder, &jpeg, size, rotation, color_params.as_ref()))
-                }
-                None => image_viewer::decode_and_fit(&decoder, &path, size, rotation, color_params.as_ref()),
+            let jpeg = match &store {
+                Some(store) => stored_or_made(store, &decoder, &photo.key, &path, &mut made),
+                None => thumbnails::make_thumbnail(&decoder, &path).and_then(|thumb| thumb.jpeg),
             };
-            lane_bitmaps.push(bitmap.map(SendBitmap));
+            lane_jpegs.push(jpeg);
             if made.len() >= thumbnails::WRITE_BATCH {
                 if let Some(store) = &store {
                     let _ = store.put_many(&made);
@@ -259,7 +247,7 @@ fn generate_thumbnails(
                 made.clear();
             }
         }
-        bitmaps.push(lane_bitmaps);
+        jpegs.push(lane_jpegs);
     }
 
     if let Some(store) = &store {
@@ -269,7 +257,7 @@ fn generate_thumbnails(
         winapi::um::combaseapi::CoUninitialize();
     }
 
-    let _ = tx.send(ThumbnailBatchResult { cancelled, bitmaps });
+    let _ = tx.send(ThumbnailBatchResult { cancelled, jpegs });
     notice.notice();
 }
 
@@ -306,9 +294,8 @@ struct ThumbnailCell {
 
 /// One directory's card in the dialog's grid: its ordered photo list, which one is currently
 /// selected (`current_index`), and the controls displaying it — a bold/larger directory-name
-/// header, every photo as a small clickable `ThumbnailCell` inside a horizontally-scrollable
-/// strip (`strip_viewport` clips, `strip_content` is the oversized child moved by
-/// `strip_scrollbar`), and a status label. Built at runtime by `build_card` (the number of lanes
+/// header, a virtual strip of `THUMBS_VISIBLE_PER_CARD` clickable `ThumbnailCell`s showing the
+/// photos `strip_scrollbar` (counting photos) has scrolled to, and a status label. Built at runtime by `build_card` (the number of lanes
 /// — one per top-level directory with at least one event-eligible photo — is only known once the
 /// project's images are grouped), so these can't be static `#[nwg_control]` fields on
 /// `TimeCorrectionDialog`; see `App::build_event_tab_entry` in `app.rs` for the same
@@ -326,18 +313,21 @@ struct Lane {
     /// other lane's displayed offset too.
     dir_label: nwg::Label,
     status_label: nwg::Label,
+    /// The `THUMBS_VISIBLE_PER_CARD` cells, left to right; cell `c` shows photo
+    /// `first_shown + c` (`strip_photo`). A strip of every photo side by side would be far wider
+    /// than the ±32,767 px Win32 child windows reliably paint, so the strip is virtual.
     thumbnails: Vec<ThumbnailCell>,
     /// Never read after `build_card` populates it, but must be kept alive (see `dir_label`).
     #[allow(dead_code)]
     strip_viewport: nwg::Frame,
-    strip_content: nwg::Frame,
-    /// Current horizontal scroll offset, in pixels, of `strip_content` within `strip_viewport`.
-    /// Tracked independently of `strip_scrollbar`'s own internal position so the raw `WM_HSCROLL`
-    /// handler in `init` never needs to read it back from Win32 — see that handler's doc comment.
-    strip_offset: Cell<i32>,
-    /// `strip_content`'s full width in pixels — always `>= CARD_STRIP_VIEWPORT_WIDTH`, so the
-    /// strip never needs to scroll past its own start even when it has few photos.
-    strip_content_width: i32,
+    /// The photo index shown in the first cell — also `strip_scrollbar`'s position, which counts
+    /// photos. Tracked here so the raw `WM_HSCROLL` handler in `init` never reads it back.
+    first_shown: Cell<usize>,
+    /// Each photo's thumbnail JPEG (`None` when it can't be read), from `generate_thumbnails`.
+    jpegs: Vec<Option<Vec<u8>>>,
+    /// Thumbnails decoded so far, by photo index (`None` when decoding failed); trimmed to the
+    /// shown ones once it passes `DECODED_CACHE`. A shown cell's bitmap must stay alive here.
+    decoded: RefCell<HashMap<usize, Option<nwg::Bitmap>>>,
     strip_scrollbar: nwg::ScrollBar,
 }
 
@@ -348,6 +338,9 @@ pub struct TimeCorrectionDialog {
     /// The project's stored thumbnails (`thumbnails::cache_path`), when it has a database.
     thumbs_path: RefCell<Option<PathBuf>>,
     lanes: RefCell<Vec<Lane>>,
+    /// Decodes thumbnails as they scroll into view (`show_strip`), on this dialog's thread
+    /// (COM is initialised by `open`).
+    decoder: RefCell<Option<nwg::ImageDecoder>>,
     result: RefCell<Option<Vec<(Option<String>, Duration)>>>,
     /// Set before `generate_thumbnails` is spawned, read by `on_progress_window_close` to decide
     /// whether closing `progress_window` must be treated as Cancel (still generating) or allowed
@@ -513,17 +506,20 @@ impl TimeCorrectionDialog {
         let layout = dialog_layout((area_width, area_height));
         let cards_per_row = layout.cards_per_row;
         let mut lanes = Vec::with_capacity(lane_count);
-        for (index, (group, bitmaps)) in groups.into_iter().zip(result.bitmaps.into_iter()).enumerate() {
+        *dialog.decoder.borrow_mut() = nwg::ImageDecoder::new().ok();
+        let decoder = dialog.decoder.borrow();
+        for (index, (group, jpegs)) in groups.into_iter().zip(result.jpegs.into_iter()).enumerate() {
             let row = index / cards_per_row;
             let col = index % cards_per_row;
             let position = (
                 (col as f32 * (CARD_WIDTH + CARD_GAP)) as i32,
                 (row as f32 * (CARD_HEIGHT + CARD_GAP)) as i32,
             );
-            let bitmaps: Vec<Option<nwg::Bitmap>> = bitmaps.into_iter().map(|b| b.map(|sb| sb.0)).collect();
-            let lane = build_card(&dialog.grid_content, header_font_ref, group, bitmaps, position);
+            let lane = build_card(&dialog.grid_content, header_font_ref, group, jpegs, position);
+            show_strip(&lane, decoder.as_ref());
             lanes.push(lane);
         }
+        drop(decoder);
         refresh_lane_headers(&lanes);
         *dialog.lanes.borrow_mut() = lanes;
 
@@ -571,9 +567,12 @@ impl TimeCorrectionDialog {
                 },
                 nwg::Event::OnImageFrameClick => {
                     let lanes = dialog.lanes.borrow();
+                    let decoder = dialog.decoder.borrow();
                     for lane in lanes.iter() {
-                        if let Some(index) = lane.thumbnails.iter().position(|cell| cell.image.handle == handle) {
-                            select_thumbnail(lane, index);
+                        if let Some(cell) = lane.thumbnails.iter().position(|cell| cell.image.handle == handle) {
+                            if let Some(index) = strip_photo(lane.first_shown.get(), cell, lane.photos.len()) {
+                                select_thumbnail(lane, index, decoder.as_ref());
+                            }
                             break;
                         }
                     }
@@ -588,8 +587,8 @@ impl TimeCorrectionDialog {
         // since `grid_scrollbar` is a sibling of `grid_viewport`, not a child — see that field's
         // doc comment). Only one such scrollbar exists, so no by-handle lookup is needed.
         let vscroll_weak = dialog_weak.clone();
-        let vscroll_handler = nwg::bind_raw_event_handler(&dialog.window.handle, VSCROLL_HANDLER_ID, move |_hwnd, msg, w, _l| {
-            use winapi::shared::minwindef::{HIWORD, LOWORD};
+        let vscroll_handler = nwg::bind_raw_event_handler(&dialog.window.handle, VSCROLL_HANDLER_ID, move |_hwnd, msg, w, l| {
+            use winapi::shared::minwindef::LOWORD;
             use winapi::um::winuser::WM_VSCROLL;
 
             if msg != WM_VSCROLL {
@@ -602,7 +601,7 @@ impl TimeCorrectionDialog {
                 dialog.grid_content_height.get(),
                 dialog.grid_viewport_height.get(),
                 LOWORD(w as u32),
-                HIWORD(w as u32),
+                scroll_track_pos(l as winapi::shared::windef::HWND),
                 GRID_LINE_STEP,
             );
             dialog.grid_offset.set(next);
@@ -620,7 +619,7 @@ impl TimeCorrectionDialog {
         // the click handler above and the old Prev/Next dispatch both used.
         let hscroll_weak = dialog_weak;
         let hscroll_handler = nwg::bind_raw_event_handler(&dialog.grid_content.handle, HSCROLL_HANDLER_ID, move |_hwnd, msg, w, l| {
-            use winapi::shared::minwindef::{HIWORD, LOWORD};
+            use winapi::shared::minwindef::LOWORD;
             use winapi::shared::windef::HWND;
             use winapi::um::winuser::WM_HSCROLL;
 
@@ -631,20 +630,25 @@ impl TimeCorrectionDialog {
 
             let scrollbar_hwnd = l as HWND;
             let lanes = dialog.lanes.borrow();
+            let decoder = dialog.decoder.borrow();
             for lane in lanes.iter() {
                 if lane.strip_scrollbar.handle.hwnd() != Some(scrollbar_hwnd) {
                     continue;
                 }
+                // In photos: an arrow moves one, the track a cellful, the thumb anywhere — its
+                // 32-bit track position, not wParam's 16-bit one, so long strips reach the end.
                 let next = scroll_offset_after(
-                    lane.strip_offset.get(),
-                    lane.strip_content_width,
-                    CARD_STRIP_VIEWPORT_WIDTH as i32,
+                    lane.first_shown.get() as i32,
+                    lane.photos.len() as i32,
+                    THUMBS_VISIBLE_PER_CARD as i32,
                     LOWORD(w as u32),
-                    HIWORD(w as u32),
-                    STRIP_LINE_STEP,
+                    scroll_track_pos(scrollbar_hwnd),
+                    1,
                 );
-                lane.strip_offset.set(next);
-                lane.strip_content.set_position(-next, 0);
+                if next as usize != lane.first_shown.get() {
+                    lane.first_shown.set(next as usize);
+                    show_strip(lane, decoder.as_ref());
+                }
                 lane.strip_scrollbar.set_pos(next as usize);
                 break;
             }
@@ -722,9 +726,9 @@ impl TimeCorrectionDialog {
 
 /// Builds one lane's card (parented to `parent`, the placeholder `grid_content`) at `position`
 /// (top-left, in `grid_content`-local coordinates): a bold/larger directory-name header, every
-/// photo in `group` — already decoded by `generate_thumbnails` into `bitmaps` (same length/order
-/// as `group.photos`) — set onto its own small `ThumbnailCell`, laid out in a single row inside a
-/// horizontally-scrollable strip, and a status label. The strip's own scrollbar is only shown
+/// `THUMBS_VISIBLE_PER_CARD` empty `ThumbnailCell`s in a row (filled by `show_strip` from `jpegs`,
+/// one per photo of `group`, same order), the strip's scrollbar counting photos, and a status
+/// label. The strip's own scrollbar is only shown
 /// when the lane has more photos than fit in `THUMBS_VISIBLE_PER_CARD` — every card still
 /// reserves the space for it, so every card in a grid row stays the same height regardless of
 /// photo count.
@@ -732,7 +736,7 @@ fn build_card(
     parent: &nwg::Frame,
     header_font: &nwg::Font,
     group: time_correction::LaneImages,
-    bitmaps: Vec<Option<nwg::Bitmap>>,
+    jpegs: Vec<Option<Vec<u8>>>,
     position: (i32, i32),
 ) -> Lane {
     let (card_x, card_y) = position;
@@ -758,41 +762,28 @@ fn build_card(
         .build(&mut strip_viewport)
         .expect("Failed to build a card's thumbnail strip viewport");
 
-    let strip_content_width = (group.photos.len() as f32 * THUMB_CELL + (group.photos.len().saturating_sub(1)) as f32 * THUMB_GAP)
-        .max(CARD_STRIP_VIEWPORT_WIDTH);
-    let mut strip_content = nwg::Frame::default();
-    nwg::Frame::builder()
-        .parent(&strip_viewport)
-        .flags(nwg::FrameFlags::VISIBLE)
-        .position((0, 0))
-        .size((strip_content_width as i32, CARD_STRIP_HEIGHT as i32))
-        .build(&mut strip_content)
-        .expect("Failed to build a card's thumbnail strip content");
-
-    let mut thumbnails = Vec::with_capacity(group.photos.len());
-    for (index, bitmap) in bitmaps.into_iter().enumerate() {
-        let cell_x = (index as f32 * (THUMB_CELL + THUMB_GAP)) as i32;
+    let mut thumbnails = Vec::with_capacity(THUMBS_VISIBLE_PER_CARD);
+    for cell in 0..THUMBS_VISIBLE_PER_CARD {
+        let cell_x = (cell as f32 * (THUMB_CELL + THUMB_GAP)) as i32;
 
         let mut outline = nwg::Frame::default();
         nwg::Frame::builder()
-            .parent(&strip_content)
-            .flags(nwg::FrameFlags::VISIBLE | nwg::FrameFlags::BORDER)
+            .parent(&strip_viewport)
+            .flags(nwg::FrameFlags::BORDER)
             .position((cell_x, 0))
             .size((THUMB_CELL as i32, THUMB_CELL as i32))
             .build(&mut outline)
             .expect("Failed to build a thumbnail's selection outline");
-        outline.set_visible(index == 0);
 
         let mut image = nwg::ImageFrame::default();
         nwg::ImageFrame::builder()
-            .parent(&strip_content)
+            .parent(&strip_viewport)
             .flags(nwg::ImageFrameFlags::VISIBLE)
             .background_color(Some([255, 255, 255]))
             .position((cell_x + THUMB_BORDER as i32, THUMB_BORDER as i32))
             .size((THUMBNAIL_SIZE as i32, THUMBNAIL_SIZE as i32))
             .build(&mut image)
             .expect("Failed to build a thumbnail's image frame");
-        image.set_bitmap(bitmap.as_ref());
 
         thumbnails.push(ThumbnailCell { outline, image });
     }
@@ -804,7 +795,7 @@ fn build_card(
         .flags(nwg::ScrollBarFlags::VISIBLE | nwg::ScrollBarFlags::HORIZONTAL)
         .position((card_x + CARD_PADDING as i32, scrollbar_y))
         .size((CARD_STRIP_VIEWPORT_WIDTH as i32, SCROLLBAR_THICKNESS as i32))
-        .range(Some(0..(strip_content_width - CARD_STRIP_VIEWPORT_WIDTH).max(0.0) as usize))
+        .range(Some(0..strip_max_first(group.photos.len(), THUMBS_VISIBLE_PER_CARD)))
         .pos(Some(0))
         .build(&mut strip_scrollbar)
         .expect("Failed to build a card's thumbnail strip scrollbar");
@@ -828,9 +819,9 @@ fn build_card(
         status_label,
         thumbnails,
         strip_viewport,
-        strip_content,
-        strip_offset: Cell::new(0),
-        strip_content_width: strip_content_width as i32,
+        first_shown: Cell::new(0),
+        jpegs,
+        decoded: RefCell::new(HashMap::new()),
         strip_scrollbar,
     }
 }
@@ -840,9 +831,8 @@ fn build_card(
 /// `None` — no thumbnail shows an outline, and the lane is excluded from the correction).
 /// Otherwise `clicked_index` becomes the new selection, whether the lane was previously deselected
 /// or had a different photo selected. Toggles the old and new `ThumbnailCell`'s outline visibility
-/// and updates the status label. No decode work at all — every photo's bitmap was already decoded
-/// into its own `ThumbnailCell` by `build_card`, so selecting is just two visibility toggles and a
-/// text update, unlike the old Prev/Next design's per-click re-decode.
+/// and updates the status label, then redraws the strip (`show_strip`) so the outline sits on the
+/// selected photo's cell, if it's scrolled into view.
 ///
 /// The outline is a plain `WS_BORDER` frame rather than a painted/colored highlight deliberately:
 /// this dialog can be opened repeatedly and a lane can hold hundreds of photos, and both
@@ -851,17 +841,65 @@ fn build_card(
 /// frames they're otherwise used for, but here it would leak one GDI brush per thumbnail per
 /// dialog open, eventually exhausting the process's GDI object quota app-wide. `set_visible` has
 /// no such cost.
-fn select_thumbnail(lane: &Lane, clicked_index: usize) {
+fn select_thumbnail(lane: &Lane, clicked_index: usize, decoder: Option<&nwg::ImageDecoder>) {
     let old_index = lane.current_index.get();
-    if let Some(cell) = old_index.and_then(|index| lane.thumbnails.get(index)) {
-        cell.outline.set_visible(false);
-    }
     let new_index = if old_index == Some(clicked_index) { None } else { Some(clicked_index) };
-    if let Some(cell) = new_index.and_then(|index| lane.thumbnails.get(index)) {
-        cell.outline.set_visible(true);
-    }
     lane.current_index.set(new_index);
     lane.status_label.set_text(&lane_status_text(&lane.photos, new_index));
+    show_strip(lane, decoder);
+}
+
+/// Fills `lane`'s cells with the photos from `first_shown` on: each thumbnail is decoded from its
+/// JPEG (with the photo's rotation and color correction) the first time it's shown and kept in
+/// `decoded`; the outline marks the selected photo; cells past the last photo are hidden.
+fn show_strip(lane: &Lane, decoder: Option<&nwg::ImageDecoder>) {
+    let first = lane.first_shown.get();
+    let mut decoded = lane.decoded.borrow_mut();
+    if decoded.len() > DECODED_CACHE {
+        decoded.retain(|index, _| (first..first + THUMBS_VISIBLE_PER_CARD).contains(index));
+    }
+    let size = (THUMBNAIL_SIZE as u32, THUMBNAIL_SIZE as u32);
+    for (cell_index, cell) in lane.thumbnails.iter().enumerate() {
+        let Some(index) = strip_photo(first, cell_index, lane.photos.len()) else {
+            cell.image.set_bitmap(None);
+            cell.image.set_visible(false);
+            cell.outline.set_visible(false);
+            continue;
+        };
+        let bitmap = decoded.entry(index).or_insert_with(|| {
+            let photo = &lane.photos[index];
+            let jpeg = lane.jpegs.get(index)?.as_ref()?;
+            let color_params = color_correction::from_record(photo);
+            image_viewer::decode_bytes_and_fit(decoder?, jpeg, size, photo.rotation.unwrap_or(0), color_params.as_ref())
+        });
+        cell.image.set_bitmap(bitmap.as_ref());
+        cell.image.set_visible(true);
+        cell.outline.set_visible(lane.current_index.get() == Some(index));
+    }
+}
+
+/// The photo index cell `cell` shows when the strip starts at `first_shown`, or `None` past the
+/// last of `photo_count` photos.
+fn strip_photo(first_shown: usize, cell: usize, photo_count: usize) -> Option<usize> {
+    let index = first_shown + cell;
+    (index < photo_count).then_some(index)
+}
+
+/// The furthest a strip of `photo_count` photos, `visible` at a time, can scroll: the first photo
+/// shown when the last one is in the last cell.
+fn strip_max_first(photo_count: usize, visible: usize) -> usize {
+    photo_count.saturating_sub(visible)
+}
+
+/// A scrollbar control's live thumb position while it's dragged — from `GetScrollInfo`, which is
+/// 32-bit, unlike the 16-bit position `WM_HSCROLL`/`WM_VSCROLL` carry in wParam.
+fn scroll_track_pos(scrollbar: winapi::shared::windef::HWND) -> i32 {
+    use winapi::um::winuser::{GetScrollInfo, SB_CTL, SCROLLINFO, SIF_TRACKPOS};
+    let mut info = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_TRACKPOS, nMin: 0, nMax: 0, nPage: 0, nPos: 0, nTrackPos: 0 };
+    unsafe {
+        GetScrollInfo(scrollbar, SB_CTL as i32, &mut info);
+    }
+    info.nTrackPos
 }
 
 /// Recomputes and redraws every card's directory-name header with its live offset from the
@@ -921,14 +959,14 @@ fn clamp_scroll_offset(offset: i32, content_size: i32, viewport_size: i32) -> i3
 }
 
 /// Computes the next scroll offset from a raw `WM_VSCROLL`/`WM_HSCROLL` message's `wParam`,
-/// already split into `low_word` (the `SB_*` scroll code — shared between the vertical and
+/// split into `low_word` (the `SB_*` scroll code — shared between the vertical and
 /// horizontal code sets, e.g. `SB_LINEUP == SB_LINELEFT`, so this one function serves both the
-/// page-level vertical scroll and every card's horizontal strip scroll) and `high_word` (the
-/// live thumb position, only meaningful for `SB_THUMBTRACK`/`SB_THUMBPOSITION`). `line_step` is
+/// page-level vertical scroll and every card's horizontal strip scroll) and `track_pos` (the
+/// live thumb position from `scroll_track_pos`, only meaningful for `SB_THUMBTRACK`/`SB_THUMBPOSITION`). `line_step` is
 /// how far one arrow-click line-scroll moves; a page-scroll moves by `viewport_size`. Always
 /// clamped via `clamp_scroll_offset`. Pure and NWG-independent so every scroll code and both
 /// clamp ends are directly unit-testable.
-fn scroll_offset_after(current: i32, content_size: i32, viewport_size: i32, low_word: u16, high_word: u16, line_step: i32) -> i32 {
+fn scroll_offset_after(current: i32, content_size: i32, viewport_size: i32, low_word: u16, track_pos: i32, line_step: i32) -> i32 {
     use winapi::um::winuser::{SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP};
 
     let code = low_word as isize;
@@ -937,7 +975,7 @@ fn scroll_offset_after(current: i32, content_size: i32, viewport_size: i32, low_
         SB_LINEDOWN => current + line_step,
         SB_PAGEUP => current - viewport_size,
         SB_PAGEDOWN => current + viewport_size,
-        SB_THUMBTRACK | SB_THUMBPOSITION => high_word as i32,
+        SB_THUMBTRACK | SB_THUMBPOSITION => track_pos,
         SB_TOP => 0,
         SB_BOTTOM => content_size - viewport_size,
         _ => current,
@@ -1105,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_offset_after_thumb_track_and_position_use_the_high_word() {
+    fn scroll_offset_after_thumb_track_and_position_use_the_track_position() {
         let track = winapi::um::winuser::SB_THUMBTRACK as u16;
         let position = winapi::um::winuser::SB_THUMBPOSITION as u16;
         assert_eq!(scroll_offset_after(0, 1000, 200, track, 450, 20), 450);
@@ -1124,6 +1162,25 @@ mod tests {
         let bottom = winapi::um::winuser::SB_BOTTOM as u16;
         assert_eq!(scroll_offset_after(500, 1000, 200, top, 0, 20), 0);
         assert_eq!(scroll_offset_after(0, 1000, 200, bottom, 0, 20), 800);
+    }
+
+    #[test]
+    fn a_long_strip_scrolls_by_photo_all_the_way_to_its_end() {
+        let track = winapi::um::winuser::SB_THUMBTRACK as u16;
+        let line_right = winapi::um::winuser::SB_LINEDOWN as u16;
+        assert_eq!(strip_max_first(1659, 4), 1655);
+        assert_eq!(strip_max_first(3, 4), 0);
+        // A thumb position beyond 16 bits arrives intact and lands at the very end.
+        assert_eq!(scroll_offset_after(0, 100_000, 4, track, 99_996, 1), 99_996);
+        assert_eq!(scroll_offset_after(0, 1659, 4, track, 1655, 1), 1655);
+        assert_eq!(scroll_offset_after(1655, 1659, 4, line_right, 0, 1), 1655, "no further than the end");
+    }
+
+    #[test]
+    fn each_cell_shows_the_photo_its_strip_has_scrolled_to() {
+        assert_eq!(strip_photo(0, 0, 10), Some(0));
+        assert_eq!(strip_photo(1655, 3, 1659), Some(1658));
+        assert_eq!(strip_photo(0, 3, 2), None, "past the last photo");
     }
 
     #[test]
