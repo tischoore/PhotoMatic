@@ -3089,6 +3089,29 @@ impl AlbumView {
         true
     }
 
+    /// The Image Viewer just saved a new rotation or color correction for photo `key`: re-reads
+    /// its record and drops its decoded bitmaps, so the canvas redraws it corrected. Ignored for
+    /// a photo this album doesn't use.
+    pub fn image_edited(&self, key: &str) {
+        if !self.photo_images.borrow().contains_key(key) {
+            return;
+        }
+        match self.open_db().and_then(|db| db.list_images_by_keys(&[key.to_string()])) {
+            Ok(records) => {
+                let mut images = self.photo_images.borrow_mut();
+                for record in records {
+                    images.insert(record.key.clone(), record);
+                }
+            }
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to read the edited photo: {err}"));
+                return;
+            }
+        }
+        forget_photo(&mut self.photo_cache.borrow_mut(), key);
+        self.invalidate_canvas();
+    }
+
     /// The decoded photo `key` at `bucket` pixels (longest side), decoding it on first use.
     fn photo_bitmap(&self, key: &str, bucket: u32) -> Option<winapi::shared::windef::HBITMAP> {
         let cache_key = (key.to_string(), bucket);
@@ -3100,7 +3123,9 @@ impl AlbumView {
                     *decoder = nwg::ImageDecoder::new().ok();
                 }
                 let path = crate::explorer::resolve_path(self.source_dir.borrow().as_path(), &record.path);
-                crate::image_viewer::decode_and_fit(decoder.as_ref()?, &path, (bucket, bucket), record.rotation.unwrap_or(0), None)
+                // The same rotation and Auto Correct color balance the export prints with.
+                let (rotation, color) = crate::image_viewer::render_corrections(&record);
+                crate::image_viewer::decode_and_fit(decoder.as_ref()?, &path, (bucket, bucket), rotation, color.as_ref())
             });
             self.photo_cache.borrow_mut().insert(cache_key.clone(), decoded);
         }
@@ -4182,9 +4207,27 @@ fn text(dc: HDC, x: i32, y: i32, s: &str) {
     }
 }
 
+/// Drops every cached decode of photo `key` (one per size bucket), keeping other photos'.
+fn forget_photo<T>(cache: &mut HashMap<(String, u32), T>, key: &str) {
+    cache.retain(|(cached, _), _| cached != key);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_photo_drops_only_that_photos_decodes() {
+        let mut cache: HashMap<(String, u32), u8> = HashMap::new();
+        cache.insert(("a".into(), 256), 1);
+        cache.insert(("a".into(), 1024), 2);
+        cache.insert(("b".into(), 256), 3);
+
+        forget_photo(&mut cache, "a");
+
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&("b".to_string(), 256)));
+    }
 
     #[test]
     fn a_new_album_is_named_after_its_collection() {

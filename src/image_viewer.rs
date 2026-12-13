@@ -85,7 +85,7 @@ pub struct ViewerSession {
 
 /// What the viewer tells its owner (`App`), which owns docking: the viewer only reports, and
 /// `App` moves it in or out of the main window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewerEvent {
     /// File > Close / Ctrl+W / the floating window's close box: the viewer has hidden itself.
     Closed,
@@ -104,6 +104,9 @@ pub enum ViewerEvent {
     /// The status line (`status_line`) changed — a docked viewer has no status bar of its own,
     /// so the main window shows it instead.
     StatusChanged,
+    /// A photo's stored rotation or color correction (Auto Correct / Blend) was just saved —
+    /// carries its image key, so an open album can redraw that photo.
+    ImageEdited(String),
 }
 
 /// The callback `create` installs; an `Rc` so it can be cloned out of its `RefCell` before
@@ -1027,8 +1030,7 @@ impl ImageViewer {
 
         let mut cache = self.image_cache.borrow_mut();
         if cache.get(cache_key).is_none() {
-            let rotation_degrees = record.rotation.unwrap_or(0);
-            let color_params = color_correction::from_record(record);
+            let (rotation_degrees, color_params) = render_corrections(record);
             if let Some(bitmap) = decode_and_fit(&self.decoder, &path, frame_size, rotation_degrees, color_params.as_ref()) {
                 cache.insert(cache_key, bitmap);
             }
@@ -1104,8 +1106,7 @@ impl ImageViewer {
 
             let Some(record) = self.images.borrow().get(index).cloned() else { continue };
             let path = explorer::resolve_path(self.source_dir.borrow().as_path(), &record.path);
-            let rotation_degrees = record.rotation.unwrap_or(0);
-            let color_params = color_correction::from_record(&record);
+            let (rotation_degrees, color_params) = render_corrections(&record);
             let tx = tx.clone();
             let notice = self.prefetch_notice.sender();
 
@@ -1250,6 +1251,7 @@ impl ImageViewer {
         self.image_cache.borrow_mut().clear();
         self.prefetch_in_flight.borrow_mut().clear();
         self.show_current_image();
+        self.emit(ViewerEvent::ImageEdited(key));
     }
 
     /// Edit > Clear Time Correction: resets the displayed photo's (native, or its RAW/compressed
@@ -1425,6 +1427,7 @@ impl ImageViewer {
         self.image_cache.borrow_mut().clear();
         self.prefetch_in_flight.borrow_mut().clear();
         self.show_current_image();
+        self.emit(ViewerEvent::ImageEdited(key.to_string()));
     }
 
     /// The Blend trackbar (`OnHorizontalScroll`): re-derives the current photo's (native or, if
@@ -1468,6 +1471,7 @@ impl ImageViewer {
         self.image_cache.borrow_mut().clear();
         self.prefetch_in_flight.borrow_mut().clear();
         self.show_current_image();
+        self.emit(ViewerEvent::ImageEdited(key));
     }
 
     /// Fired via `OnNotice` whenever `toggle_auto_correct`'s background thread lands a result.
@@ -1518,6 +1522,7 @@ impl ImageViewer {
                                 if let Some(record) = self.linked_images.borrow_mut().values_mut().find(|r| r.key == result.key) {
                                     apply_params(record);
                                 }
+                                self.emit(ViewerEvent::ImageEdited(result.key.clone()));
                             }
                             Err(err) => {
                                 nwg::simple_message("PhotoMatic", &format!("Failed to save color correction: {err}"));
@@ -1727,6 +1732,14 @@ pub(crate) fn decode_and_fit(
     };
     let rotated = rotate_frame(decoder, &scaled, rotation_degrees)?;
     rotated.as_bitmap().ok()
+}
+
+/// The stored, non-destructive corrections a photo is drawn and exported with: its rotation in
+/// degrees and its Auto Correct color balance (with Blend), if any. The Image Viewer, the album
+/// canvas and the album export all take them from here, so what the album shows on screen is
+/// what its export prints.
+pub(crate) fn render_corrections(record: &ImageRecord) -> (i32, Option<color_correction::ColorCorrectionParams>) {
+    (record.rotation.unwrap_or(0), color_correction::from_record(record))
 }
 
 /// Forces `source` into a real, randomly-accessible in-memory `IWICBitmap` (via
@@ -2138,6 +2151,32 @@ mod tests {
 
     fn image(key: &str, path: &str) -> ImageRecord {
         ImageRecord { key: key.to_string(), path: path.to_string(), image_type: "jpg".to_string(), ..ImageRecord::default() }
+    }
+
+    #[test]
+    fn render_corrections_carry_rotation_and_color_balance() {
+        let record = ImageRecord {
+            rotation: Some(90),
+            color_black_r: Some(10),
+            color_black_g: Some(12),
+            color_black_b: Some(14),
+            color_white_r: Some(240),
+            color_white_g: Some(242),
+            color_white_b: Some(244),
+            color_blend: Some(0.75),
+            ..image("k", "a.jpg")
+        };
+        let (rotation, color) = render_corrections(&record);
+        assert_eq!(rotation, 90);
+        assert_eq!(
+            color,
+            Some(color_correction::ColorCorrectionParams { black: [10, 12, 14], white: [240, 242, 244], blend: 0.75 })
+        );
+    }
+
+    #[test]
+    fn render_corrections_of_an_untouched_photo_are_none() {
+        assert_eq!(render_corrections(&image("k", "a.jpg")), (0, None));
     }
 
     #[test]

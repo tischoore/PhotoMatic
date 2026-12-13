@@ -3243,6 +3243,11 @@ impl App {
             }
             ViewerEvent::UnhandledKey(key) => self.run_shortcut(key),
             ViewerEvent::StatusChanged => self.refresh_status_bar(),
+            ViewerEvent::ImageEdited(key) => {
+                if let Some(album) = self.current_album() {
+                    album.image_edited(&key);
+                }
+            }
             ViewerEvent::Selected => self.finish_album_pick(),
         }
     }

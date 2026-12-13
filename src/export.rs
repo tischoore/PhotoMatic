@@ -6,7 +6,7 @@ use native_windows_gui as nwg;
 
 use crate::album_designs;
 use crate::album_export;
-use crate::color_correction::{self, ColorCorrectionParams};
+use crate::color_correction::ColorCorrectionParams;
 use crate::db::models::ImageRecord;
 use crate::image_viewer;
 use crate::pdf;
@@ -415,8 +415,7 @@ pub fn prepare_album_photo(
     crop: album_designs::Crop,
     quality: album_export::Quality,
 ) -> Result<PreparedPhoto, String> {
-    let rotation = record.rotation.unwrap_or(0);
-    let color_params = color_correction::from_record(record);
+    let (rotation, color_params) = image_viewer::render_corrections(record);
 
     if quality.jpeg_quality().is_none() && rotation == 0 && color_params.is_none() {
         let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
