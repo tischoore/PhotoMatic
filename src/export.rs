@@ -765,6 +765,7 @@ mod tests {
             settings_locked: false,
             default_border_width_mm: 0.0,
             default_corner_radius_mm: 0.0,
+            paper: None,
         };
         let area = DesignAreaRecord {
             id: 10,

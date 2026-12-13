@@ -31,7 +31,9 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0023_add_album_settings_locked.sql")),
             M::up(include_str!("migrations/0024_add_album_design_name_default.sql")),
             M::up(include_str!("migrations/0025_add_album_area_defaults.sql")),
-            // M::up(include_str!("migrations/0026_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0026_add_album_custom_paper.sql")),
+            M::up(include_str!("migrations/0027_album_paper_snapshot.sql")),
+            // M::up(include_str!("migrations/0028_....sql")),  <- next migration goes here
         ])
     })
 }

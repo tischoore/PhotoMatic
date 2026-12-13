@@ -216,6 +216,22 @@ pub struct AlbumRecord {
     pub default_border_width_mm: f64,
     /// The corner radius (mm) a newly drawn photo area starts with; 0 for square corners.
     pub default_corner_radius_mm: f64,
+    /// The album's own copy of the paper it's on (its `key` is `paper_size`), so it renders and
+    /// exports without the central settings database. `None` only for an album from before these
+    /// copies, until `ProjectDb::open` fills it in.
+    pub paper: Option<PaperSize>,
+}
+
+/// A paper size from the central settings database (Edit > Paper Sizes...), copied onto each
+/// album that uses it. Portrait: `width_mm <= height_mm`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaperSize {
+    /// What `album_settings.paper_size` stores: a standard size's key ("A4", "LETTER") or, for
+    /// one the user added, `"custom:"` and a GUID.
+    pub key: String,
+    pub name: String,
+    pub width_mm: f64,
+    pub height_mm: f64,
 }
 
 /// A text area on one page/spread of an album (`album_text_areas`) — not part of any design.

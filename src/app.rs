@@ -302,6 +302,8 @@ pub struct App {
     dock_preview: RefCell<Option<docking::DockPreview>>,
     config: RefCell<AppConfig>,
     settings_thread: RefCell<Option<thread::JoinHandle<Option<settings_modal::SettingsChoice>>>>,
+    /// The Paper Sizes dialog's thread, while it's open; `join()` says whether anything changed.
+    paper_sizes_thread: RefCell<Option<thread::JoinHandle<bool>>>,
     project: RefCell<ProjectFile>,
     current_project_path: RefCell<Option<PathBuf>>,
     scan_thread: RefCell<Option<thread::JoinHandle<(scan::ScanResult, Option<db::ProjectDb>)>>>,
@@ -425,6 +427,10 @@ pub struct App {
     collection_notice: nwg::Notice,
 
     #[nwg_control]
+    #[nwg_events(OnNotice: [App::paper_sizes_dialog_closed])]
+    paper_sizes_notice: nwg::Notice,
+
+    #[nwg_control]
     #[nwg_events(OnNotice: [App::export_options_closed])]
     export_options_notice: nwg::Notice,
 
@@ -527,6 +533,10 @@ pub struct App {
     #[nwg_control(parent: edit_menu, text: ui_labels::EDIT_ADD_COLLECTION)]
     #[nwg_events(OnMenuItemSelected: [App::open_add_collection])]
     edit_add_collection: nwg::MenuItem,
+
+    #[nwg_control(parent: edit_menu, text: ui_labels::EDIT_PAPER_SIZES)]
+    #[nwg_events(OnMenuItemSelected: [App::open_paper_sizes])]
+    edit_paper_sizes: nwg::MenuItem,
 
     /// Checkable pane toggles. No accelerators per `CLAUDE.md`: Windows has no standard key
     /// combination for showing/hiding an application's own panes, so mnemonics only.
@@ -1146,12 +1156,33 @@ impl App {
         self.refresh_status_bar();
         self.refresh_recent_menu();
         self.window.set_visible(true);
+        self.offer_standard_paper_sizes();
 
         // "Open last project at startup": a project that has since gone missing is skipped
         // quietly here; choosing it from File > Recent Projects reports it and drops it.
         let startup = settings::startup_project(&self.config.borrow()).map(Path::to_path_buf);
         if let Some(path) = startup.filter(|path| path.exists()) {
             self.load_project_from(&path);
+        }
+    }
+
+    /// With no paper sizes in the settings database (a new or freshly reset one), offers to fill
+    /// in the standard sizes; declining leaves it empty and the question comes back next start.
+    fn offer_standard_paper_sizes(&self) {
+        let Ok(db) = crate::library::LibraryDb::open(&settings::library_path()) else { return };
+        if !db.papers().map(|papers| papers.is_empty()).unwrap_or(false) {
+            return;
+        }
+        let params = nwg::MessageParams {
+            title: "PhotoMatic",
+            content: "PhotoMatic has no paper sizes yet.\n\nAdd the standard paper sizes (A4, Letter, ...) now?",
+            buttons: nwg::MessageButtons::YesNo,
+            icons: nwg::MessageIcons::Question,
+        };
+        if nwg::modal_message(&self.window, &params) == nwg::MessageChoice::Yes {
+            if let Err(err) = db.seed_default_papers() {
+                nwg::modal_error_message(&self.window, "PhotoMatic", &format!("Failed to add the paper sizes: {err}"));
+            }
         }
     }
 
@@ -2496,7 +2527,8 @@ impl App {
             }
         };
         let suggested = album_export::default_output_path(&snapshot.source_dir, &snapshot.album.name);
-        let handle = album_export_modal::open(suggested, crate::album_layout::album_page_mm(&snapshot.album), self.album_export_options_notice.sender());
+        let papers = crate::album_layout::paper_choices(&crate::library::load_papers(), Some(&snapshot.album));
+        let handle = album_export_modal::open(suggested, crate::album_layout::album_page_mm(&snapshot.album), papers, self.album_export_options_notice.sender());
         *self.album_export_dialog.borrow_mut() = Some((handle, snapshot));
     }
 
@@ -4103,6 +4135,24 @@ impl App {
         };
         let handle = settings_modal::open(current, self.settings_notice.sender());
         *self.settings_thread.borrow_mut() = Some(handle);
+    }
+
+    /// Edit > Paper Sizes...: opens the dialog for the user's own paper sizes (one at a time).
+    fn open_paper_sizes(&self) {
+        if self.paper_sizes_thread.borrow().is_some() {
+            return;
+        }
+        *self.paper_sizes_thread.borrow_mut() = Some(crate::paper_sizes_modal::open(self.paper_sizes_notice.sender()));
+    }
+
+    /// The Paper Sizes dialog closed: an open Album window lists the new set of paper sizes.
+    fn paper_sizes_dialog_closed(&self) {
+        let Some(handle) = self.paper_sizes_thread.borrow_mut().take() else { return };
+        if handle.join().unwrap_or(false) {
+            if let Some(album) = self.current_album() {
+                album.paper_sizes_changed();
+            }
+        }
     }
 
     /// Fired via `OnNotice` once the Settings dialog thread finishes (Accept, Cancel, or the

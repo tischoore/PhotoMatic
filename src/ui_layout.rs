@@ -244,9 +244,51 @@ fn refresh_frame(hwnd: winapi::shared::windef::HWND) {
     }
 }
 
+/// Lets each of `labels` show its `&` access key the Windows way — the next letter underlined
+/// (while Alt is held, per the system setting), Alt+letter moving focus to the control after the
+/// label — instead of a literal "&". NWG creates every label with `SS_NOPREFIX`, which is right
+/// for labels showing data (file names may contain "&") but not for a dialog's field captions.
+pub fn show_label_mnemonics(labels: &[&nwg::Label]) {
+    use winapi::um::winuser::{GetWindowLongW, InvalidateRect, SetWindowLongW, GWL_STYLE};
+    for label in labels {
+        let Some(hwnd) = label.handle.hwnd() else { continue };
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            SetWindowLongW(hwnd, GWL_STYLE, with_mnemonics(style) as i32);
+            InvalidateRect(hwnd, std::ptr::null(), 1);
+        }
+    }
+}
+
+/// A static control's style with `&` access keys shown (`SS_NOPREFIX` cleared).
+fn with_mnemonics(style: u32) -> u32 {
+    style & !winapi::um::winuser::SS_NOPREFIX
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mnemonics_clear_only_the_no_prefix_style() {
+        use winapi::um::winuser::{SS_LEFT, SS_NOPREFIX, WS_VISIBLE};
+        assert_eq!(with_mnemonics(WS_VISIBLE | SS_NOPREFIX | SS_LEFT), WS_VISIBLE | SS_LEFT);
+        assert_eq!(with_mnemonics(WS_VISIBLE), WS_VISIBLE);
+    }
+
+    #[test]
+    fn a_label_shows_its_mnemonic_after_the_fix() {
+        use winapi::um::winuser::{GetWindowLongW, GWL_STYLE, SS_NOPREFIX};
+        nwg::init().unwrap();
+        let mut window = Default::default();
+        nwg::Window::builder().flags(nwg::WindowFlags::WINDOW).build(&mut window).unwrap();
+        let mut label = Default::default();
+        nwg::Label::builder().text("&Name:").parent(&window).build(&mut label).unwrap();
+        let style = || unsafe { GetWindowLongW(label.handle.hwnd().unwrap(), GWL_STYLE) as u32 };
+        assert_ne!(style() & SS_NOPREFIX, 0, "NWG's default");
+        show_label_mnemonics(&[&label]);
+        assert_eq!(style() & SS_NOPREFIX, 0);
+    }
 
     #[test]
     fn text_padding_centers_the_text() {

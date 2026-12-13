@@ -57,6 +57,22 @@ fn shorten_path(path: &str, max: usize) -> String {
     shortened(&tail)
 }
 
+// ---- Add from Library dialog ----
+pub const LIBRARY_DIALOG_DESIGNS: &str = "&Designs:";
+pub const LIBRARY_DIALOG_ADD: &str = "&Add";
+pub const LIBRARY_DIALOG_CANCEL: &str = "&Cancel";
+
+// ---- Paper Sizes dialog ----
+pub const PAPER_SIZES_LIST: &str = "&Paper sizes:";
+pub const PAPER_SIZES_DELETE: &str = "&Delete";
+/// Puts back every standard paper size that was deleted.
+pub const PAPER_SIZES_RESTORE: &str = "Restore &Standard Sizes";
+pub const PAPER_SIZES_NAME: &str = "&Name:";
+pub const PAPER_SIZES_WIDTH: &str = "&Width:";
+pub const PAPER_SIZES_HEIGHT: &str = "H&eight:";
+pub const PAPER_SIZES_ADD: &str = "&Add";
+pub const PAPER_SIZES_CLOSE: &str = "&Close";
+
 // ---- Settings dialog ----
 pub const SETTINGS_WINDOWED: &str = "&Windowed";
 pub const SETTINGS_FULLSCREEN: &str = "&Full screen";
@@ -67,6 +83,8 @@ pub const SETTINGS_CANCEL: &str = "&Cancel";
 // ---- Main window: Edit menu ----
 pub const EDIT_SETTINGS: &str = "&Settings...";
 pub const EDIT_ADD_COLLECTION: &str = "&Add Collection...";
+/// Edit > Paper Sizes...: the user's own paper sizes, kept in the central library.
+pub const EDIT_PAPER_SIZES: &str = "&Paper Sizes...";
 
 // ---- Main window: View menu (checkable pane toggles; no Windows-standard accelerator) ----
 pub const VIEW_LIBRARY_PANE: &str = "&Library Pane";
@@ -232,10 +250,14 @@ pub const ALBUM_VIEW_ADD_TEXT_AREA: &str = "Add &Text Area";
 pub const ALBUM_VIEW_DESIGN_MODE: &str = "De&sign Mode";
 
 // ---- Album window: the Designs strip's context menu, and the photo-area popup ----
-/// The Designs strip's context menu (Design mode). F2 is the Windows-standard rename key,
+/// The Designs strip's context menu (both modes; Rename and Delete Design only in Design mode). F2 is the Windows-standard rename key,
 /// wired in `album_shortcuts::resolve`.
 pub const ALBUM_DESIGN_RENAME: &str = "&Rename	F2";
 pub const ALBUM_DESIGN_DELETE: &str = "&Delete Design";
+/// Copies the design into the central design library, for use in any project's albums.
+pub const ALBUM_DESIGN_SAVE_TO_LIBRARY: &str = "Save to &Library";
+/// Opens the Add from Library dialog: copies a library design into this album.
+pub const ALBUM_DESIGN_ADD_FROM_LIBRARY: &str = "Add from L&ibrary...";
 pub const ALBUM_POPUP_DELETE: &str = "&Delete";
 /// The photo-area popup's border colour button: opens the standard Windows colour dialog.
 pub const ALBUM_POPUP_BORDER_COLOR: &str = "&Color...";
@@ -340,6 +362,26 @@ mod tests {
     }
 
     #[test]
+    fn paper_sizes_dialog_mnemonics_are_unique() {
+        let labels = [
+            PAPER_SIZES_LIST,
+            PAPER_SIZES_DELETE,
+            PAPER_SIZES_RESTORE,
+            PAPER_SIZES_NAME,
+            PAPER_SIZES_WIDTH,
+            PAPER_SIZES_HEIGHT,
+            PAPER_SIZES_ADD,
+            PAPER_SIZES_CLOSE,
+        ];
+        assert!(duplicates(&labels).is_empty());
+    }
+
+    #[test]
+    fn library_dialog_mnemonics_are_unique() {
+        assert!(duplicates(&[LIBRARY_DIALOG_DESIGNS, LIBRARY_DIALOG_ADD, LIBRARY_DIALOG_CANCEL]).is_empty());
+    }
+
+    #[test]
     fn settings_dialog_mnemonics_are_unique() {
         let labels = [SETTINGS_WINDOWED, SETTINGS_FULLSCREEN, SETTINGS_OPEN_LAST_PROJECT, SETTINGS_ACCEPT, SETTINGS_CANCEL];
         assert!(duplicates(&labels).is_empty());
@@ -354,7 +396,7 @@ mod tests {
     fn every_main_menu_has_unique_item_mnemonics() {
         for items in [
             &[FILE_NEW, FILE_OPEN, FILE_SAVE, FILE_SAVE_AS, FILE_RECENT, FILE_EXIT][..],
-            &[EDIT_SETTINGS, EDIT_ADD_COLLECTION][..],
+            &[EDIT_SETTINGS, EDIT_ADD_COLLECTION, EDIT_PAPER_SIZES][..],
             &[VIEW_LIBRARY_PANE, VIEW_PROPERTIES_PANE, VIEW_STATUS_BAR][..],
             &[
                 PROJECT_SCAN,
@@ -511,7 +553,7 @@ mod tests {
                 ALBUM_POP_OUT,
                 ALBUM_CLOSE,
             ][..],
-            &[ALBUM_DESIGN_RENAME, ALBUM_DESIGN_DELETE][..],
+            &[ALBUM_DESIGN_RENAME, ALBUM_DESIGN_DELETE, ALBUM_DESIGN_SAVE_TO_LIBRARY, ALBUM_DESIGN_ADD_FROM_LIBRARY][..],
             &[ALBUM_NEW_PAGE_DESIGN, ALBUM_NEW_SPREAD_DESIGN][..],
             &[ALBUM_REMOVE_PHOTO, ALBUM_REMOVE_PAGE, ALBUM_EXPORT][..],
             &[ALBUM_REMOVE_PAGE, ALBUM_EXPORT][..],

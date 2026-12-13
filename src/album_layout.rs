@@ -3,78 +3,88 @@
 //! page-flip controls do, and the canvas/ruler geometry. Nothing here touches NWG or Win32, so
 //! all of it is unit-tested directly; `album_view.rs` only paints and wires up what this decides.
 
-use crate::db::models::AlbumRecord;
+use crate::db::models::{AlbumRecord, PaperSize};
+use crate::paper_defaults;
 
-/// One paper size, in millimetres, portrait (width <= height).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PaperSize {
-    /// What `album_settings.paper_size` stores.
-    pub key: &'static str,
-    /// What the Paper size combo box shows.
-    pub label: &'static str,
-    pub width_mm: f64,
-    pub height_mm: f64,
+// ---- Paper lists ----
+//
+// Every paper size comes from the central settings database (`library::load_papers`); an album
+// keeps its own copy of the paper it's on (`AlbumRecord::paper`), so it renders and exports the
+// same wherever it's opened.
+
+/// One entry of a paper list (the Album window's Paper size combo, the album Export dialog).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaperChoice {
+    /// What the Paper size combo shows, e.g. "A4 (210 × 297 mm)".
+    pub label: String,
+    pub paper: PaperSize,
 }
 
-const fn paper(key: &'static str, label: &'static str, width_mm: f64, height_mm: f64) -> PaperSize {
-    PaperSize { key, label, width_mm, height_mm }
+impl PaperChoice {
+    pub fn new(paper: &PaperSize) -> PaperChoice {
+        PaperChoice { label: paper_label(paper), paper: paper.clone() }
+    }
 }
 
-/// Every international paper size: the ISO 216 A and B series, the ISO 269 C series, and the
-/// North American (ANSI) sizes, in the order the Paper size combo box lists them.
-pub const PAPER_SIZES: [PaperSize; 38] = [
-    paper("A0", "A0 (841 × 1189 mm)", 841.0, 1189.0),
-    paper("A1", "A1 (594 × 841 mm)", 594.0, 841.0),
-    paper("A2", "A2 (420 × 594 mm)", 420.0, 594.0),
-    paper("A3", "A3 (297 × 420 mm)", 297.0, 420.0),
-    paper("A4", "A4 (210 × 297 mm)", 210.0, 297.0),
-    paper("A5", "A5 (148 × 210 mm)", 148.0, 210.0),
-    paper("A6", "A6 (105 × 148 mm)", 105.0, 148.0),
-    paper("A7", "A7 (74 × 105 mm)", 74.0, 105.0),
-    paper("A8", "A8 (52 × 74 mm)", 52.0, 74.0),
-    paper("A9", "A9 (37 × 52 mm)", 37.0, 52.0),
-    paper("A10", "A10 (26 × 37 mm)", 26.0, 37.0),
-    paper("B0", "B0 (1000 × 1414 mm)", 1000.0, 1414.0),
-    paper("B1", "B1 (707 × 1000 mm)", 707.0, 1000.0),
-    paper("B2", "B2 (500 × 707 mm)", 500.0, 707.0),
-    paper("B3", "B3 (353 × 500 mm)", 353.0, 500.0),
-    paper("B4", "B4 (250 × 353 mm)", 250.0, 353.0),
-    paper("B5", "B5 (176 × 250 mm)", 176.0, 250.0),
-    paper("B6", "B6 (125 × 176 mm)", 125.0, 176.0),
-    paper("B7", "B7 (88 × 125 mm)", 88.0, 125.0),
-    paper("B8", "B8 (62 × 88 mm)", 62.0, 88.0),
-    paper("B9", "B9 (44 × 62 mm)", 44.0, 62.0),
-    paper("B10", "B10 (31 × 44 mm)", 31.0, 44.0),
-    paper("C0", "C0 (917 × 1297 mm)", 917.0, 1297.0),
-    paper("C1", "C1 (648 × 917 mm)", 648.0, 917.0),
-    paper("C2", "C2 (458 × 648 mm)", 458.0, 648.0),
-    paper("C3", "C3 (324 × 458 mm)", 324.0, 458.0),
-    paper("C4", "C4 (229 × 324 mm)", 229.0, 324.0),
-    paper("C5", "C5 (162 × 229 mm)", 162.0, 229.0),
-    paper("C6", "C6 (114 × 162 mm)", 114.0, 162.0),
-    paper("C7", "C7 (81 × 114 mm)", 81.0, 114.0),
-    paper("C8", "C8 (57 × 81 mm)", 57.0, 81.0),
-    paper("C9", "C9 (40 × 57 mm)", 40.0, 57.0),
-    paper("C10", "C10 (28 × 40 mm)", 28.0, 40.0),
-    paper("LETTER", "Letter (8.5 × 11 in)", 215.9, 279.4),
-    paper("LEGAL", "Legal (8.5 × 14 in)", 215.9, 355.6),
-    paper("TABLOID", "Tabloid / Ledger (11 × 17 in)", 279.4, 431.8),
-    paper("EXECUTIVE", "Executive (7.25 × 10.5 in)", 184.15, 266.7),
-    paper("STATEMENT", "Statement (5.5 × 8.5 in)", 139.7, 215.9),
-];
-
-/// The paper size a new album starts with.
-pub const DEFAULT_PAPER_KEY: &str = "A4";
-
-/// The paper size stored as `key`, or A4 for an unknown key (so a hand-edited database never
-/// leaves the album unpaintable).
-pub fn paper_size(key: &str) -> &'static PaperSize {
-    paper_index(key).map(|i| &PAPER_SIZES[i]).unwrap_or_else(|| paper_size(DEFAULT_PAPER_KEY))
+/// A paper's name with its portrait size, e.g. "A4 (210 × 297 mm)".
+pub fn paper_label(paper: &PaperSize) -> String {
+    format!("{} ({} \u{d7} {} mm)", paper.name, format_margin(paper.width_mm), format_margin(paper.height_mm))
 }
 
-/// The position of `key` in `PAPER_SIZES` (the combo box's selection index).
-pub fn paper_index(key: &str) -> Option<usize> {
-    PAPER_SIZES.iter().position(|p| p.key.eq_ignore_ascii_case(key))
+/// A paper's portrait (width, height) in mm.
+pub fn portrait_mm(paper: &PaperSize) -> (f64, f64) {
+    (paper.width_mm, paper.height_mm)
+}
+
+/// Every paper an album can be put on, in list order: the database's `papers`, then — so it can
+/// still be shown and kept — the album's own paper when the database doesn't have it.
+pub fn paper_choices(papers: &[PaperSize], album: Option<&AlbumRecord>) -> Vec<PaperChoice> {
+    let mut choices: Vec<PaperChoice> = papers.iter().map(PaperChoice::new).collect();
+    let own = album.map(album_paper);
+    if let Some(own) = own {
+        if !choices.iter().any(|c| c.paper.key == own.key) {
+            choices.push(PaperChoice::new(&own));
+        }
+    }
+    choices
+}
+
+/// The paper `album` is on: its own copy, else the standard paper its key names, else A4 (so a
+/// hand-edited database never leaves the album unpaintable).
+pub fn album_paper(album: &AlbumRecord) -> PaperSize {
+    album
+        .paper
+        .clone()
+        .or_else(|| paper_defaults::default_for_key(&album.paper_size))
+        .unwrap_or_else(paper_defaults::default_paper)
+}
+
+/// The smallest and largest side (mm) of a paper size the user may define.
+pub const PAPER_MIN_MM: f64 = 50.0;
+pub const PAPER_MAX_MM: f64 = 2000.0;
+
+/// Checks a new paper size from Edit > Paper Sizes...: a name not already used (`taken`, every
+/// paper size's name, compared ignoring case), and a width and height (`.` or `,` as the decimal
+/// separator) between `PAPER_MIN_MM` and `PAPER_MAX_MM`. Returns the name and the portrait size
+/// (the shorter side first), or what's wrong.
+pub fn parse_paper_size(name: &str, width: &str, height: &str, taken: &[String]) -> Result<(String, f64, f64), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a name for the paper size.".to_string());
+    }
+    if taken.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        return Err(format!("There is already a paper size called \"{name}\"."));
+    }
+    let side = |text: &str| -> Result<f64, String> {
+        let value: f64 = text.trim().replace(',', ".").parse().map_err(|_| "Enter the width and height in mm.".to_string())?;
+        if value.is_finite() && (PAPER_MIN_MM..=PAPER_MAX_MM).contains(&value) {
+            Ok(value)
+        } else {
+            Err(format!("Width and height must be between {PAPER_MIN_MM} and {PAPER_MAX_MM} mm."))
+        }
+    };
+    let (w, h) = (side(width)?, side(height)?);
+    Ok((name.to_string(), w.min(h), w.max(h)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,11 +112,11 @@ impl Orientation {
     }
 }
 
-/// One page's (width, height) in millimetres: the paper's portrait size, swapped for landscape.
-pub fn page_dimensions_mm(paper: &PaperSize, orientation: Orientation) -> (f64, f64) {
+/// One page's (width, height) in millimetres: a paper's portrait size, swapped for landscape.
+pub fn oriented(portrait_mm: (f64, f64), orientation: Orientation) -> (f64, f64) {
     match orientation {
-        Orientation::Portrait => (paper.width_mm, paper.height_mm),
-        Orientation::Landscape => (paper.height_mm, paper.width_mm),
+        Orientation::Portrait => portrait_mm,
+        Orientation::Landscape => (portrait_mm.1, portrait_mm.0),
     }
 }
 
@@ -285,7 +295,7 @@ pub fn spread_label(spread: Spread, page_count: i64) -> String {
 
 /// The page size `album` currently uses, in millimetres.
 pub fn album_page_mm(album: &AlbumRecord) -> (f64, f64) {
-    page_dimensions_mm(paper_size(&album.paper_size), Orientation::from_key(&album.orientation))
+    oriented(portrait_mm(&album_paper(album)), Orientation::from_key(&album.orientation))
 }
 
 /// The spread `album.current_page` is on.
@@ -307,8 +317,9 @@ fn normalized(mut album: AlbumRecord) -> AlbumRecord {
     album
 }
 
-pub fn with_paper(album: &AlbumRecord, paper_key: &str) -> AlbumRecord {
-    normalized(AlbumRecord { paper_size: paper_size(paper_key).key.to_string(), ..album.clone() })
+/// The album on `paper`, which is copied onto it (`AlbumRecord::paper`).
+pub fn with_paper(album: &AlbumRecord, paper: &PaperSize) -> AlbumRecord {
+    normalized(AlbumRecord { paper_size: paper.key.clone(), paper: Some(paper.clone()), ..album.clone() })
 }
 
 pub fn with_orientation(album: &AlbumRecord, orientation: Orientation) -> AlbumRecord {
@@ -627,46 +638,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn iso_and_ansi_paper_sizes_have_their_standard_dimensions() {
-        let size = |key: &str| (paper_size(key).width_mm, paper_size(key).height_mm);
-        assert_eq!(size("A4"), (210.0, 297.0));
-        assert_eq!(size("A0"), (841.0, 1189.0));
-        assert_eq!(size("A10"), (26.0, 37.0));
-        assert_eq!(size("B5"), (176.0, 250.0));
-        assert_eq!(size("C4"), (229.0, 324.0));
-        assert_eq!(size("LETTER"), (215.9, 279.4));
-        assert_eq!(size("LEGAL"), (215.9, 355.6));
-        assert_eq!(size("TABLOID"), (279.4, 431.8));
-    }
-
-    #[test]
-    fn every_paper_size_is_portrait_and_has_a_unique_key() {
-        for (i, paper) in PAPER_SIZES.iter().enumerate() {
-            assert!(paper.width_mm <= paper.height_mm, "{}", paper.key);
-            assert_eq!(paper_index(paper.key), Some(i), "{}", paper.key);
-        }
-    }
-
-    #[test]
-    fn the_iso_series_are_complete_from_0_to_10() {
-        for series in ["A", "B", "C"] {
-            for n in 0..=10 {
-                assert!(paper_index(&format!("{series}{n}")).is_some(), "{series}{n}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_unknown_paper_key_falls_back_to_a4() {
-        assert_eq!(paper_size("nonsense").key, "A4");
-        assert_eq!(paper_size("a5").key, "A5");
-    }
-
-    #[test]
     fn landscape_swaps_width_and_height() {
-        let a4 = paper_size("A4");
-        assert_eq!(page_dimensions_mm(a4, Orientation::Portrait), (210.0, 297.0));
-        assert_eq!(page_dimensions_mm(a4, Orientation::Landscape), (297.0, 210.0));
+        assert_eq!(oriented((210.0, 297.0), Orientation::Portrait), (210.0, 297.0));
+        assert_eq!(oriented((210.0, 297.0), Orientation::Landscape), (297.0, 210.0));
     }
 
     #[test]
@@ -897,7 +871,62 @@ mod tests {
             settings_locked: false,
             default_border_width_mm: 0.0,
             default_corner_radius_mm: 0.0,
+            paper: Some(paper_defaults::default_paper()),
         }
+    }
+
+    fn builtin(key: &str) -> PaperSize {
+        paper_defaults::default_for_key(key).unwrap()
+    }
+
+    fn photo_book() -> PaperSize {
+        PaperSize { key: "custom:1".into(), name: "Photo book".into(), width_mm: 200.0, height_mm: 250.0 }
+    }
+
+    #[test]
+    fn the_paper_list_is_the_databases_with_labels() {
+        let choices = paper_choices(&[builtin("A4"), photo_book()], None);
+        assert_eq!(choices.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["A4 (210 \u{d7} 297 mm)", "Photo book (200 \u{d7} 250 mm)"]);
+    }
+
+    #[test]
+    fn an_albums_own_paper_is_listed_even_when_the_database_lacks_it() {
+        let on_book = with_paper(&album(), &photo_book());
+        assert_eq!(paper_choices(&[builtin("A4")], Some(&on_book)).last().unwrap().paper.key, "custom:1");
+        // Listed once when the database has it too.
+        assert_eq!(paper_choices(&[photo_book()], Some(&on_book)).len(), 1);
+    }
+
+    #[test]
+    fn an_album_keeps_its_own_copy_of_its_paper() {
+        let on_book = with_paper(&album(), &photo_book());
+        assert_eq!(on_book.paper_size, "custom:1");
+        assert_eq!(on_book.paper, Some(photo_book()));
+        assert_eq!(album_page_mm(&on_book), (200.0, 250.0));
+        assert_eq!(album_page_mm(&with_orientation(&on_book, Orientation::Landscape)), (250.0, 200.0));
+        let on_a3 = with_paper(&on_book, &builtin("A3"));
+        assert_eq!((on_a3.paper_size.as_str(), on_a3.paper.clone()), ("A3", Some(builtin("A3"))));
+        assert_eq!(album_page_mm(&on_a3), (297.0, 420.0));
+    }
+
+    #[test]
+    fn an_album_without_a_copy_uses_its_standard_paper_or_a4() {
+        let letter = AlbumRecord { paper_size: "LETTER".into(), paper: None, ..album() };
+        assert_eq!(album_page_mm(&letter), (215.9, 279.4));
+        let lost = AlbumRecord { paper_size: "custom:gone".into(), paper: None, ..album() };
+        assert_eq!(album_page_mm(&lost), (210.0, 297.0));
+    }
+
+    #[test]
+    fn a_new_paper_size_is_checked_and_turned_portrait() {
+        assert_eq!(parse_paper_size(" Square ", "300", "300", &[]), Ok(("Square".to_string(), 300.0, 300.0)));
+        assert_eq!(parse_paper_size("Wide", "300,5", "200", &[]), Ok(("Wide".to_string(), 200.0, 300.5)));
+        assert!(parse_paper_size("", "200", "300", &[]).is_err());
+        assert!(parse_paper_size("a4", "200", "300", &["A4".to_string()]).is_err(), "an existing name");
+        assert_eq!(parse_paper_size("A4", "210", "297", &[]), Ok(("A4".to_string(), 210.0, 297.0)), "a deleted standard size can be added back");
+        assert!(parse_paper_size("Tiny", "10", "300", &[]).is_err());
+        assert!(parse_paper_size("Huge", "200", "5000", &[]).is_err());
+        assert!(parse_paper_size("Text", "abc", "300", &[]).is_err());
     }
 
     fn showing(page_count: i64, double_sided: bool, current_page: i64) -> AlbumRecord {
@@ -962,7 +991,7 @@ mod tests {
         let locked = with_settings_locked(&album(), true);
         assert!(locked.settings_locked);
         for changed in [
-            with_paper(&locked, "LETTER"),
+            with_paper(&locked, &builtin("LETTER")),
             with_orientation(&locked, Orientation::Landscape),
             with_margin(&locked, 15.0),
             with_page_limit(&locked, Some(4)),
@@ -991,7 +1020,7 @@ mod tests {
     #[test]
     fn an_unlocked_album_allows_every_settings_change() {
         let open = album();
-        assert!(locked_change_allowed(&open, &with_paper(&open, "LETTER")));
+        assert!(locked_change_allowed(&open, &with_paper(&open, &builtin("LETTER"))));
         assert!(locked_change_allowed(&open, &with_double_sided(&open, false)));
         assert!(locked_change_allowed(&open, &with_settings_locked(&open, true)));
         assert!(locked_change_allowed(&open, &with_default_border_width(&open, 2.0)));
@@ -1010,7 +1039,7 @@ mod tests {
         assert_eq!((set.default_border_width_mm, set.default_corner_radius_mm), (1.5, 4.0));
         // A smaller paper caps them at half its shorter side, as it caps the safe margin.
         let big = with_default_corner_radius(&album(), 100.0);
-        assert_eq!(with_paper(&big, "A10").default_corner_radius_mm, 13.0);
+        assert_eq!(with_paper(&big, &builtin("A10")).default_corner_radius_mm, 13.0);
     }
 
     #[test]
@@ -1073,7 +1102,7 @@ mod tests {
     #[test]
     fn a_smaller_paper_clamps_a_margin_that_no_longer_fits() {
         let wide = AlbumRecord { margin_mm: 50.0, ..album() };
-        let tiny = with_paper(&wide, "A10");
+        let tiny = with_paper(&wide, &builtin("A10"));
         assert_eq!(tiny.paper_size, "A10");
         assert_eq!(tiny.margin_mm, max_margin_mm((26.0, 37.0)));
     }

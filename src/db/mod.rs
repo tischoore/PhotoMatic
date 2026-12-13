@@ -9,6 +9,7 @@ pub mod models;
 mod project_settings;
 mod text_areas;
 
+pub use albums::new_guid;
 pub use collections::DEFAULT_COLLECTION_DESCRIPTION;
 pub use events::{EventThresholds, MergePlan};
 
@@ -29,12 +30,17 @@ pub struct ProjectDb {
 /// The schema version that added default designs (migration 0024).
 const DEFAULT_DESIGNS_SCHEMA: i64 = 24;
 
+/// The schema version from which every album keeps its own copy of its paper (migration 0027).
+const PAPER_COPIES_SCHEMA: i64 = 27;
+
 #[derive(Debug)]
 pub enum DbError {
     Sqlite(rusqlite::Error),
     Migration(rusqlite_migration::Error),
     /// A change the data rules don't allow (e.g. deleting a default design).
     Refused(&'static str),
+    /// A file-system step around the database (e.g. creating its folder).
+    Io(std::io::Error),
 }
 
 impl fmt::Display for DbError {
@@ -43,6 +49,7 @@ impl fmt::Display for DbError {
             DbError::Sqlite(err) => write!(f, "{err}"),
             DbError::Migration(err) => write!(f, "{err}"),
             DbError::Refused(reason) => write!(f, "{reason}"),
+            DbError::Io(err) => write!(f, "{err}"),
         }
     }
 }
@@ -50,6 +57,12 @@ impl fmt::Display for DbError {
 impl From<rusqlite::Error> for DbError {
     fn from(err: rusqlite::Error) -> Self {
         DbError::Sqlite(err)
+    }
+}
+
+impl From<std::io::Error> for DbError {
+    fn from(err: std::io::Error) -> Self {
+        DbError::Io(err)
     }
 }
 
@@ -74,6 +87,10 @@ impl ProjectDb {
             for album in albums::list_albums(&conn)? {
                 designs::ensure_defaults(&conn, &album)?;
             }
+        }
+        // Albums from before paper copies get one, once, on the upgrade.
+        if version < PAPER_COPIES_SCHEMA {
+            albums::fill_in_paper_copies(&conn)?;
         }
         Ok(ProjectDb { conn })
     }
@@ -355,6 +372,11 @@ impl ProjectDb {
     }
 
     /// Renames a design — the strip's Rename.
+    /// Adds a design with copied photo areas (`designs::create_design_with_areas`).
+    pub fn create_design_with_areas(&self, album_id: i64, kind: &str, name: &str, areas: &[models::DesignAreaRecord]) -> Result<i64, DbError> {
+        designs::create_design_with_areas(&self.conn, album_id, kind, name, areas)
+    }
+
     pub fn rename_design(&self, design_id: i64, name: &str) -> Result<(), DbError> {
         designs::rename_design(&self.conn, design_id, name)
     }
@@ -618,7 +640,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 25);
+        assert_eq!(db.schema_version().unwrap(), 27);
     }
 
     #[test]

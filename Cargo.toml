@@ -2,6 +2,8 @@
 name = "photomatic"
 version = "0.1.0"
 edition = "2021"
+# Two programs (src/main.rs, src/bin/): plain `cargo run` starts PhotoMatic.
+default-run = "photomatic"
 
 [dependencies]
 native-windows-gui = "1.0.13"

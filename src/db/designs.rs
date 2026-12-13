@@ -72,6 +72,19 @@ pub fn list_designs(conn: &Connection, album_id: i64) -> Result<Vec<DesignRecord
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
 }
 
+/// Adds a design called `name` of `kind` to `album_id` with the given photo areas (their `id`,
+/// `guid` and `design_id` are replaced: each gets a new row and GUID in the new design), in one
+/// transaction — a design copied in from the design library. Returns the new design's id.
+pub fn create_design_with_areas(conn: &Connection, album_id: i64, kind: &str, name: &str, areas: &[DesignAreaRecord]) -> Result<i64, DbError> {
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    let id = insert_design(&tx, album_id, kind, name, false)?;
+    for area in areas {
+        create_area(&tx, &DesignAreaRecord { design_id: id, ..area.clone() })?;
+    }
+    tx.commit().map_err(DbError::Sqlite)?;
+    Ok(id)
+}
+
 /// Renames a design (the caller has already trimmed `name`; `album_designs::parse_design_name`).
 pub fn rename_design(conn: &Connection, design_id: i64, name: &str) -> Result<(), DbError> {
     conn.execute("UPDATE album_designs SET name = ?2 WHERE id = ?1", rusqlite::params![design_id, name]).map_err(DbError::Sqlite)?;
@@ -415,6 +428,38 @@ mod tests {
         assert_eq!(spread_designs(&conn, id).unwrap(), [(1, default_page), (2, mine), (4, default_spread)]);
         // The defaults come first in the strip, then the others in the order made.
         assert_eq!(designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Default Page", "Default Spread", "Design 1", "Design 2"]);
+    }
+
+    #[test]
+    fn a_design_can_be_created_with_copied_areas() {
+        let (conn, id) = album();
+        let source = create_design(&conn, id, "page").unwrap();
+        let template = DesignAreaRecord {
+            id: 0,
+            guid: String::new(),
+            design_id: 0,
+            center_x_mm: 50.0,
+            center_y_mm: 60.0,
+            width_mm: 30.0,
+            height_mm: 20.0,
+            rotation_deg: 10.0,
+            layer: 3,
+            letter_order: 1,
+            corner_radius_mm: 2.0,
+            border_width_mm: 0.5,
+            border_color: 0xFF0000,
+        };
+        create_area(&conn, &DesignAreaRecord { design_id: source, ..template.clone() }).unwrap();
+
+        let copy = create_design_with_areas(&conn, id, "page", "From Library", &[template.clone(), template.clone()]).unwrap();
+
+        let design = list_designs(&conn, id).unwrap().into_iter().find(|d| d.id == copy).unwrap();
+        assert_eq!((design.name.as_str(), design.kind.as_str(), design.is_default), ("From Library", "page", false));
+        let areas = list_design_areas(&conn, copy).unwrap();
+        assert_eq!(areas.len(), 2);
+        assert_ne!(areas[0].guid, areas[1].guid);
+        assert!(areas.iter().all(|a| a.design_id == copy && !a.guid.is_empty()));
+        assert_eq!(DesignAreaRecord { id: 0, guid: String::new(), design_id: 0, ..areas[0].clone() }, template);
     }
 
     #[test]

@@ -14,7 +14,12 @@ use crate::ui_labels;
 /// `nwg::FileDialog`). `suggested` prefills the file box; `album_mm` is the album's page size,
 /// which the Paper size choices must share the aspect ratio of. The handle's `join()` yields
 /// `Some(AlbumExportOptions)` when Export was chosen, `None` on Cancel/Esc/close.
-pub fn open(suggested: PathBuf, album_mm: (f64, f64), sender: nwg::NoticeSender) -> thread::JoinHandle<Option<AlbumExportOptions>> {
+pub fn open(
+    suggested: PathBuf,
+    album_mm: (f64, f64),
+    papers: Vec<crate::album_layout::PaperChoice>,
+    sender: nwg::NoticeSender,
+) -> thread::JoinHandle<Option<AlbumExportOptions>> {
     thread::spawn(move || {
         unsafe {
             winapi::um::combaseapi::CoInitializeEx(std::ptr::null_mut(), winapi::um::objbase::COINIT_APARTMENTTHREADED);
@@ -23,9 +28,10 @@ pub fn open(suggested: PathBuf, album_mm: (f64, f64), sender: nwg::NoticeSender)
         let dialog = AlbumExportDialog::build_ui(Default::default()).expect("Failed to build the Export Album dialog");
         crate::dark_mode::apply_title_bar(&dialog.window, crate::dark_mode::apps_use_dark_theme());
         crate::ui_layout::fix_text_input_frames(&dialog.window.handle);
+        crate::ui_layout::show_label_mnemonics(&[&dialog.file_label, &dialog.paper_label, &dialog.width_label, &dialog.height_label]);
         dialog.file_input.set_text(&suggested.to_string_lossy());
         dialog.quality_low.set_check_state(nwg::RadioButtonState::Checked);
-        dialog.fill_paper_sizes(album_mm);
+        dialog.fill_paper_sizes(album_mm, &papers);
         bind_dialog_keys(&dialog.window, &dialog.export_btn);
         dialog.file_input.set_focus();
 
@@ -173,9 +179,9 @@ impl AlbumExportDialog {
 
     /// Fills the Paper size combo with the sizes sharing `album_mm`'s aspect ratio (the album's
     /// own one marked and selected), then Custom.
-    fn fill_paper_sizes(&self, album_mm: (f64, f64)) {
+    fn fill_paper_sizes(&self, album_mm: (f64, f64), papers: &[crate::album_layout::PaperChoice]) {
         self.album_mm.set(album_mm);
-        let matches = album_export::matching_paper_sizes(album_mm);
+        let matches = album_export::matching_paper_sizes(album_mm, papers);
         let own = matches.iter().position(|(_, size)| close_to(*size, album_mm));
         let mut labels: Vec<String> = matches
             .iter()
@@ -360,7 +366,8 @@ mod tests {
         nwg::init().unwrap();
         let dialog = AlbumExportDialog::build_ui(Default::default()).unwrap();
         dialog.window.set_visible(false);
-        dialog.fill_paper_sizes((210.0, 297.0));
+        let standard: Vec<_> = crate::paper_defaults::DEFAULT_PAPER_SIZES.iter().map(|p| p.to_paper()).collect();
+        dialog.fill_paper_sizes((210.0, 297.0), &crate::album_layout::paper_choices(&standard, None));
         let items = dialog.paper_combo.collection().clone();
         assert!(items[3].starts_with("A3 "), "{items:?}");
         assert!(items[4].starts_with("A4 ") && items[4].ends_with(album_export::ALBUM_SIZE_SUFFIX));

@@ -3,12 +3,12 @@
 
 use rusqlite::{Connection, OptionalExtension};
 
-use super::models::AlbumRecord;
+use super::models::{AlbumRecord, PaperSize};
 use super::DbError;
 
 const ALBUM_COLUMNS: &str =
     "id, guid, collection_id, name, paper_size, orientation, margin_mm, page_count, page_limit, double_sided, current_page, settings_locked, \
-     default_border_width_mm, default_corner_radius_mm";
+     default_border_width_mm, default_corner_radius_mm, paper_name, paper_width_mm, paper_height_mm";
 
 fn map_album_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumRecord> {
     Ok(AlbumRecord {
@@ -26,7 +26,29 @@ fn map_album_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AlbumRecord> {
         settings_locked: row.get(11)?,
         default_border_width_mm: row.get(12)?,
         default_corner_radius_mm: row.get(13)?,
+        paper: paper_from_columns(row.get(4)?, row.get(14)?, row.get(15)?, row.get(16)?),
     })
+}
+
+/// The album's own copy of its paper from its columns, when all three are set.
+fn paper_from_columns(key: String, name: Option<String>, width_mm: Option<f64>, height_mm: Option<f64>) -> Option<PaperSize> {
+    Some(PaperSize { key, name: name?, width_mm: width_mm?, height_mm: height_mm? })
+}
+
+/// Gives every album without its own copy of its paper (from before these copies) the standard
+/// paper its key names, or A4 — so an older project renders the same whatever paper sizes the
+/// central database has. Run once on the upgrade (`ProjectDb::open`).
+pub fn fill_in_paper_copies(conn: &Connection) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction()?;
+    for album in list_albums(&tx)?.into_iter().filter(|a| a.paper.is_none()) {
+        let paper = crate::paper_defaults::default_for_key(&album.paper_size).unwrap_or_else(crate::paper_defaults::default_paper);
+        tx.execute(
+            "UPDATE album_settings SET paper_size = ?2, paper_name = ?3, paper_width_mm = ?4, paper_height_mm = ?5 WHERE id = ?1",
+            rusqlite::params![album.id, paper.key, paper.name, paper.width_mm, paper.height_mm],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// A GUID's standard lower-case, hyphenated text form, e.g.
@@ -57,13 +79,15 @@ pub fn new_guid() -> String {
     format_guid(&guid)
 }
 
-/// Creates an album for `collection_id` with every other setting at its default (A4,
-/// portrait, 10 mm safe margin, no page limit, double-sided, one page) and a new GUID —
-/// backs the collection context menu's Create Album. Returns the new album's id.
+/// Creates an album for `collection_id` with every other setting at its default (A4, with its
+/// own copy of that paper, portrait, 10 mm safe margin, no page limit, double-sided, one page)
+/// and a new GUID — backs the collection context menu's Create Album. Returns the new album's id.
 pub fn create_album(conn: &Connection, collection_id: i64, name: &str) -> Result<i64, DbError> {
+    let paper = crate::paper_defaults::default_paper();
     conn.execute(
-        "INSERT INTO album_settings (guid, collection_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![new_guid(), collection_id, name, chrono::Utc::now()],
+        "INSERT INTO album_settings (guid, collection_id, name, created_at, paper_size, paper_name, paper_width_mm, paper_height_mm) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        rusqlite::params![new_guid(), collection_id, name, chrono::Utc::now(), paper.key, paper.name, paper.width_mm, paper.height_mm],
     )
     .map_err(DbError::Sqlite)?;
     Ok(conn.last_insert_rowid())
@@ -97,7 +121,9 @@ pub fn list_albums_for_collection(conn: &Connection, collection_id: i64) -> Resu
 pub fn update_album(conn: &Connection, album: &AlbumRecord) -> Result<(), DbError> {
     conn.execute(
         "UPDATE album_settings SET name = ?2, paper_size = ?3, orientation = ?4, margin_mm = ?5, page_count = ?6, \
-         page_limit = ?7, double_sided = ?8, current_page = ?9, settings_locked = ?10,          default_border_width_mm = ?11, default_corner_radius_mm = ?12 WHERE id = ?1",
+         page_limit = ?7, double_sided = ?8, current_page = ?9, settings_locked = ?10, \
+         default_border_width_mm = ?11, default_corner_radius_mm = ?12, paper_name = ?13, \
+         paper_width_mm = ?14, paper_height_mm = ?15 WHERE id = ?1",
         rusqlite::params![
             album.id,
             album.name,
@@ -111,6 +137,9 @@ pub fn update_album(conn: &Connection, album: &AlbumRecord) -> Result<(), DbErro
             album.settings_locked,
             album.default_border_width_mm,
             album.default_corner_radius_mm,
+            album.paper.as_ref().map(|p| p.name.clone()),
+            album.paper.as_ref().map(|p| p.width_mm),
+            album.paper.as_ref().map(|p| p.height_mm),
         ],
     )
     .map_err(DbError::Sqlite)?;
@@ -209,6 +238,36 @@ mod tests {
     }
 
     #[test]
+    fn an_album_keeps_its_own_copy_of_its_paper() {
+        let (conn, collection_id) = migrated_conn_with_collection();
+        let id = create_album(&conn, collection_id, "A").unwrap();
+        let mut album = get_album(&conn, id).unwrap().unwrap();
+        assert_eq!(album.paper, Some(crate::paper_defaults::default_paper()), "a new album is on its own copy of A4");
+
+        let paper = PaperSize { key: "custom:abc".into(), name: "Photo book".into(), width_mm: 200.0, height_mm: 250.0 };
+        album.paper_size = paper.key.clone();
+        album.paper = Some(paper.clone());
+        update_album(&conn, &album).unwrap();
+        assert_eq!(get_album(&conn, id).unwrap().unwrap().paper, Some(paper));
+    }
+
+    #[test]
+    fn an_older_album_gets_a_copy_of_its_standard_paper() {
+        let (conn, collection_id) = migrated_conn_with_collection();
+        let letter = create_album(&conn, collection_id, "Letter").unwrap();
+        let lost = create_album(&conn, collection_id, "Lost").unwrap();
+        conn.execute("UPDATE album_settings SET paper_size = 'LETTER', paper_name = NULL WHERE id = ?1", [letter]).unwrap();
+        conn.execute("UPDATE album_settings SET paper_size = 'custom:gone', paper_name = NULL WHERE id = ?1", [lost]).unwrap();
+        assert_eq!(get_album(&conn, letter).unwrap().unwrap().paper, None);
+
+        fill_in_paper_copies(&conn).unwrap();
+
+        assert_eq!(get_album(&conn, letter).unwrap().unwrap().paper, crate::paper_defaults::default_for_key("LETTER"));
+        let lost = get_album(&conn, lost).unwrap().unwrap();
+        assert_eq!((lost.paper_size.as_str(), lost.paper), ("A4", Some(crate::paper_defaults::default_paper())));
+    }
+
+    #[test]
     fn every_album_gets_its_own_guid() {
         let (conn, collection_id) = migrated_conn_with_collection();
         let a = create_album(&conn, collection_id, "A").unwrap();
@@ -223,6 +282,7 @@ mod tests {
         let mut album = get_album(&conn, id).unwrap().unwrap();
         album.name = "Renamed".to_string();
         album.paper_size = "LETTER".to_string();
+        album.paper = crate::paper_defaults::default_for_key("LETTER");
         album.orientation = "landscape".to_string();
         album.margin_mm = 12.5;
         album.page_count = 8;

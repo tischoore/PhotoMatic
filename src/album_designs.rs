@@ -634,6 +634,25 @@ pub fn rescale(area: &DesignAreaRecord, kind: DesignKind, old_page_mm: (f64, f64
     with_geom(&scaled_record, fit_into(&scaled, design_extent(kind, new_page_mm)))
 }
 
+// ---- The design library ----
+
+/// A library design's areas, saved on a `from_page_mm` page, as photo areas of the album design
+/// `design_id` of `kind` on the album's `to_page_mm` page: scaled exactly as a paper change
+/// scales them (`rescale`), so a design keeps its layout on any paper.
+pub fn from_library(areas: &[DesignAreaRecord], kind: DesignKind, from_page_mm: (f64, f64), to_page_mm: (f64, f64), design_id: i64) -> Vec<DesignAreaRecord> {
+    areas
+        .iter()
+        .map(|a| DesignAreaRecord { design_id, ..rescale(a, kind, from_page_mm, to_page_mm) })
+        .collect()
+}
+
+/// The library designs an album can use: those of a kind it has (`design_kinds_offered`) — a
+/// single-sided album has no spreads.
+pub fn usable_library_designs(designs: &[crate::library::LibraryDesign], double_sided: bool) -> Vec<crate::library::LibraryDesign> {
+    let kinds = design_kinds_offered(double_sided);
+    designs.iter().filter(|d| kinds.contains(&DesignKind::from_key(&d.kind))).cloned().collect()
+}
+
 // ---- Paint order ----
 
 /// What the canvas and the Designs strip thumbnails draw, bottom to top.
@@ -1332,9 +1351,39 @@ pub fn decode_bucket(size_px: (f64, f64)) -> u32 {
     longest.log2().ceil().exp2() as u32
 }
 
+/// Which commands of the Designs strip's context menu are available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripMenuState {
+    pub rename: bool,
+    pub delete: bool,
+    pub save_to_library: bool,
+}
+
+/// The strip's context menu for a right-click in `design_mode` (else Album mode) on a design
+/// (`on_design`; else New Design or empty space), `is_default` if it's a default design. Designs
+/// are renamed and deleted only in Design mode, and a default design can't be deleted; Save to
+/// Library works on any design in either mode, and Add from Library is always available.
+pub fn strip_menu_state(design_mode: bool, on_design: bool, is_default: bool) -> StripMenuState {
+    StripMenuState {
+        rename: design_mode && on_design,
+        delete: design_mode && on_design && !is_default,
+        save_to_library: on_design,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strip_menu_offers_the_library_in_both_modes() {
+        let state = |d, o, f| strip_menu_state(d, o, f);
+        assert_eq!(state(true, true, false), StripMenuState { rename: true, delete: true, save_to_library: true });
+        assert_eq!(state(true, true, true), StripMenuState { rename: true, delete: false, save_to_library: true }, "a default design");
+        assert_eq!(state(false, true, false), StripMenuState { rename: false, delete: false, save_to_library: true }, "Album mode");
+        assert_eq!(state(true, false, false), StripMenuState { rename: false, delete: false, save_to_library: false }, "New Design or empty space");
+        assert_eq!(state(false, false, false), StripMenuState { rename: false, delete: false, save_to_library: false });
+    }
 
     const A4: (f64, f64) = (210.0, 297.0);
 
@@ -1672,6 +1721,34 @@ mod tests {
         let a = DesignAreaRecord { rotation_deg: 30.0, ..area(1, (105.0, 60.0), (150.0, 100.0), 1, 0) };
         let scaled = rescale(&a, DesignKind::Page, A4, (297.0, 210.0));
         assert!(fits(&geom(&scaled), (297.0, 210.0)));
+    }
+
+    // ---- the design library ----
+
+    #[test]
+    fn a_library_design_scales_to_the_albums_page_and_joins_its_design() {
+        let a = area(5, (105.0, 148.5), (100.0, 50.0), 2, 1);
+        let placed = from_library(&[a.clone()], DesignKind::Page, A4, (297.0, 420.0), 42);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].design_id, 42);
+        assert_eq!((placed[0].layer, placed[0].letter_order), (2, 1));
+        assert_eq!(geom(&placed[0]), geom(&rescale(&a, DesignKind::Page, A4, (297.0, 420.0))));
+    }
+
+    #[test]
+    fn a_library_design_on_the_same_paper_is_unchanged() {
+        let a = area(5, (60.0, 80.0), (40.0, 30.0), 1, 0);
+        let placed = from_library(&[a.clone()], DesignKind::Page, A4, A4, 9);
+        assert!(close(geom(&placed[0]).center, (60.0, 80.0)));
+        assert!(close(geom(&placed[0]).size, (40.0, 30.0)));
+    }
+
+    #[test]
+    fn a_single_sided_album_is_offered_only_page_designs() {
+        let lib = |id: i64, kind: &str| crate::library::LibraryDesign { id, name: format!("D{id}"), kind: kind.into(), page_mm: A4, area_count: 0 };
+        let designs = [lib(1, "page"), lib(2, "spread")];
+        assert_eq!(usable_library_designs(&designs, false).iter().map(|d| d.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(usable_library_designs(&designs, true).len(), 2);
     }
 
     // ---- selections ----

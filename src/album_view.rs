@@ -27,6 +27,8 @@ use crate::album_text::{self, TextAlign, TextCommand};
 use crate::db;
 use crate::db::models::{AlbumRecord, AreaPhotoRecord, DesignAreaRecord, DesignRecord, ImageRecord, TextAreaRecord};
 use crate::keyboard;
+use crate::library;
+use crate::library_design_modal;
 use crate::panel_background;
 use crate::ui_labels;
 use crate::ui_layout::{after, below, full_row, set_status_bar_visible, system_face_color, uniform};
@@ -282,6 +284,11 @@ pub struct AlbumView {
     /// Export: the Export dialog's thread and the album as it was when the dialog opened, then
     /// the export's own thread (with its progress window) — at most one export at a time.
     export_dialog: RefCell<Option<(std::thread::JoinHandle<Option<album_export::AlbumExportOptions>>, album_export::AlbumSnapshot)>>,
+    /// The Paper size combo's entries: the built-in sizes, the user's own from the central library,
+    /// and the album's own custom paper (`album_layout::paper_choices`).
+    paper_choices: RefCell<Vec<album_layout::PaperChoice>>,
+    /// The Add from Library dialog's thread, while it's open.
+    library_dialog: RefCell<Option<std::thread::JoinHandle<Option<i64>>>>,
     export_run: RefCell<Option<std::thread::JoinHandle<album_export::AlbumExportOutcome>>>,
 
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
@@ -511,6 +518,17 @@ pub struct AlbumView {
     #[nwg_events(OnMenuItemSelected: [AlbumView::delete_context_design])]
     design_menu_delete: nwg::MenuItem,
 
+    #[nwg_control(parent: design_menu)]
+    design_menu_sep_library: nwg::MenuSeparator,
+
+    #[nwg_control(parent: design_menu, text: ui_labels::ALBUM_DESIGN_SAVE_TO_LIBRARY)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::save_context_design_to_library])]
+    design_menu_save_to_library: nwg::MenuItem,
+
+    #[nwg_control(parent: design_menu, text: ui_labels::ALBUM_DESIGN_ADD_FROM_LIBRARY)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::add_design_from_library])]
+    design_menu_add_from_library: nwg::MenuItem,
+
     /// Design mode's "+ New Design" (and the strip's New Design) in a double-sided album: which
     /// kind of design to add.
     #[nwg_control(parent: window, popup: true)]
@@ -563,6 +581,11 @@ pub struct AlbumView {
     #[nwg_control]
     #[nwg_events(OnNotice: [AlbumView::export_finished])]
     export_done_notice: nwg::Notice,
+
+    /// Fired when the Add from Library dialog closes.
+    #[nwg_control]
+    #[nwg_events(OnNotice: [AlbumView::library_dialog_closed])]
+    library_notice: nwg::Notice,
 
     // ---- The photo-area popup: a small tool window shown beside a clicked area ----
     #[nwg_control(
@@ -656,7 +679,6 @@ impl AlbumView {
         crate::dark_mode::apply_title_bar(&album.window, crate::dark_mode::apps_use_dark_theme());
         crate::ui_layout::fix_text_input_frames(&album.window.handle);
         *album.self_weak.borrow_mut() = Rc::downgrade(album);
-        album.paper_combo.set_collection(album_layout::PAPER_SIZES.iter().map(|p| p.label.to_string()).collect());
         album.build_layout();
         album.setup_dock_button();
         panel_background::paint(&album.properties_frame, system_face_color());
@@ -701,7 +723,28 @@ impl AlbumView {
         self.design_index.set(0);
         self.drop_pick(true);
         self.hide_popup();
+        // The album's paper goes (back) into the settings database if it isn't there.
+        if let Some(album) = self.album.borrow().as_ref() {
+            library::ensure_album_paper(&album_layout::album_paper(album));
+        }
+        self.fill_paper_combo();
         self.refresh();
+    }
+
+    /// Rebuilds the Paper size combo from the settings database's paper sizes and the album's own
+    /// paper.
+    fn fill_paper_combo(&self) {
+        let choices = album_layout::paper_choices(&library::load_papers(), self.album.borrow().as_ref());
+        self.filling.set(true);
+        self.paper_combo.set_collection(choices.iter().map(|c| c.label.clone()).collect());
+        self.filling.set(false);
+        *self.paper_choices.borrow_mut() = choices;
+    }
+
+    /// Edit > Paper Sizes... changed the paper sizes: lists them in the Paper size combo.
+    pub fn paper_sizes_changed(&self) {
+        self.fill_paper_combo();
+        self.refresh_properties();
     }
 
     /// The album as last saved, while one is loaded — `App` reads it to keep the Library tree
@@ -785,8 +828,8 @@ impl AlbumView {
             return;
         }
         let Some(index) = self.paper_combo.selection() else { return };
-        let key = album_layout::PAPER_SIZES[index].key;
-        self.apply(|a| album_layout::with_paper(a, key));
+        let Some(paper) = self.paper_choices.borrow().get(index).map(|c| c.paper.clone()) else { return };
+        self.apply(|a| album_layout::with_paper(a, &paper));
     }
 
     fn portrait_clicked(&self) {
@@ -1699,18 +1742,109 @@ impl AlbumView {
         }
     }
 
+    /// The strip's context menu, in both modes (`album_designs::strip_menu_state` decides which
+    /// commands are available).
     fn designs_right_clicked(&self, data: &nwg::EventData) {
-        if self.mode.get() != AlbumMode::Design {
-            return;
-        }
         let (row, _) = data.on_list_view_item_index();
         let item = self.strip_items.borrow().get(row).copied().flatten();
-        if let Some(id) = item {
-            self.strip_context.set(Some(id));
-            let is_default = self.designs.borrow().iter().any(|d| d.id == id && d.is_default);
-            self.design_menu_delete.set_enabled(!is_default);
-            let (x, y) = nwg::GlobalCursor::position();
-            self.design_menu.popup(x, y);
+        self.strip_context.set(item);
+        let is_default = item.is_some_and(|id| self.designs.borrow().iter().any(|d| d.id == id && d.is_default));
+        let state = album_designs::strip_menu_state(self.mode.get() == AlbumMode::Design, item.is_some(), is_default);
+        self.design_menu_rename.set_enabled(state.rename);
+        self.design_menu_delete.set_enabled(state.delete);
+        self.design_menu_save_to_library.set_enabled(state.save_to_library);
+        let (x, y) = nwg::GlobalCursor::position();
+        self.design_menu.popup(x, y);
+    }
+
+    // ---- The design library ----
+
+    /// The strip's Save to Library: copies the design (its name, kind, the album's page size and
+    /// its photo areas) into the central design library, asking first before replacing a library
+    /// design with the same name and kind.
+    fn save_context_design_to_library(&self) {
+        let Some(id) = self.strip_context.take() else { return };
+        let Some(design) = self.designs.borrow().iter().find(|d| d.id == id).cloned() else { return };
+        let Some(album) = self.album.borrow().clone() else { return };
+        let saved = (|| -> Result<bool, db::DbError> {
+            let areas = self.open_db()?.list_design_areas(id)?;
+            let library = library::LibraryDb::open(&crate::settings::library_path())?;
+            if library.find_design(&design.name, &design.kind)?.is_some() && !self.confirm_replace_in_library(&design.name) {
+                return Ok(false);
+            }
+            library.save_design(&design.name, &design.kind, album_layout::album_page_mm(&album), &areas)?;
+            Ok(true)
+        })();
+        match saved {
+            Ok(true) => {
+                nwg::modal_info_message(&self.window, "Save to Library", &format!("\"{}\" is saved in the design library.", design.name));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to save the design to the library: {err}"));
+            }
+        }
+    }
+
+    fn confirm_replace_in_library(&self, name: &str) -> bool {
+        let params = nwg::MessageParams {
+            title: "Save to Library",
+            content: &format!("The design library already has a design called \"{name}\". Replace it?"),
+            buttons: nwg::MessageButtons::YesNo,
+            icons: nwg::MessageIcons::Question,
+        };
+        nwg::modal_message(&self.window, &params) == nwg::MessageChoice::Yes
+    }
+
+    /// The strip's Add from Library...: opens the dialog listing the library designs this album
+    /// can use (a single-sided album has no spreads). One dialog at a time.
+    fn add_design_from_library(&self) {
+        self.strip_context.set(None);
+        if self.library_dialog.borrow().is_some() {
+            return;
+        }
+        let Some(album) = self.album.borrow().clone() else { return };
+        let designs = match library::LibraryDb::open(&crate::settings::library_path()).and_then(|lib| lib.list_designs()) {
+            Ok(designs) => album_designs::usable_library_designs(&designs, album.double_sided),
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to read the design library: {err}"));
+                return;
+            }
+        };
+        if designs.is_empty() {
+            nwg::modal_info_message(
+                &self.window,
+                "Add from Library",
+                "The design library has no designs this album can use yet. Right-click a design and choose Save to Library to add one.",
+            );
+            return;
+        }
+        *self.library_dialog.borrow_mut() = Some(library_design_modal::open(designs, library::load_papers(), self.library_notice.sender()));
+    }
+
+    /// The Add from Library dialog closed: copies the chosen design into the album, scaled from
+    /// the page it was saved on to the album's (`album_designs::from_library`), and shows it.
+    fn library_dialog_closed(&self) {
+        let Some(handle) = self.library_dialog.borrow_mut().take() else { return };
+        let Ok(Some(library_id)) = handle.join() else { return };
+        let Some(album) = self.album.borrow().clone() else { return };
+        let added = (|| -> Result<Option<i64>, db::DbError> {
+            let library = library::LibraryDb::open(&crate::settings::library_path())?;
+            let Some((design, areas)) = library.design(library_id)? else { return Ok(None) };
+            let kind = DesignKind::from_key(&design.kind);
+            let areas = album_designs::from_library(&areas, kind, design.page_mm, album_layout::album_page_mm(&album), 0);
+            self.open_db()?.create_design_with_areas(album.id, kind.key(), &design.name, &areas).map(Some)
+        })();
+        match added {
+            Ok(Some(id)) => {
+                self.reload_designs();
+                let index = self.designs.borrow().iter().position(|d| d.id == id).unwrap_or(0);
+                self.show_design(index);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                nwg::simple_message("PhotoMatic", &format!("Failed to add the design from the library: {err}"));
+            }
         }
     }
 
@@ -1885,7 +2019,8 @@ impl AlbumView {
         let Some(album) = self.album.borrow().clone() else { return };
         self.filling.set(true);
         self.name_input.set_text(&album.name);
-        self.paper_combo.set_selection(album_layout::paper_index(&album.paper_size));
+        let paper = self.paper_choices.borrow().iter().position(|c| c.paper.key == album.paper_size);
+        self.paper_combo.set_selection(paper);
         let landscape = Orientation::from_key(&album.orientation) == Orientation::Landscape;
         let radio = |on: bool| if on { nwg::RadioButtonState::Checked } else { nwg::RadioButtonState::Unchecked };
         self.portrait_radio.set_check_state(radio(!landscape));
@@ -2013,9 +2148,9 @@ impl AlbumView {
 
         let position = album_layout::spread_label(spread, album.page_count);
         self.page_label.set_text(&position);
-        let paper = album_layout::paper_size(&album.paper_size);
+        let paper = album_layout::album_paper(&album);
         let design = self.design_status();
-        let status = format!("{} \u{2014} {position} \u{2014} {} {} \u{2014} {design}", album.name, paper.key, album.orientation);
+        let status = format!("{} \u{2014} {position} \u{2014} {} {} \u{2014} {design}", album.name, paper.name, album.orientation);
         self.status_bar.set_text(0, &status);
         *self.status_line.borrow_mut() = status;
         self.emit(AlbumEvent::StatusChanged);
@@ -2972,7 +3107,8 @@ impl AlbumView {
         self.end_text_edit();
         let Some(snapshot) = self.export_snapshot() else { return };
         let suggested = album_export::default_output_path(&snapshot.source_dir, &snapshot.album.name);
-        let handle = album_export_modal::open(suggested, crate::album_layout::album_page_mm(&snapshot.album), self.export_options_notice.sender());
+        let papers = album_layout::paper_choices(&library::load_papers(), Some(&snapshot.album));
+        let handle = album_export_modal::open(suggested, album_layout::album_page_mm(&snapshot.album), papers, self.export_options_notice.sender());
         *self.export_dialog.borrow_mut() = Some((handle, snapshot));
     }
 

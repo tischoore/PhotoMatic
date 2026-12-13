@@ -93,23 +93,22 @@ pub fn same_aspect(album_mm: (f64, f64), size: (f64, f64)) -> bool {
     ((other - album) / album).abs() <= ASPECT_TOLERANCE
 }
 
-/// The paper sizes an album `album_mm` big can be exported to: every `PAPER_SIZES` entry with
-/// the album's aspect ratio, turned to the album's orientation, as (paper, (width, height) mm),
-/// in the Paper size combo's order.
-pub fn matching_paper_sizes(album_mm: (f64, f64)) -> Vec<(&'static album_layout::PaperSize, (f64, f64))> {
+/// The paper sizes an album `album_mm` big can be exported to: every one of `papers` (from the
+/// central settings database, `album_layout::paper_choices`) with the album's aspect ratio,
+/// turned to the album's orientation, as (paper, (width, height) mm), in list order.
+pub fn matching_paper_sizes(album_mm: (f64, f64), papers: &[album_layout::PaperChoice]) -> Vec<(album_layout::PaperChoice, (f64, f64))> {
     let orientation = if album_mm.0 > album_mm.1 { album_layout::Orientation::Landscape } else { album_layout::Orientation::Portrait };
-    album_layout::PAPER_SIZES
+    papers
         .iter()
-        .map(|paper| (paper, album_layout::page_dimensions_mm(paper, orientation)))
+        .map(|paper| (paper.clone(), album_layout::oriented(album_layout::portrait_mm(&paper.paper), orientation)))
         .filter(|(_, size)| same_aspect(album_mm, *size))
         .collect()
 }
 
 /// The Export dialog's text for a paper `size_mm` big (in the album's orientation), e.g.
 /// "A3 (297 × 420 mm)".
-pub fn paper_choice_label(paper: &album_layout::PaperSize, size_mm: (f64, f64)) -> String {
-    let name = paper.label.split(" (").next().unwrap_or(paper.label);
-    format!("{name} ({} × {} mm)", format_mm(size_mm.0), format_mm(size_mm.1))
+pub fn paper_choice_label(paper: &album_layout::PaperChoice, size_mm: (f64, f64)) -> String {
+    format!("{} ({} × {} mm)", paper.paper.name, format_mm(size_mm.0), format_mm(size_mm.1))
 }
 
 /// A length in mm for the dialog: at most one decimal, none when it is whole.
@@ -684,6 +683,7 @@ mod tests {
             settings_locked: false,
             default_border_width_mm: 0.0,
             default_corner_radius_mm: 0.0,
+            paper: None,
         }
     }
 
@@ -819,13 +819,28 @@ mod tests {
         assert!(close(apply(centred, (0.0, 0.0)), (1.0 * PT_PER_MM, 402.0 * PT_PER_MM)));
     }
 
-    fn keys(sizes: &[(&'static album_layout::PaperSize, (f64, f64))]) -> Vec<&'static str> {
-        sizes.iter().map(|(p, _)| p.key).collect()
+    fn keys(sizes: &[(album_layout::PaperChoice, (f64, f64))]) -> Vec<&str> {
+        sizes.iter().map(|(p, _)| p.paper.key.as_str()).collect()
+    }
+
+    /// The standard sizes, as a freshly initialized settings database has them.
+    fn builtins() -> Vec<album_layout::PaperChoice> {
+        let papers: Vec<_> = crate::paper_defaults::DEFAULT_PAPER_SIZES.iter().map(|p| p.to_paper()).collect();
+        album_layout::paper_choices(&papers, None)
+    }
+
+    #[test]
+    fn an_albums_custom_paper_and_others_of_its_shape_are_offered() {
+        let custom = |key: &str, w: f64, h: f64| crate::db::models::PaperSize { key: key.into(), name: key.into(), width_mm: w, height_mm: h };
+        let papers = album_layout::paper_choices(&[custom("book", 200.0, 250.0), custom("big book", 400.0, 500.0), custom("square", 300.0, 300.0)], None);
+        let matches = matching_paper_sizes((200.0, 250.0), &papers);
+        assert_eq!(keys(&matches), ["book", "big book"]);
+        assert_eq!(paper_choice_label(&matches[1].0, matches[1].1), "big book (400 × 500 mm)");
     }
 
     #[test]
     fn an_iso_album_can_be_exported_to_every_iso_size_but_not_to_letter() {
-        let matches = matching_paper_sizes((210.0, 297.0));
+        let matches = matching_paper_sizes((210.0, 297.0), &builtins());
         let keys = keys(&matches);
         for series in ["A", "B", "C"] {
             for n in 0..=10 {
@@ -839,16 +854,17 @@ mod tests {
 
     #[test]
     fn a_landscape_album_is_offered_landscape_paper() {
-        let matches = matching_paper_sizes((297.0, 210.0));
-        let a3 = matches.iter().find(|(p, _)| p.key == "A3").unwrap();
+        let matches = matching_paper_sizes((297.0, 210.0), &builtins());
+        let a3 = matches.iter().find(|(p, _)| p.paper.key == "A3").unwrap();
         assert_eq!(a3.1, (420.0, 297.0));
-        assert_eq!(paper_choice_label(a3.0, a3.1), "A3 (420 × 297 mm)");
+        assert_eq!(paper_choice_label(&a3.0, a3.1), "A3 (420 × 297 mm)");
     }
 
     #[test]
     fn a_letter_album_has_only_its_own_paper() {
-        assert_eq!(keys(&matching_paper_sizes((215.9, 279.4))), ["LETTER"]);
-        assert_eq!(paper_choice_label(album_layout::paper_size("LETTER"), (215.9, 279.4)), "Letter (215.9 × 279.4 mm)");
+        assert_eq!(keys(&matching_paper_sizes((215.9, 279.4), &builtins())), ["LETTER"]);
+        let letter = album_layout::PaperChoice::new(&crate::paper_defaults::default_for_key("LETTER").unwrap());
+        assert_eq!(paper_choice_label(&letter, (215.9, 279.4)), "Letter (215.9 × 279.4 mm)");
     }
 
     #[test]

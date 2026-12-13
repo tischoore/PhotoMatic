@@ -155,8 +155,8 @@ pub fn collections_summary(collection_count: usize) -> String {
 /// The Album page's details: the collection it was made from, its page settings, the defaults
 /// new photo areas start with, and whether they are locked (the Album window's padlock).
 pub fn album_details(album: &AlbumRecord, collection_name: &str) -> String {
-    use crate::album_layout::{format_margin, paper_size, Orientation};
-    let paper = paper_size(&album.paper_size);
+    use crate::album_layout::{album_paper, format_margin, paper_label, Orientation};
+    let paper = album_paper(album);
     let orientation = match Orientation::from_key(&album.orientation) {
         Orientation::Landscape => "Landscape",
         Orientation::Portrait => "Portrait",
@@ -166,7 +166,7 @@ pub fn album_details(album: &AlbumRecord, collection_name: &str) -> String {
     let sides = if album.double_sided { "Double-sided" } else { "Single-sided" };
     [
         format!("Collection: {collection_name}"),
-        format!("Paper: {}, {orientation}", paper.label),
+        format!("Paper: {}, {orientation}", paper_label(&paper)),
         format!("Safe margin: {} mm", format_margin(album.margin_mm)),
         format!("{pages}{limit}, {sides}"),
         format!(
@@ -227,6 +227,7 @@ mod tests {
             settings_locked: false,
             default_border_width_mm: 0.0,
             default_corner_radius_mm: 0.0,
+            paper: None,
         }
     }
 
