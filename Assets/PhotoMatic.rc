@@ -1,0 +1,6 @@
+// Win32 resource script compiled into photomatic.exe by build.rs (via embed-resource).
+// Paths are relative to this file.
+
+// The application icon. Explorer, the taskbar and Alt+Tab use the first icon
+// group in the executable, so keep this the lowest-numbered ICON resource.
+1 ICON "PhotoMatic.ico"

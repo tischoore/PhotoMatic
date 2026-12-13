@@ -4,6 +4,7 @@ A native Windows desktop application written in Rust, using [native-windows-gui]
 
 ## Features
 
+- **Application icon** — `photomatic.exe` carries the PhotoMatic icon (`Assets/PhotoMatic.ico`, all of its image sizes), so Explorer, the taskbar, Alt+Tab and shortcuts show it.
 - **Windowed or full-screen** startup mode, based on a saved user preference.
 - **Window layout** — a standard Windows application layout, built entirely from native Win32 controls: the menu bar (File, Edit, View, Project, Help), a **toolbar** below it, then three side-by-side regions — the **Library** pane on the left (1/5 of the width), the **Context Window** in the middle (flexing to fill the rest), and the **Properties** pane on the right (a fixed-width column) — and a **status bar** along the bottom. Each pane is headed by a small bold caption ("LIBRARY", "PROPERTIES"). The toolbar and both side panes use the standard Windows face color, so their labels, checkboxes and buttons blend in exactly as in a stock dialog; the Context Window is a lighter gray.
 - **System font and input boxes** — every window and dialog uses Windows' own dialog font (the *message font* from the system metrics, normally Segoe UI 9pt), the same font as the menu bar and status bar, as stock Windows dialogs do. Single-line text boxes keep their full standard border with the text vertically centered, whatever the row height.
@@ -52,7 +53,7 @@ A native Windows desktop application written in Rust, using [native-windows-gui]
 ## Prerequisites
 
 - **Rust** (stable, MSVC toolchain) — install via [rustup](https://rustup.rs). The pinned toolchain is in `rust-toolchain.toml`, so `rustup` will fetch it automatically on first build.
-- **MSVC linker** — install the "Desktop development with C++" workload from [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio). Without this, the build fails with `linker 'link.exe' not found`.
+- **MSVC linker** — install the "Desktop development with C++" workload from [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio). Without this, the build fails with `linker 'link.exe' not found`. The same workload's Windows SDK provides `rc.exe`, which compiles the application icon resource.
 - **SQLite** — statically bundled into the executable via `rusqlite`'s `bundled` feature, so there's nothing separate to install. The first build compiles SQLite from source using the same MSVC toolchain, so expect a slower first build.
 
 ## Build and run
@@ -141,4 +142,7 @@ See `CLAUDE.md` for this project's testing convention (every feature must ship w
 | `src/ui_layout.rs` | Layout and Win32 helpers shared by both windows: `uniform()`/`below()`/`after()`/`full_row()`/`fixed()` for flexbox margins and sizes, `system_face_color()`, `status_bar_height()`/`set_status_bar_visible()` (which `nwg::StatusBar` doesn't expose), `set_multiline_text()` (re-measures a multi-line label after its text changes), `set_system_message_font()` (makes the system dialog font NWG's default), and `fix_text_input_frames()` (replaces `nwg::TextInput`'s vertical-centering hook, which overdraws the top border when the font is tall for the control, with one that centers via `vertical_text_padding()` and never shrinks past the border). |
 | `src/shortcuts.rs` | Maps Ctrl-key combinations to menu actions (Ctrl+N/O/S/Shift+S) and to closing the active Context Window tab (Ctrl+W), independent of NWG's event system. |
 | `src/window_mode.rs` | Applies windowed vs. full-screen (maximized) mode to the main window. |
-| `build.rs` | Embeds a Windows application manifest (required for native-windows-gui's control subclassing to work at all). |
+| `build.rs` | Embeds a Windows application manifest (required for native-windows-gui's control subclassing to work at all) and compiles `Assets/PhotoMatic.rc` into the executable via `embed-resource`. |
+| `Assets/PhotoMatic.ico` | The application icon. |
+| `Assets/PhotoMatic.rc` | Win32 resource script that embeds `PhotoMatic.ico` as icon resource 1, the executable's icon. |
+| `tests/app_icon.rs` | Reads the icon resource back out of the built `photomatic.exe` and checks it carries every image from `Assets/PhotoMatic.ico`. |
