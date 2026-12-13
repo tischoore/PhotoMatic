@@ -272,6 +272,26 @@ pub fn list_event_eligible_images(conn: &Connection) -> Result<Vec<ImageRecord>,
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
 }
 
+/// The photos Set Time Correction shows: the event-eligible ones (`list_event_eligible_images`)
+/// that haven't been deleted. The Image Viewer's Delete takes a photo out of every collection,
+/// the default one included, so a deleted photo is one the default collection no longer holds.
+/// Before a default collection exists (Generate MetaData never run) nothing has been deleted.
+pub fn list_time_correction_images(conn: &Connection) -> Result<Vec<ImageRecord>, DbError> {
+    let Some(default_id) = super::collections::default_collection_id(conn)? else {
+        return list_event_eligible_images(conn);
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {IMAGE_COLUMNS} FROM images \
+             WHERE NOT (image_type = 'cr2' AND linked_key IS NOT NULL) \
+               AND key IN (SELECT image_key FROM collection_images WHERE collection_id = ?1) \
+             ORDER BY path"
+        ))
+        .map_err(DbError::Sqlite)?;
+    let rows = stmt.query_map([default_id], map_image_row).map_err(DbError::Sqlite)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
+}
+
 /// Images matching any of `keys`, in no particular order — used by the Image Viewer to
 /// batch-fetch every displayed photo's linked counterpart in a single query rather than one
 /// query per photo. Returns an empty list without touching the database when `keys` is empty.
@@ -423,6 +443,24 @@ mod tests {
         assert!(keys.contains(&"jpg"));
         assert!(!keys.contains(&"raw"));
         assert!(keys.contains(&"lonely-raw"));
+    }
+
+    #[test]
+    fn time_correction_leaves_out_deleted_photos() {
+        use crate::db::collections::{remove_image_from_all_collections, sync_default_collection, DEFAULT_COLLECTION_DESCRIPTION};
+        let mut conn = migrated_conn();
+        upsert_images(
+            &mut conn,
+            &[image("raw", "50D/a.cr2", "cr2"), image("jpg", "50D/a.jpg", "jpg"), image("gone", "50D/b.jpg", "jpg"), image("kept", "50D/c.jpg", "jpg")],
+        )
+        .unwrap();
+        relink_raw_images(&mut conn).unwrap();
+        let keys = |conn: &Connection| list_time_correction_images(conn).unwrap().into_iter().map(|i| i.key).collect::<Vec<_>>();
+        assert_eq!(keys(&conn), ["jpg", "gone", "kept"], "nothing is deleted before a default collection exists");
+
+        sync_default_collection(&mut conn, "Trip", DEFAULT_COLLECTION_DESCRIPTION).unwrap();
+        remove_image_from_all_collections(&conn, "gone").unwrap();
+        assert_eq!(keys(&conn), ["jpg", "kept"], "the deleted photo is left out, a linked RAW still is too");
     }
 
     #[test]

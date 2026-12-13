@@ -172,6 +172,12 @@ impl ProjectDb {
         images::list_event_eligible_images(&self.conn)
     }
 
+    /// Set Time Correction's photos: the event-eligible ones that haven't been deleted (see
+    /// `images::list_time_correction_images`).
+    pub fn list_images_for_time_correction(&self) -> Result<Vec<models::ImageRecord>, DbError> {
+        images::list_time_correction_images(&self.conn)
+    }
+
     /// Batched lookup by key — used by the Image Viewer to fetch every displayed photo's
     /// linked counterpart in one query.
     pub fn list_images_by_keys(&self, keys: &[String]) -> Result<Vec<models::ImageRecord>, DbError> {

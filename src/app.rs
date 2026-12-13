@@ -4551,7 +4551,8 @@ impl App {
                 nwg::simple_message("PhotoMatic", "Please scan and generate metadata before setting a time correction.");
                 return;
             };
-            db.list_images_for_event_generation().unwrap_or_default()
+            // Deleted photos aren't shown, but Accept still corrects them with their directory.
+            db.list_images_for_time_correction().unwrap_or_default()
         };
 
         let thumbs_path = self.current_db_path.borrow().as_deref().map(thumbnails::cache_path);
