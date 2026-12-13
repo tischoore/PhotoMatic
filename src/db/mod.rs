@@ -345,8 +345,8 @@ impl ProjectDb {
     }
 
     /// The Pages overview's Apply and Insert Page: see `albums::rearrange_pages`.
-    pub fn rearrange_pages(&self, album: &models::AlbumRecord, moves: &[(i64, i64)]) -> Result<(), DbError> {
-        albums::rearrange_pages(&self.conn, album, moves)
+    pub fn rearrange_pages(&self, album: &models::AlbumRecord, moves: &[(i64, i64)], new_designs: &[(i64, i64)]) -> Result<(), DbError> {
+        albums::rearrange_pages(&self.conn, album, moves, new_designs)
     }
 
     /// Remove Page: see `albums::remove_pages`.

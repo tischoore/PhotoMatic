@@ -29,8 +29,9 @@ impl Unit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
     Existing(Unit),
-    /// A blank page (single-sided) or spread (double-sided), with no design yet.
-    New,
+    /// A blank page (single-sided) or spread (double-sided): no photos or text, and the design
+    /// chosen for it in the Pages overview (`None`: none yet).
+    New(Option<i64>),
 }
 
 impl Slot {
@@ -41,8 +42,8 @@ impl Slot {
     fn pages(&self, double_sided: bool) -> i64 {
         match self {
             Slot::Existing(unit) => unit.pages(),
-            Slot::New if double_sided => 2,
-            Slot::New => 1,
+            Slot::New(_) if double_sided => 2,
+            Slot::New(_) => 1,
         }
     }
 }
@@ -124,14 +125,54 @@ pub fn can_insert_at(album: &AlbumRecord, order: &[Slot], index: usize) -> bool 
     album.page_limit.is_none() && (low..=high).contains(&index)
 }
 
-/// `order` with a blank unit before `index`, if allowed (`can_insert_at`).
-pub fn insert_at(album: &AlbumRecord, order: &[Slot], index: usize) -> Option<Vec<Slot>> {
+/// `order` with a blank unit using `design` (`None`: no design) before `index`, if allowed
+/// (`can_insert_at`).
+pub fn insert_at(album: &AlbumRecord, order: &[Slot], index: usize, design: Option<i64>) -> Option<Vec<Slot>> {
     if !can_insert_at(album, order, index) {
         return None;
     }
     let mut order = order.to_vec();
-    order.insert(index, Slot::New);
+    order.insert(index, Slot::New(design));
     Some(order)
+}
+
+/// `order` with `design` chosen for every inserted unit among `selected`; `None` when none of
+/// them is an inserted one (the album's own pages keep their designs).
+pub fn with_new_design(order: &[Slot], selected: &[usize], design: Option<i64>) -> Option<Vec<Slot>> {
+    let mut order = order.to_vec();
+    let mut changed = false;
+    for &index in selected {
+        if let Some(slot @ Slot::New(_)) = order.get_mut(index) {
+            *slot = Slot::New(design);
+            changed = true;
+        }
+    }
+    changed.then_some(order)
+}
+
+/// The design shared by the inserted units among `selected`: `Some(design)` when there is at
+/// least one and they all use the same one (`design` itself may be `None`: no design).
+pub fn selected_new_design(order: &[Slot], selected: &[usize]) -> Option<Option<i64>> {
+    let mut designs = selected.iter().filter_map(|&i| match order.get(i) {
+        Some(Slot::New(design)) => Some(*design),
+        _ => None,
+    });
+    let first = designs.next()?;
+    designs.all(|d| d == first).then_some(first)
+}
+
+/// The designs to select for the inserted units once `order` is applied: (their first page,
+/// design), for those that have one.
+pub fn new_designs(album: &AlbumRecord, order: &[Slot]) -> Vec<(i64, i64)> {
+    let (firsts, _) = first_pages(album, order);
+    order
+        .iter()
+        .zip(firsts)
+        .filter_map(|(slot, first)| match slot {
+            Slot::New(Some(design)) => Some((first, *design)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Where Insert puts a blank unit: after the last selected unit, or at the end when nothing is
@@ -211,7 +252,7 @@ pub fn captions(album: &AlbumRecord, order: &[Slot]) -> Vec<String> {
             } else {
                 format!("Page {first}")
             };
-            if *slot == Slot::New {
+            if matches!(slot, Slot::New(_)) {
                 format!("{text} (new)")
             } else {
                 text
@@ -225,7 +266,7 @@ pub fn captions(album: &AlbumRecord, order: &[Slot]) -> Vec<String> {
 pub fn insert_after_shown(album: &AlbumRecord) -> Option<(Vec<Slot>, i64)> {
     let order = current_order(album);
     let index = album_layout::album_spread_index(album) as usize + 1;
-    let order = insert_at(album, &order, index)?;
+    let order = insert_at(album, &order, index, None)?;
     let (firsts, _) = first_pages(album, &order);
     Some((order, firsts[index]))
 }
@@ -313,7 +354,21 @@ mod tests {
         assert!(!can_insert_at(&a, &order, 4), "after the lone last page");
         let fixed = AlbumRecord { page_limit: Some(6), ..a.clone() };
         assert!(!can_insert_at(&fixed, &order, 1), "a fixed page count");
-        assert_eq!(insert_at(&a, &order, 2).unwrap()[2], Slot::New);
+        assert_eq!(insert_at(&a, &order, 2, Some(7)).unwrap()[2], Slot::New(Some(7)));
+    }
+
+    #[test]
+    fn a_design_is_chosen_only_for_inserted_units() {
+        let a = album(3, false);
+        let order = insert_at(&a, &current_order(&a), 1, None).unwrap(); // 1, new, 2, 3
+        let order = insert_at(&a, &order, 4, Some(5)).unwrap(); // 1, new, 2, 3, new(5)
+        assert_eq!(selected_new_design(&order, &[1, 2]), Some(None));
+        assert_eq!(selected_new_design(&order, &[1, 4]), None, "different designs");
+        assert_eq!(selected_new_design(&order, &[2]), None, "not an inserted page");
+        assert_eq!(with_new_design(&order, &[2], Some(3)), None, "the album's own pages keep theirs");
+        let order = with_new_design(&order, &[1, 2, 4], Some(3)).unwrap();
+        assert_eq!((order[1], order[2], order[4]), (Slot::New(Some(3)), current_order(&a)[1], Slot::New(Some(3))));
+        assert_eq!(new_designs(&a, &order), [(2, 3), (5, 3)]);
     }
 
     #[test]
@@ -331,10 +386,11 @@ mod tests {
     fn the_mapping_renumbers_moved_units_and_counts_new_pages() {
         let a = album(5, true); // cover, 2-3, 4-5
         let order = current_order(&a);
-        let order = insert_at(&a, &order, 1).unwrap(); // cover, new, 2-3, 4-5
+        let order = insert_at(&a, &order, 1, Some(9)).unwrap(); // cover, new, 2-3, 4-5
         let (order, _) = move_units(&order, &[3], 1).unwrap(); // cover, 4-5, new, 2-3
         let mapping = page_mapping(&a, &order);
         assert_eq!(mapping, Mapping { moves: vec![(4, 2), (2, 6)], page_count: 7 });
+        assert_eq!(new_designs(&a, &order), [(4, 9)], "the inserted spread gets its design at its new place");
         assert_eq!(captions(&a, &order), ["Cover", "Pages 2\u{2013}3", "Pages 4\u{2013}5 (new)", "Pages 6\u{2013}7"]);
         assert!(is_changed(&a, &order));
         assert!(!is_changed(&a, &current_order(&a)));

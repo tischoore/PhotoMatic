@@ -2,7 +2,8 @@
 //! thumbnail in a standard icon-view list. Drag thumbnails to reorder them (the list's own
 //! insertion mark shows where they'll drop), Ctrl/Shift-click to move several together, point
 //! between two thumbnails and click "+" to insert a blank one there. Move Earlier, Move Later and
-//! Insert do the same from the keyboard. The cover (and a lone last page) can't move. Nothing is
+//! Insert do the same from the keyboard. Inserted pages have no photos or text; Design for new
+//! pages chooses the design they use (for the selected new ones, and for those inserted next). The cover (and a lone last page) can't move. Nothing is
 //! written until Apply; Cancel (Esc, the close box) leaves the album as it was. The rules are in
 //! `album_pages`.
 
@@ -26,11 +27,13 @@ pub const THUMB_SIZE: (i32, i32) = (200, 140);
 const PLUS_SIZE: i32 = 24;
 
 /// The thumbnails the dialog shows: one per unit of the album as it is (in `album_pages::units`
-/// order), and a blank one for inserted units. GDI bitmaps (as `usize`, to cross the thread);
-/// the dialog copies them into its image list and deletes them.
+/// order), a blank one for inserted units without a design, and one per design an inserted unit
+/// can use (id, name, thumbnail). GDI bitmaps (as `usize`, to cross the thread); the dialog
+/// copies them into its image list and deletes them.
 pub struct Thumbnails {
     pub units: Vec<usize>,
     pub blank: usize,
+    pub designs: Vec<(i64, String, usize)>,
 }
 
 /// Opens the dialog on its own thread (the pattern of the other dialogs). `join()` yields the
@@ -41,13 +44,16 @@ pub fn open(album: AlbumRecord, thumbnails: Thumbnails, sender: nwg::NoticeSende
         let dark = crate::dark_mode::apps_use_dark_theme();
         crate::dark_mode::apply_title_bar(&dialog.window, dark);
         crate::dark_mode::apply_list(&dialog.list, dark);
-        crate::ui_layout::show_label_mnemonics(&[&dialog.list_label]);
+        crate::ui_layout::show_label_mnemonics(&[&dialog.list_label, &dialog.design_label]);
         crate::album_export_modal::bind_dialog_keys(&dialog.window, &dialog.apply_btn);
 
         let double_sided = album.double_sided;
         dialog.window.set_text(&format!("Pages \u{2014} {}", album.name));
         dialog.list_label.set_text(if double_sided { ui_labels::PAGES_DIALOG_SPREADS } else { ui_labels::PAGES_DIALOG_PAGES });
         dialog.insert_btn.set_text(if double_sided { ui_labels::PAGES_DIALOG_INSERT_SPREAD } else { ui_labels::PAGES_DIALOG_INSERT_PAGE });
+        dialog.design_label.set_text(if double_sided { ui_labels::PAGES_DIALOG_DESIGN_SPREADS } else { ui_labels::PAGES_DIALOG_DESIGN_PAGES });
+        dialog.design_combo.set_collection(design_choices(&thumbnails.designs));
+        dialog.design_combo.set_selection(Some(0));
         dialog.hint.set_text(&hint_text(double_sided));
 
         let state = dialog.state.clone();
@@ -56,6 +62,7 @@ pub fn open(album: AlbumRecord, thumbnails: Thumbnails, sender: nwg::NoticeSende
         *state.units.borrow_mut() = album_pages::units(&album);
         *state.order.borrow_mut() = album_pages::current_order(&album);
         *state.album.borrow_mut() = Some(album);
+        *state.designs.borrow_mut() = thumbnails.designs.iter().map(|(id, _, _)| *id).collect();
         let images = setup_list(state.list(), &thumbnails);
         bind_drag(&dialog.window, state.clone());
         bind_hover(&dialog.list, &dialog.plus_btn, state.clone());
@@ -80,6 +87,14 @@ fn hint_text(double_sided: bool) -> String {
     format!("Drag to reorder; Ctrl+click or Shift+click to move several {what}. Point between two and click + to insert. The cover stays first.")
 }
 
+/// The Design for new pages entries: no design, then each design by name.
+fn design_choices(designs: &[(i64, String, usize)]) -> Vec<String> {
+    std::iter::once(NO_DESIGN.to_string()).chain(designs.iter().map(|(_, name, _)| name.clone())).collect()
+}
+
+/// The Design for new pages entry for no design: the inserted pages are left without one.
+const NO_DESIGN: &str = "(No design)";
+
 /// What the dialog's thread and its Win32 hooks share.
 #[derive(Default)]
 struct State {
@@ -87,6 +102,11 @@ struct State {
     /// The album's units as it is: what each thumbnail image shows.
     units: RefCell<Vec<Unit>>,
     order: RefCell<Vec<Slot>>,
+    /// The designs an inserted unit can use, in the Design for new pages order (after "(No
+    /// design)"); their thumbnails follow the blank one in the image list.
+    designs: RefCell<Vec<i64>>,
+    /// The design the next inserted unit gets.
+    new_design: Cell<Option<i64>>,
     list: Cell<usize>,
     plus: Cell<usize>,
     /// Where the shown "+" inserts.
@@ -111,7 +131,11 @@ impl State {
         let units = self.units.borrow();
         match slot {
             Slot::Existing(unit) => units.iter().position(|u| u == unit).unwrap_or(units.len()) as i32,
-            Slot::New => units.len() as i32,
+            Slot::New(None) => units.len() as i32,
+            Slot::New(Some(design)) => {
+                let at = self.designs.borrow().iter().position(|d| d == design);
+                at.map_or(units.len(), |i| units.len() + 1 + i) as i32
+            }
         }
     }
 }
@@ -122,8 +146,10 @@ fn setup_list(list: HWND, thumbnails: &Thumbnails) -> usize {
     use winapi::um::commctrl::{ImageList_Add, ImageList_Create, ILC_COLOR24, LVM_SETICONSPACING, LVM_SETIMAGELIST, LVSIL_NORMAL, LVS_AUTOARRANGE};
     use winapi::um::winuser::{GetWindowLongW, SendMessageW, SetWindowLongW, GWL_STYLE, WS_CLIPSIBLINGS};
     unsafe {
-        let images = ImageList_Create(THUMB_SIZE.0, THUMB_SIZE.1, ILC_COLOR24, thumbnails.units.len() as i32 + 1, 1);
-        for bitmap in thumbnails.units.iter().chain(std::iter::once(&thumbnails.blank)) {
+        let count = thumbnails.units.len() + 1 + thumbnails.designs.len();
+        let images = ImageList_Create(THUMB_SIZE.0, THUMB_SIZE.1, ILC_COLOR24, count as i32, 1);
+        let designs = thumbnails.designs.iter().map(|(_, _, bitmap)| bitmap);
+        for bitmap in thumbnails.units.iter().chain(std::iter::once(&thumbnails.blank)).chain(designs) {
             ImageList_Add(images, *bitmap as _, std::ptr::null_mut());
             winapi::um::wingdi::DeleteObject(*bitmap as _);
         }
@@ -433,7 +459,7 @@ pub struct PagesDialog {
     state: Rc<State>,
     result: RefCell<Option<Vec<Slot>>>,
 
-    #[nwg_control(size: (760, 520), position: (300, 160), title: "Pages", flags: "WINDOW|VISIBLE")]
+    #[nwg_control(size: (760, 556), position: (300, 140), title: "Pages", flags: "WINDOW|VISIBLE")]
     #[nwg_events(OnWindowClose: [PagesDialog::exit])]
     window: nwg::Window,
 
@@ -459,23 +485,31 @@ pub struct PagesDialog {
     #[nwg_events(OnButtonClick: [PagesDialog::plus_clicked])]
     plus_btn: nwg::Button,
 
-    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_EARLIER, position: (12, 472), size: (110, 28))]
+    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_DESIGN_PAGES, position: (12, 474), size: (170, 20))]
+    design_label: nwg::Label,
+
+    /// The design inserted pages use: the selected new ones', and the next ones'.
+    #[nwg_control(parent: window, position: (186, 470), size: (300, 24))]
+    #[nwg_events(OnComboxBoxSelection: [PagesDialog::design_chosen])]
+    design_combo: nwg::ComboBox<String>,
+
+    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_EARLIER, position: (12, 508), size: (110, 28))]
     #[nwg_events(OnButtonClick: [PagesDialog::earlier])]
     earlier_btn: nwg::Button,
 
-    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_LATER, position: (128, 472), size: (110, 28))]
+    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_LATER, position: (128, 508), size: (110, 28))]
     #[nwg_events(OnButtonClick: [PagesDialog::later])]
     later_btn: nwg::Button,
 
-    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_INSERT_PAGE, position: (244, 472), size: (120, 28))]
+    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_INSERT_PAGE, position: (244, 508), size: (120, 28))]
     #[nwg_events(OnButtonClick: [PagesDialog::insert])]
     insert_btn: nwg::Button,
 
-    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_APPLY, position: (562, 472), size: (90, 28))]
+    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_APPLY, position: (562, 508), size: (90, 28))]
     #[nwg_events(OnButtonClick: [PagesDialog::apply])]
     apply_btn: nwg::Button,
 
-    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_CANCEL, position: (658, 472), size: (90, 28))]
+    #[nwg_control(parent: window, text: ui_labels::PAGES_DIALOG_CANCEL, position: (658, 508), size: (90, 28))]
     #[nwg_events(OnButtonClick: [PagesDialog::cancel])]
     cancel_btn: nwg::Button,
 }
@@ -496,6 +530,22 @@ impl PagesDialog {
         self.earlier_btn.set_enabled(album_pages::nudge(&order, &selection, -1).is_some());
         self.later_btn.set_enabled(album_pages::nudge(&order, &selection, 1).is_some());
         self.insert_btn.set_enabled(album_pages::insert_index(&self.state.album(), &order, &selection).is_some());
+        // The combo shows the selected new pages' design, else the one the next insert gets.
+        let design = album_pages::selected_new_design(&order, &selection).unwrap_or(self.state.new_design.get());
+        let index = design.and_then(|d| self.state.designs.borrow().iter().position(|id| *id == d)).map_or(0, |i| i + 1);
+        self.design_combo.set_selection(Some(index));
+    }
+
+    /// Design for new pages: the selected new pages, and the next ones inserted, use the design.
+    fn design_chosen(&self) {
+        let index = self.design_combo.selection().unwrap_or(0);
+        let design = index.checked_sub(1).and_then(|i| self.state.designs.borrow().get(i).copied());
+        self.state.new_design.set(design);
+        let order = self.state.order.borrow().clone();
+        let selection = self.selection();
+        if let Some(order) = album_pages::with_new_design(&order, &selection, design) {
+            show_order(&self.state, order, &selection);
+        }
     }
 
     fn nudge(&self, step: i64) {
@@ -517,7 +567,7 @@ impl PagesDialog {
     /// Inserts a blank unit before `index` and selects it.
     fn insert_at(&self, index: usize) {
         let order = self.state.order.borrow().clone();
-        if let Some(order) = album_pages::insert_at(&self.state.album(), &order, index) {
+        if let Some(order) = album_pages::insert_at(&self.state.album(), &order, index, self.state.new_design.get()) {
             show_order(&self.state, order, &[index]);
         }
         self.list.set_focus();
@@ -594,7 +644,9 @@ mod tests {
         *state.units.borrow_mut() = album_pages::units(&album);
         *state.order.borrow_mut() = album_pages::current_order(&album);
         *state.album.borrow_mut() = Some(album);
-        let thumbnails = Thumbnails { units: (0..4).map(|_| blank_bitmap()).collect(), blank: blank_bitmap() };
+        let thumbnails = Thumbnails { units: (0..4).map(|_| blank_bitmap()).collect(), blank: blank_bitmap(), designs: vec![(42, "Grid".into(), blank_bitmap())] };
+        *state.designs.borrow_mut() = vec![42];
+        dialog.design_combo.set_collection(design_choices(&thumbnails.designs));
         let images = setup_list(state.list(), &thumbnails);
         fill_list(&state);
         let count = unsafe { winapi::um::winuser::SendMessageW(state.list(), LVM_GETITEMCOUNT, 0, 0) };
@@ -606,10 +658,24 @@ mod tests {
         assert_eq!(album_pages::captions(&state.album(), &state.order.borrow())[2], "Pages 4\u{2013}5");
         dialog.insert();
         assert_eq!(selected(state.list()), [3]);
-        assert_eq!(state.order.borrow()[3], Slot::New);
+        assert_eq!(state.order.borrow()[3], Slot::New(None));
+        assert_eq!(dialog.design_combo.selection(), Some(0), "(No design)");
+
+        // Choosing a design gives it to the selected new spread and to the next one inserted.
+        dialog.design_combo.set_selection(Some(1));
+        dialog.design_chosen();
+        assert_eq!(state.order.borrow()[3], Slot::New(Some(42)));
+        assert_eq!(state.image(&Slot::New(Some(42))), 5, "after the 4 units and the blank");
+        dialog.insert();
+        assert_eq!(state.order.borrow()[4], Slot::New(Some(42)));
         unsafe {
             winapi::um::commctrl::ImageList_Destroy(images as _);
         }
+    }
+
+    #[test]
+    fn the_design_list_starts_with_no_design() {
+        assert_eq!(design_choices(&[(1, "Grid".into(), 0)]), [NO_DESIGN, "Grid"]);
     }
 
     #[test]

@@ -177,9 +177,11 @@ pub fn remove_pages(conn: &Connection, album: &AlbumRecord, removed: (i64, i64))
 
 /// The Pages overview's Apply and Insert Page: renumbers what sits on each moved page/spread
 /// (design selections, photos, text areas) from its old first page to its new one — `moves`,
-/// from `album_pages::page_mapping` — and saves `album`, the album as it is afterwards (its new
-/// page count and shown page), in one transaction. Nothing is deleted; inserted pages are blank.
-pub fn rearrange_pages(conn: &Connection, album: &AlbumRecord, moves: &[(i64, i64)]) -> Result<(), DbError> {
+/// from `album_pages::page_mapping` — gives inserted pages the designs chosen for them
+/// (`new_designs`: (first page, design), from `album_pages::new_designs`) and saves `album`, the
+/// album as it is afterwards (its new page count and shown page), in one transaction. Nothing is
+/// deleted; inserted pages have no photos or text.
+pub fn rearrange_pages(conn: &Connection, album: &AlbumRecord, moves: &[(i64, i64)], new_designs: &[(i64, i64)]) -> Result<(), DbError> {
     let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
     for table in PAGE_TABLES {
         // Through negative numbers, so no row ever lands on a key another still holds.
@@ -189,6 +191,9 @@ pub fn rearrange_pages(conn: &Connection, album: &AlbumRecord, moves: &[(i64, i6
         }
         tx.execute(&format!("UPDATE {table} SET first_page = -first_page WHERE album_id = ?1 AND first_page < 0"), rusqlite::params![album.id])
             .map_err(DbError::Sqlite)?;
+    }
+    for (first_page, design) in new_designs {
+        super::designs::select_design(&tx, album.id, *first_page, *design)?;
     }
     update_album(&tx, album)?;
     tx.commit().map_err(DbError::Sqlite)
@@ -408,15 +413,15 @@ mod tests {
         // Swap the two spreads and put a blank spread between them: cover, 4–5, new, 2–3.
         let order = album_pages::current_order(&album);
         let (order, _) = album_pages::move_units(&order, &[2], 1).unwrap();
-        let order = album_pages::insert_at(&album, &order, 2).unwrap();
+        let order = album_pages::insert_at(&album, &order, 2, Some(design)).unwrap();
         let mapping = album_pages::page_mapping(&album, &order);
         let after = album_pages::album_after(&album, &mapping, None);
 
-        rearrange_pages(&conn, &after, &mapping.moves).unwrap();
+        rearrange_pages(&conn, &after, &mapping.moves, &album_pages::new_designs(&album, &order)).unwrap();
 
         let mut pages: Vec<i64> = designs::spread_designs(&conn, id).unwrap().into_iter().map(|(p, _)| p).collect();
         pages.sort();
-        assert_eq!(pages, vec![1, 2, 6], "the blank spread 4–5 has no design");
+        assert_eq!(pages, vec![1, 2, 4, 6], "the new spread 4–5 uses the design chosen for it");
         let mut photos: Vec<(i64, String)> = designs::area_photos(&conn, id).unwrap().into_iter().map(|p| (p.first_page, p.image_key)).collect();
         photos.sort();
         assert_eq!(photos, vec![(1, "k1".to_string()), (2, "k4".to_string()), (6, "k2".to_string())]);

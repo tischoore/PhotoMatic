@@ -69,6 +69,9 @@ pub const PAGES_DIALOG_EARLIER: &str = "Move &Earlier";
 pub const PAGES_DIALOG_LATER: &str = "Move &Later";
 pub const PAGES_DIALOG_INSERT_PAGE: &str = "&Insert Page";
 pub const PAGES_DIALOG_INSERT_SPREAD: &str = "&Insert Spread";
+/// The design inserted pages (spreads, double-sided) use.
+pub const PAGES_DIALOG_DESIGN_PAGES: &str = "&Design for new pages:";
+pub const PAGES_DIALOG_DESIGN_SPREADS: &str = "&Design for new spreads:";
 pub const PAGES_DIALOG_APPLY: &str = "&Apply";
 pub const PAGES_DIALOG_CANCEL: &str = "&Cancel";
 
@@ -398,7 +401,7 @@ mod tests {
         assert!(duplicates(&[LIBRARY_DIALOG_DESIGNS, LIBRARY_DIALOG_ADD, LIBRARY_DIALOG_CANCEL]).is_empty());
         for list in [PAGES_DIALOG_PAGES, PAGES_DIALOG_SPREADS] {
             for insert in [PAGES_DIALOG_INSERT_PAGE, PAGES_DIALOG_INSERT_SPREAD] {
-                let labels = [list, PAGES_DIALOG_EARLIER, PAGES_DIALOG_LATER, insert, PAGES_DIALOG_APPLY, PAGES_DIALOG_CANCEL];
+                let labels = [list, PAGES_DIALOG_DESIGN_PAGES, PAGES_DIALOG_EARLIER, PAGES_DIALOG_LATER, insert, PAGES_DIALOG_APPLY, PAGES_DIALOG_CANCEL];
                 assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
             }
         }

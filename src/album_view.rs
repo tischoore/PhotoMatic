@@ -3184,7 +3184,8 @@ impl AlbumView {
         self.selected_text.set(None);
         let mapping = album_pages::page_mapping(album, order);
         let updated = album_pages::album_after(album, &mapping, show_first_page);
-        if let Err(err) = self.open_db().and_then(|db| db.rearrange_pages(&updated, &mapping.moves)) {
+        let new_designs = album_pages::new_designs(album, order);
+        if let Err(err) = self.open_db().and_then(|db| db.rearrange_pages(&updated, &mapping.moves, &new_designs)) {
             nwg::simple_message("PhotoMatic", &format!("Failed to change the pages: {err}"));
             return;
         }
@@ -3202,9 +3203,21 @@ impl AlbumView {
         }
         self.end_text_edit();
         let Some(album) = self.album.borrow().clone() else { return };
+        // An inserted unit is a spread when double-sided, a page when single-sided: those designs.
+        let new_kind = if album.double_sided { DesignKind::Spread } else { DesignKind::Page };
+        let designs: Vec<DesignRecord> = album_designs::offered_designs(new_kind, &self.designs.borrow()).into_iter().cloned().collect();
+        let units = album_pages::units(&album)
+            .iter()
+            .map(|unit| {
+                let kind = if album.double_sided && unit.last_page > unit.first_page { DesignKind::Spread } else { DesignKind::Page };
+                let design = album_designs::selected_design(unit.first_page, kind, &self.selections.borrow(), &self.designs.borrow()).map(|d| d.id);
+                self.render_page_thumbnail(&album, kind, Some(unit.first_page), design) as usize
+            })
+            .collect();
         let thumbnails = album_pages_modal::Thumbnails {
-            units: album_pages::units(&album).iter().map(|unit| self.render_unit_thumbnail(&album, Some(unit)) as usize).collect(),
-            blank: self.render_unit_thumbnail(&album, None) as usize,
+            units,
+            blank: self.render_page_thumbnail(&album, new_kind, None, None) as usize,
+            designs: designs.iter().map(|d| (d.id, d.name.clone(), self.render_page_thumbnail(&album, new_kind, None, Some(d.id)) as usize)).collect(),
         };
         let handle = album_pages_modal::open(album.clone(), thumbnails, self.pages_notice.sender());
         *self.pages_dialog.borrow_mut() = Some((handle, album));
@@ -3223,21 +3236,14 @@ impl AlbumView {
         self.apply_page_order(&album, &order, None);
     }
 
-    /// A Pages overview thumbnail of `unit` (`None`: a blank inserted one) as the canvas shows
-    /// it: the pages, the design's photos and borders, empty areas as outlines, and the text.
-    fn render_unit_thumbnail(&self, album: &AlbumRecord, unit: Option<&album_pages::Unit>) -> winapi::shared::windef::HBITMAP {
+    /// A Pages overview thumbnail of a `kind` page/spread as the canvas shows it: `design`'s areas
+    /// with the photos placed on the page/spread starting at `first_page` (`None`: an inserted,
+    /// empty one), borders, empty areas as outlines, and the text.
+    fn render_page_thumbnail(&self, album: &AlbumRecord, kind: DesignKind, first_page: Option<i64>, design: Option<i64>) -> winapi::shared::windef::HBITMAP {
         use winapi::um::wingdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, SelectObject, PS_SOLID};
         use winapi::um::winuser::{GetDC, ReleaseDC, COLOR_APPWORKSPACE, COLOR_BTNSHADOW, COLOR_WINDOW};
         let (w, h) = album_pages_modal::THUMB_SIZE;
         let page_mm = album_layout::album_page_mm(album);
-        let kind = match unit {
-            Some(unit) if album.double_sided && unit.last_page > unit.first_page => DesignKind::Spread,
-            None if album.double_sided => DesignKind::Spread,
-            _ => DesignKind::Page,
-        };
-        let first_page = unit.map(|u| u.first_page);
-        let designs = self.designs.borrow();
-        let design = first_page.and_then(|page| album_designs::selected_design(page, kind, &self.selections.borrow(), &designs).map(|d| d.id));
         let areas: Vec<DesignAreaRecord> = self.album_areas.borrow().iter().filter(|a| Some(a.design_id) == design).cloned().collect();
         let geoms: Vec<(i64, Geom)> = areas.iter().map(|a| (a.id, album_designs::geom(a))).collect();
         unsafe {
