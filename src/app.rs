@@ -686,6 +686,14 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::album_menu_design_mode])]
     album_design_mode: nwg::MenuItem,
 
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_VIEW_PAGES)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_pages])]
+    album_pages: nwg::MenuItem,
+
+    #[nwg_control(parent: album_menu, text: ui_labels::ALBUM_INSERT_PAGE)]
+    #[nwg_events(OnMenuItemSelected: [App::album_menu_insert_page])]
+    album_insert_page: nwg::MenuItem,
+
     #[nwg_control(parent: album_menu)]
     album_menu_sep_view: nwg::MenuSeparator,
 
@@ -2685,6 +2693,9 @@ impl App {
                     // Photo areas are drawn in Design mode, text areas in Album mode.
                     self.album_add_area.set_enabled(design_mode);
                     self.album_add_text.set_enabled(!design_mode);
+                    // Pages are arranged in Album mode.
+                    self.album_pages.set_enabled(!design_mode);
+                    self.album_insert_page.set_enabled(album.can_insert_page());
                 }
                 if self.docked_shown.get() == Some(DockedDoc::Album) {
                     self.refresh_status_bar();
@@ -3638,6 +3649,18 @@ impl App {
     fn album_menu_design_mode(&self) {
         if let Some(album) = self.current_album() {
             album.toggle_mode();
+        }
+    }
+
+    fn album_menu_pages(&self) {
+        if let Some(album) = self.current_album() {
+            album.open_pages();
+        }
+    }
+
+    fn album_menu_insert_page(&self) {
+        if let Some(album) = self.current_album() {
+            album.insert_page();
         }
     }
 

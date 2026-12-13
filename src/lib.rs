@@ -8,6 +8,8 @@ mod album_export;
 mod album_export_modal;
 mod album_export_progress_modal;
 mod album_layout;
+mod album_pages;
+mod album_pages_modal;
 mod album_shortcuts;
 mod album_text;
 mod album_view;

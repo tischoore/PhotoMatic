@@ -175,6 +175,25 @@ pub fn remove_pages(conn: &Connection, album: &AlbumRecord, removed: (i64, i64))
     tx.commit().map_err(DbError::Sqlite)
 }
 
+/// The Pages overview's Apply and Insert Page: renumbers what sits on each moved page/spread
+/// (design selections, photos, text areas) from its old first page to its new one — `moves`,
+/// from `album_pages::page_mapping` — and saves `album`, the album as it is afterwards (its new
+/// page count and shown page), in one transaction. Nothing is deleted; inserted pages are blank.
+pub fn rearrange_pages(conn: &Connection, album: &AlbumRecord, moves: &[(i64, i64)]) -> Result<(), DbError> {
+    let tx = conn.unchecked_transaction().map_err(DbError::Sqlite)?;
+    for table in PAGE_TABLES {
+        // Through negative numbers, so no row ever lands on a key another still holds.
+        for (old, new) in moves {
+            tx.execute(&format!("UPDATE {table} SET first_page = ?3 WHERE album_id = ?1 AND first_page = ?2"), rusqlite::params![album.id, old, -new])
+                .map_err(DbError::Sqlite)?;
+        }
+        tx.execute(&format!("UPDATE {table} SET first_page = -first_page WHERE album_id = ?1 AND first_page < 0"), rusqlite::params![album.id])
+            .map_err(DbError::Sqlite)?;
+    }
+    update_album(&tx, album)?;
+    tx.commit().map_err(DbError::Sqlite)
+}
+
 /// Deletes one album with its designs, their photo areas and its page/spread selections, in
 /// one transaction — backs the Albums tree node's Delete context menu item.
 pub fn delete_album(conn: &Connection, id: i64) -> Result<(), DbError> {
@@ -348,6 +367,64 @@ mod tests {
         assert_eq!(texts, vec![(1, "p1".to_string()), (2, "p2".to_string()), (4, "p6".to_string())]);
         let saved = get_album(&conn, id).unwrap().unwrap();
         assert_eq!((saved.page_count, saved.current_page), (5, 4));
+    }
+
+    #[test]
+    fn rearranging_moves_each_spreads_content_with_it() {
+        use crate::album_pages;
+        use crate::db::{designs, text_areas};
+        let (conn, collection_id) = migrated_conn_with_collection();
+        let id = create_album(&conn, collection_id, "A").unwrap();
+        let album = AlbumRecord { page_count: 5, current_page: 4, ..get_album(&conn, id).unwrap().unwrap() };
+        update_album(&conn, &album).unwrap();
+        let design = designs::create_design(&conn, id, "spread").unwrap();
+        let area = designs::create_area(
+            &conn,
+            &crate::db::models::DesignAreaRecord {
+                id: 0,
+                guid: String::new(),
+                design_id: design,
+                center_x_mm: 50.0,
+                center_y_mm: 60.0,
+                width_mm: 40.0,
+                height_mm: 30.0,
+                rotation_deg: 0.0,
+                layer: 1,
+                letter_order: 0,
+                corner_radius_mm: 0.0,
+                border_width_mm: 0.0,
+                border_color: 0,
+            },
+        )
+        .unwrap();
+        // Cover, 2–3, 4–5, each with a design, a photo and a text.
+        for page in [1, 2, 4] {
+            designs::select_design(&conn, id, page, design).unwrap();
+            designs::place_photo(&conn, id, page, area, &format!("k{page}")).unwrap();
+            let g = crate::album_designs::Geom { center: (50.0, 50.0), size: (40.0, 10.0), rotation_deg: 0.0 };
+            let text = crate::db::models::TextAreaRecord { text: format!("p{page}"), ..crate::album_text::new_text_area(id, page, g, &[]) };
+            text_areas::create_text_area(&conn, &text).unwrap();
+        }
+        // Swap the two spreads and put a blank spread between them: cover, 4–5, new, 2–3.
+        let order = album_pages::current_order(&album);
+        let (order, _) = album_pages::move_units(&order, &[2], 1).unwrap();
+        let order = album_pages::insert_at(&album, &order, 2).unwrap();
+        let mapping = album_pages::page_mapping(&album, &order);
+        let after = album_pages::album_after(&album, &mapping, None);
+
+        rearrange_pages(&conn, &after, &mapping.moves).unwrap();
+
+        let mut pages: Vec<i64> = designs::spread_designs(&conn, id).unwrap().into_iter().map(|(p, _)| p).collect();
+        pages.sort();
+        assert_eq!(pages, vec![1, 2, 6], "the blank spread 4–5 has no design");
+        let mut photos: Vec<(i64, String)> = designs::area_photos(&conn, id).unwrap().into_iter().map(|p| (p.first_page, p.image_key)).collect();
+        photos.sort();
+        assert_eq!(photos, vec![(1, "k1".to_string()), (2, "k4".to_string()), (6, "k2".to_string())]);
+        let mut texts: Vec<(i64, String)> = text_areas::list_text_areas(&conn, id).unwrap().into_iter().map(|t| (t.first_page, t.text)).collect();
+        texts.sort();
+        assert_eq!(texts, vec![(1, "p1".to_string()), (2, "p4".to_string()), (6, "p2".to_string())]);
+        let saved = get_album(&conn, id).unwrap().unwrap();
+        assert_eq!((saved.page_count, saved.current_page), (7, 2), "still showing the spread that was 4–5");
     }
 
     #[test]

@@ -62,6 +62,16 @@ pub const LIBRARY_DIALOG_DESIGNS: &str = "&Designs:";
 pub const LIBRARY_DIALOG_ADD: &str = "&Add";
 pub const LIBRARY_DIALOG_CANCEL: &str = "&Cancel";
 
+// ---- The Album window's Pages overview dialog ----
+pub const PAGES_DIALOG_PAGES: &str = "&Pages:";
+pub const PAGES_DIALOG_SPREADS: &str = "&Spreads:";
+pub const PAGES_DIALOG_EARLIER: &str = "Move &Earlier";
+pub const PAGES_DIALOG_LATER: &str = "Move &Later";
+pub const PAGES_DIALOG_INSERT_PAGE: &str = "&Insert Page";
+pub const PAGES_DIALOG_INSERT_SPREAD: &str = "&Insert Spread";
+pub const PAGES_DIALOG_APPLY: &str = "&Apply";
+pub const PAGES_DIALOG_CANCEL: &str = "&Cancel";
+
 // ---- Paper Sizes dialog ----
 pub const PAPER_SIZES_LIST: &str = "&Paper sizes:";
 pub const PAPER_SIZES_DELETE: &str = "&Delete";
@@ -268,6 +278,13 @@ pub const ALBUM_NEW_SPREAD_DESIGN: &str = "&Spread Design";
 pub const ALBUM_REMOVE_PHOTO: &str = "&Remove Photo";
 /// Removes the page (or, double-sided, the whole spread) shown; asks first.
 pub const ALBUM_REMOVE_PAGE: &str = "Re&move Page...";
+/// Opens the Pages overview (toolbar button; the menus' twin is `ALBUM_VIEW_PAGES`).
+pub const ALBUM_PAGES: &str = "Page&s...";
+/// Inserts a blank page — double-sided, a blank spread — after the one shown (toolbar button,
+/// menus and the canvas context menu).
+pub const ALBUM_INSERT_PAGE: &str = "&Insert Page";
+/// The View menu's, the merged Album menu's and the canvas context menu's Pages overview.
+pub const ALBUM_VIEW_PAGES: &str = "Pa&ges...";
 /// Album mode: every canvas context menu (empty spot, photo area, text area) ends with Export,
 /// as does the Library tree's album menu.
 /// No Windows-standard accelerator exists for Export, so it has a mnemonic only.
@@ -379,6 +396,12 @@ mod tests {
     #[test]
     fn library_dialog_mnemonics_are_unique() {
         assert!(duplicates(&[LIBRARY_DIALOG_DESIGNS, LIBRARY_DIALOG_ADD, LIBRARY_DIALOG_CANCEL]).is_empty());
+        for list in [PAGES_DIALOG_PAGES, PAGES_DIALOG_SPREADS] {
+            for insert in [PAGES_DIALOG_INSERT_PAGE, PAGES_DIALOG_INSERT_SPREAD] {
+                let labels = [list, PAGES_DIALOG_EARLIER, PAGES_DIALOG_LATER, insert, PAGES_DIALOG_APPLY, PAGES_DIALOG_CANCEL];
+                assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
+            }
+        }
     }
 
     #[test]
@@ -500,7 +523,7 @@ mod tests {
         assert!(duplicates(&items).is_empty(), "duplicate mnemonic in {items:?}");
     }
 
-    const ALBUM_CONTROLS: [&str; 10] = [
+    const ALBUM_CONTROLS: [&str; 12] = [
         ALBUM_PREVIOUS,
         ALBUM_NEXT,
         ALBUM_ADD_PAGES,
@@ -510,12 +533,14 @@ mod tests {
         ALBUM_DOUBLE_SIDED,
         ALBUM_ADD_PHOTO_AREA,
         ALBUM_DESIGN_MODE,
+        ALBUM_PAGES,
+        ALBUM_INSERT_PAGE,
         ALBUM_MENU,
     ];
 
     #[test]
     fn floating_album_menu_bar_and_controls_have_unique_mnemonics() {
-        let labels = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &ALBUM_CONTROLS[..9]);
+        let labels = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &ALBUM_CONTROLS[..11]);
         assert!(duplicates(&labels).is_empty(), "duplicate mnemonic in {labels:?}");
     }
 
@@ -540,6 +565,8 @@ mod tests {
                 ALBUM_VIEW_PROPERTIES_PANE,
                 ALBUM_VIEW_LOCK_SETTINGS,
                 ALBUM_VIEW_DOCK,
+                ALBUM_VIEW_PAGES,
+                ALBUM_INSERT_PAGE,
             ][..],
             &[ALBUM_HELP_ABOUT][..],
             &[
@@ -550,13 +577,15 @@ mod tests {
                 ALBUM_VIEW_DESIGN_MODE,
                 ALBUM_VIEW_PROPERTIES_PANE,
                 ALBUM_VIEW_LOCK_SETTINGS,
+                ALBUM_VIEW_PAGES,
+                ALBUM_INSERT_PAGE,
                 ALBUM_POP_OUT,
                 ALBUM_CLOSE,
             ][..],
             &[ALBUM_DESIGN_RENAME, ALBUM_DESIGN_DELETE, ALBUM_DESIGN_SAVE_TO_LIBRARY, ALBUM_DESIGN_ADD_FROM_LIBRARY][..],
             &[ALBUM_NEW_PAGE_DESIGN, ALBUM_NEW_SPREAD_DESIGN][..],
-            &[ALBUM_REMOVE_PHOTO, ALBUM_REMOVE_PAGE, ALBUM_EXPORT][..],
-            &[ALBUM_REMOVE_PAGE, ALBUM_EXPORT][..],
+            &[ALBUM_REMOVE_PHOTO, ALBUM_INSERT_PAGE, ALBUM_REMOVE_PAGE, ALBUM_VIEW_PAGES, ALBUM_EXPORT][..],
+            &[ALBUM_INSERT_PAGE, ALBUM_REMOVE_PAGE, ALBUM_VIEW_PAGES, ALBUM_EXPORT][..],
             &[
                 TEXT_MENU_FONT,
                 TEXT_MENU_SIZE,
@@ -600,7 +629,7 @@ mod tests {
     fn the_album_mode_toolbar_toggle_keeps_a_unique_mnemonic() {
         let mut album_mode = ALBUM_CONTROLS;
         album_mode[7] = ALBUM_ADD_TEXT_AREA;
-        let floating = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &album_mode[..9]);
+        let floating = with_menu_bar(&[ALBUM_FILE_MENU, ALBUM_VIEW_MENU, ALBUM_HELP_MENU], &album_mode[..11]);
         assert!(duplicates(&floating).is_empty(), "duplicate mnemonic in {floating:?}");
         let docked = with_menu_bar(&MAIN_MENU_BAR, &album_mode);
         assert!(duplicates(&docked).is_empty(), "duplicate mnemonic in {docked:?}");

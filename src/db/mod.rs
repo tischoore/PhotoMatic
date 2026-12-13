@@ -344,6 +344,11 @@ impl ProjectDb {
         albums::update_album(&self.conn, album)
     }
 
+    /// The Pages overview's Apply and Insert Page: see `albums::rearrange_pages`.
+    pub fn rearrange_pages(&self, album: &models::AlbumRecord, moves: &[(i64, i64)]) -> Result<(), DbError> {
+        albums::rearrange_pages(&self.conn, album, moves)
+    }
+
     /// Remove Page: see `albums::remove_pages`.
     pub fn remove_pages(&self, album: &models::AlbumRecord, removed: (i64, i64)) -> Result<(), DbError> {
         albums::remove_pages(&self.conn, album, removed)

@@ -21,6 +21,8 @@ use crate::album_export;
 use crate::album_export_modal;
 use crate::album_export_progress_modal;
 use crate::album_designs::{self, AlbumMode, CanvasLayer, Context, DesignForward, DesignKind, Effect, Geom, Tool};
+use crate::album_pages::{self, Slot};
+use crate::album_pages_modal;
 use crate::album_layout::{self, CanvasLayout, Forward, Orientation, PxRect, Spread, TickKind};
 use crate::album_shortcuts::{self, AlbumAction};
 use crate::album_text::{self, TextAlign, TextCommand};
@@ -43,6 +45,8 @@ const FLIP_BUTTON_WIDTH: f32 = 100.0;
 const PAGE_LABEL_WIDTH: f32 = 160.0;
 const ADD_AREA_WIDTH: f32 = 120.0;
 const MODE_BUTTON_WIDTH: f32 = 110.0;
+const PAGES_BUTTON_WIDTH: f32 = 76.0;
+const INSERT_PAGE_WIDTH: f32 = 96.0;
 const DOCK_BUTTON_WIDTH: f32 = 32.0;
 
 const PROPERTIES_WIDTH: f32 = 260.0;
@@ -289,6 +293,8 @@ pub struct AlbumView {
     paper_choices: RefCell<Vec<album_layout::PaperChoice>>,
     /// The Add from Library dialog's thread, while it's open.
     library_dialog: RefCell<Option<std::thread::JoinHandle<Option<i64>>>>,
+    /// The Pages overview's thread, and the album as it was when it opened, while it's open.
+    pages_dialog: RefCell<Option<(std::thread::JoinHandle<Option<Vec<Slot>>>, AlbumRecord)>>,
     export_run: RefCell<Option<std::thread::JoinHandle<album_export::AlbumExportOutcome>>>,
 
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
@@ -337,6 +343,15 @@ pub struct AlbumView {
     #[nwg_events(OnMenuItemSelected: [AlbumView::toggle_mode])]
     view_mode: nwg::MenuItem,
 
+    /// The toolbar's Pages... and Insert Page (mnemonic only: no standard keys).
+    #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_VIEW_PAGES)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::open_pages])]
+    view_pages: nwg::MenuItem,
+
+    #[nwg_control(parent: view_menu, text: ui_labels::ALBUM_INSERT_PAGE)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::insert_page])]
+    view_insert_page: nwg::MenuItem,
+
     #[nwg_control(parent: view_menu)]
     view_menu_sep: nwg::MenuSeparator,
 
@@ -381,6 +396,16 @@ pub struct AlbumView {
 
     #[nwg_control(parent: window, text: "", v_align: nwg::VTextAlign::Center)]
     page_label: nwg::Label,
+
+    /// Opens the Pages overview (Album mode).
+    #[nwg_control(parent: window, text: ui_labels::ALBUM_PAGES)]
+    #[nwg_events(OnButtonClick: [AlbumView::open_pages])]
+    pages_button: nwg::Button,
+
+    /// Inserts a blank page (double-sided: spread) after the one shown (Album mode).
+    #[nwg_control(parent: window, text: ui_labels::ALBUM_INSERT_PAGE)]
+    #[nwg_events(OnButtonClick: [AlbumView::insert_page])]
+    insert_page_button: nwg::Button,
 
     /// Design Mode: a push-button-style toggle, down in Design mode (making designs), up in
     /// Album mode (filling the pages).
@@ -553,9 +578,17 @@ pub struct AlbumView {
     #[nwg_control(parent: area_menu)]
     area_menu_sep: nwg::MenuSeparator,
 
+    #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_INSERT_PAGE)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::insert_page])]
+    area_menu_insert_page: nwg::MenuItem,
+
     #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_REMOVE_PAGE)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::remove_shown_pages])]
     area_menu_remove_page: nwg::MenuItem,
+
+    #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_VIEW_PAGES)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::open_pages])]
+    area_menu_pages: nwg::MenuItem,
 
     #[nwg_control(parent: area_menu, text: ui_labels::ALBUM_EXPORT)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::export_album])]
@@ -565,9 +598,17 @@ pub struct AlbumView {
     #[nwg_control(parent: window, popup: true)]
     canvas_menu: nwg::Menu,
 
+    #[nwg_control(parent: canvas_menu, text: ui_labels::ALBUM_INSERT_PAGE)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::insert_page])]
+    canvas_menu_insert_page: nwg::MenuItem,
+
     #[nwg_control(parent: canvas_menu, text: ui_labels::ALBUM_REMOVE_PAGE)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::remove_shown_pages])]
     canvas_menu_remove_page: nwg::MenuItem,
+
+    #[nwg_control(parent: canvas_menu, text: ui_labels::ALBUM_VIEW_PAGES)]
+    #[nwg_events(OnMenuItemSelected: [AlbumView::open_pages])]
+    canvas_menu_pages: nwg::MenuItem,
 
     #[nwg_control(parent: canvas_menu, text: ui_labels::ALBUM_EXPORT)]
     #[nwg_events(OnMenuItemSelected: [AlbumView::export_album])]
@@ -586,6 +627,11 @@ pub struct AlbumView {
     #[nwg_control]
     #[nwg_events(OnNotice: [AlbumView::library_dialog_closed])]
     library_notice: nwg::Notice,
+
+    /// Fired when the Pages overview closes.
+    #[nwg_control]
+    #[nwg_events(OnNotice: [AlbumView::pages_dialog_closed])]
+    pages_notice: nwg::Notice,
 
     // ---- The photo-area popup: a small tool window shown beside a clicked area ----
     #[nwg_control(
@@ -2113,6 +2159,12 @@ impl AlbumView {
         self.add_area_button.set_enabled(self.can_add());
         self.view_add_area.set_enabled(can_edit);
         self.view_add_text.set_enabled(!design_mode);
+        let can_insert = self.can_insert_page();
+        for (button, enabled) in [(&self.pages_button, !design_mode), (&self.insert_page_button, can_insert)] {
+            button.set_enabled(enabled);
+        }
+        self.view_pages.set_enabled(!design_mode);
+        self.view_insert_page.set_enabled(can_insert);
         if design_mode {
             let designs = self.designs.borrow().clone();
             let index = self.design_index.get();
@@ -2218,6 +2270,12 @@ impl AlbumView {
             .child_margin(after(TOOLBAR_GROUP_GAP))
             .child(&self.page_label)
             .child_size(button(PAGE_LABEL_WIDTH))
+            .child_margin(after(TOOLBAR_GROUP_GAP))
+            .child(&self.pages_button)
+            .child_size(button(PAGES_BUTTON_WIDTH))
+            .child_margin(after(TOOLBAR_GAP))
+            .child(&self.insert_page_button)
+            .child_size(button(INSERT_PAGE_WIDTH))
             .child_margin(after(TOOLBAR_GROUP_GAP))
             .child(&self.mode_button)
             .child_size(button(MODE_BUTTON_WIDTH))
@@ -3043,6 +3101,9 @@ impl AlbumView {
         let can_remove = self.removable_pages().is_some();
         self.area_menu_remove_page.set_enabled(can_remove);
         self.canvas_menu_remove_page.set_enabled(can_remove);
+        let can_insert = self.can_insert_page();
+        self.area_menu_insert_page.set_enabled(can_insert);
+        self.canvas_menu_insert_page.set_enabled(can_insert);
         match self.area_at(x, y) {
             Some((id, here)) if album_designs::photo_for(&self.photos.borrow(), here.first_page, id).is_some() => {
                 self.area_context.set(Some(id));
@@ -3094,6 +3155,141 @@ impl AlbumView {
         *self.album.borrow_mut() = Some(updated);
         self.refresh();
         self.emit(AlbumEvent::SettingsChanged);
+    }
+
+    // ---- Pages overview and Insert Page ----
+
+    /// Whether Insert Page can insert after the page/spread shown (Album mode, no fixed page
+    /// count, not after a lone last page: `album_pages::insert_after_shown`).
+    pub fn can_insert_page(&self) -> bool {
+        self.mode.get() == AlbumMode::Album && self.album.borrow().as_ref().is_some_and(|a| album_pages::insert_after_shown(a).is_some())
+    }
+
+    /// Insert Page: a blank page (double-sided, a blank spread) right after the one shown, which
+    /// it then shows; the later pages move up.
+    pub fn insert_page(&self) {
+        if !self.can_insert_page() {
+            return;
+        }
+        let Some(album) = self.album.borrow().clone() else { return };
+        let Some((order, new_first)) = album_pages::insert_after_shown(&album) else { return };
+        self.end_text_edit();
+        self.apply_page_order(&album, &order, Some(new_first));
+    }
+
+    /// Saves `order` (`album_pages::page_mapping`, `db::albums::rearrange_pages`) and shows the
+    /// album afterwards: `show_first_page`, or the page/spread it showed, where it now is.
+    fn apply_page_order(&self, album: &AlbumRecord, order: &[Slot], show_first_page: Option<i64>) {
+        self.drop_pick(true);
+        self.selected_text.set(None);
+        let mapping = album_pages::page_mapping(album, order);
+        let updated = album_pages::album_after(album, &mapping, show_first_page);
+        if let Err(err) = self.open_db().and_then(|db| db.rearrange_pages(&updated, &mapping.moves)) {
+            nwg::simple_message("PhotoMatic", &format!("Failed to change the pages: {err}"));
+            return;
+        }
+        *self.album.borrow_mut() = Some(updated);
+        self.reload_designs();
+        self.refresh();
+        self.emit(AlbumEvent::SettingsChanged);
+    }
+
+    /// Pages...: opens the Pages overview on thumbnails of the album as it is (Album mode; one
+    /// at a time).
+    pub fn open_pages(&self) {
+        if self.mode.get() != AlbumMode::Album || self.pages_dialog.borrow().is_some() {
+            return;
+        }
+        self.end_text_edit();
+        let Some(album) = self.album.borrow().clone() else { return };
+        let thumbnails = album_pages_modal::Thumbnails {
+            units: album_pages::units(&album).iter().map(|unit| self.render_unit_thumbnail(&album, Some(unit)) as usize).collect(),
+            blank: self.render_unit_thumbnail(&album, None) as usize,
+        };
+        let handle = album_pages_modal::open(album.clone(), thumbnails, self.pages_notice.sender());
+        *self.pages_dialog.borrow_mut() = Some((handle, album));
+    }
+
+    /// The Pages overview closed: on Apply, carries out the new order — unless the album changed
+    /// meanwhile (pages added or removed in this window), which the order no longer fits.
+    fn pages_dialog_closed(&self) {
+        let Some((handle, opened_on)) = self.pages_dialog.borrow_mut().take() else { return };
+        let Ok(Some(order)) = handle.join() else { return };
+        let Some(album) = self.album.borrow().clone() else { return };
+        if album.page_count != opened_on.page_count || album.double_sided != opened_on.double_sided || album.id != opened_on.id {
+            nwg::simple_message("PhotoMatic", "The album's pages changed while the Pages window was open, so its changes weren't applied.");
+            return;
+        }
+        self.apply_page_order(&album, &order, None);
+    }
+
+    /// A Pages overview thumbnail of `unit` (`None`: a blank inserted one) as the canvas shows
+    /// it: the pages, the design's photos and borders, empty areas as outlines, and the text.
+    fn render_unit_thumbnail(&self, album: &AlbumRecord, unit: Option<&album_pages::Unit>) -> winapi::shared::windef::HBITMAP {
+        use winapi::um::wingdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, SelectObject, PS_SOLID};
+        use winapi::um::winuser::{GetDC, ReleaseDC, COLOR_APPWORKSPACE, COLOR_BTNSHADOW, COLOR_WINDOW};
+        let (w, h) = album_pages_modal::THUMB_SIZE;
+        let page_mm = album_layout::album_page_mm(album);
+        let kind = match unit {
+            Some(unit) if album.double_sided && unit.last_page > unit.first_page => DesignKind::Spread,
+            None if album.double_sided => DesignKind::Spread,
+            _ => DesignKind::Page,
+        };
+        let first_page = unit.map(|u| u.first_page);
+        let designs = self.designs.borrow();
+        let design = first_page.and_then(|page| album_designs::selected_design(page, kind, &self.selections.borrow(), &designs).map(|d| d.id));
+        let areas: Vec<DesignAreaRecord> = self.album_areas.borrow().iter().filter(|a| Some(a.design_id) == design).cloned().collect();
+        let geoms: Vec<(i64, Geom)> = areas.iter().map(|a| (a.id, album_designs::geom(a))).collect();
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            ReleaseDC(std::ptr::null_mut(), screen);
+            let old = SelectObject(mem, bitmap as _);
+            fill(mem, PxRect { left: 0, top: 0, right: w, bottom: h }, sys_brush(COLOR_APPWORKSPACE));
+            let (scale, pages) = album_designs::thumbnail_layout(kind, page_mm, (w, h));
+            for page in &pages {
+                fill(mem, *page, sys_brush(COLOR_WINDOW));
+            }
+            let origin = pages.first().map_or((0.0, 0.0), |p| (p.left as f64, p.top as f64));
+            let to_px = |p: album_designs::Point| {
+                let (x, y) = album_designs::mm_to_px(origin, scale, p);
+                (x.round() as i32, y.round() as i32)
+            };
+            let photos = self.photos.borrow();
+            let drawn: Vec<(&DesignAreaRecord, Geom, album_designs::Radii)> = album_designs::paint_order(&areas)
+                .into_iter()
+                .map(|area| {
+                    let g = album_designs::geom(area);
+                    (area, g, design_radii(&geoms, area, &g))
+                })
+                .collect();
+            for (area, g, radii) in &drawn {
+                match first_page.and_then(|page| album_designs::photo_for(&photos, page, area.id)) {
+                    Some(photo) => self.draw_photo(mem, photo, g, *radii, origin, scale),
+                    None => {
+                        let outline: Vec<(i32, i32)> = album_designs::rounded_outline(g, *radii).into_iter().map(to_px).collect();
+                        with_pen_style(mem, AREA_COLOR, 1, PS_SOLID as i32, || polygon(mem, &outline));
+                    }
+                }
+            }
+            for (area, g, radii) in &drawn {
+                fill_border(mem, g, area, *radii, &to_px);
+            }
+            if let Some(page) = first_page {
+                for text in album_text::text_on_page(&self.text_areas.borrow(), page) {
+                    if !text.text.is_empty() {
+                        draw_turned_text(mem, text, &album_text::text_geom(text), origin, scale);
+                    }
+                }
+            }
+            for page in &pages {
+                frame(mem, *page, sys_brush(COLOR_BTNSHADOW));
+            }
+            SelectObject(mem, old);
+            DeleteDC(mem);
+            bitmap
+        }
     }
 
     // ---- Export ----
