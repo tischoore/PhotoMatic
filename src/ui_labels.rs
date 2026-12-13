@@ -100,6 +100,13 @@ pub const EDIT_ADD_COLLECTION: &str = "&Add Collection...";
 pub const EDIT_PAPER_SIZES: &str = "&Paper Sizes...";
 /// Makes and stores a thumbnail of every photo that lacks an up-to-date one (`thumbnails`).
 pub const EDIT_GENERATE_THUMBNAILS: &str = "Generate &Thumbnails";
+/// Set Time Correction's circle view (`time_links_modal`): its buttons and camera context menu.
+pub const TIME_LINKS_ALIGN: &str = "&Align Selected...";
+pub const TIME_LINKS_OK: &str = "OK";
+pub const TIME_LINKS_CANCEL: &str = "&Cancel";
+pub const TIME_LINKS_SET_MASTER: &str = "Set as &Master Camera";
+pub const TIME_LINKS_ALIGN_WITH: &str = "&Align With";
+pub const TIME_LINKS_REMOVE_LINK: &str = "&Remove Link To";
 /// The Library tree's camera-directory menu.
 pub const DIR_OPEN_IN_EXPLORER: &str = "&Open in Explorer";
 pub const DIR_IMAGE_LIST: &str = "&Image List";
@@ -419,6 +426,12 @@ mod tests {
     fn settings_dialog_mnemonics_are_unique() {
         let labels = [SETTINGS_WINDOWED, SETTINGS_FULLSCREEN, SETTINGS_OPEN_LAST_PROJECT, SETTINGS_ACCEPT, SETTINGS_CANCEL];
         assert!(duplicates(&labels).is_empty());
+    }
+
+    #[test]
+    fn the_time_correction_circle_view_has_unique_mnemonics() {
+        assert!(duplicates(&[TIME_LINKS_ALIGN, TIME_LINKS_OK, TIME_LINKS_CANCEL]).is_empty());
+        assert!(duplicates(&[TIME_LINKS_SET_MASTER, TIME_LINKS_ALIGN_WITH, TIME_LINKS_REMOVE_LINK]).is_empty());
     }
 
     #[test]

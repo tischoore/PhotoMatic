@@ -38,7 +38,7 @@ use crate::scan;
 use crate::settings::{self, AppConfig};
 use crate::settings_modal;
 use crate::shortcuts::{self, ShortcutAction};
-use crate::time_correction_modal;
+use crate::time_links_modal;
 use crate::tree_icons;
 use crate::ui_layout::{after, below, fixed, full_row, set_multiline_text, set_status_bar_visible, status_bar_height, system_face_color, uniform};
 use crate::ui_labels;
@@ -387,7 +387,7 @@ pub struct App {
     /// when the dialog opened, then the export's own thread — one album export at a time.
     album_export_dialog: RefCell<Option<(thread::JoinHandle<Option<album_export::AlbumExportOptions>>, album_export::AlbumSnapshot)>>,
     album_export_run: RefCell<Option<thread::JoinHandle<album_export::AlbumExportOutcome>>>,
-    time_correction_thread: RefCell<Option<thread::JoinHandle<Option<Vec<(Option<String>, chrono::Duration)>>>>>,
+    time_correction_thread: RefCell<Option<thread::JoinHandle<Option<time_links_modal::CircleResult>>>>,
     /// The Library tree's Project root node, and its fixed Events/Collections roots — rebuilt
     /// by every `refresh_nav_tree`, remembered so `reselect_tree_node` can restore a selection
     /// on one of them after a rebuild.
@@ -2414,8 +2414,8 @@ impl App {
             &nwg::MessageParams {
                 title: "PhotoMatic",
                 content: "Reset every photo's corrected date taken back to its original value? \
-                          This undoes every Set Time Correction alignment in this project and \
-                          cannot be undone.",
+                          This removes every Set Time Correction link between cameras and the \
+                          chosen master camera in this project, and cannot be undone.",
                 buttons: nwg::MessageButtons::YesNo,
                 icons: nwg::MessageIcons::Warning,
             },
@@ -4531,12 +4531,9 @@ impl App {
         self.refresh_nav_tree();
     }
 
-    /// Opens the Set Time Correction dialog with every event-eligible image (the same list
-    /// Generate Events uses — already RAW/compressed-linking aware), so its lanes group exactly
-    /// the directories Generate Events would cluster. Disallows a second concurrent dialog,
-    /// same guard as `open_add_collection`. Deliberately doesn't pre-check "at least two
-    /// directories with dated photos" here — `time_correction::compute_offsets` is the single
-    /// source of truth for that, surfaced via the dialog's own error message without closing it.
+    /// Opens Set Time Correction's circle view (`time_links_modal`) with the event-eligible,
+    /// undeleted photos and the project's stored camera links and master. Disallows a second
+    /// concurrent dialog, same guard as `open_add_collection`.
     fn open_time_correction(&self) {
         if self.time_correction_thread.borrow().is_some() {
             return;
@@ -4545,34 +4542,36 @@ impl App {
             nwg::simple_message("PhotoMatic", "Please choose and scan a Source Directory first.");
             return;
         };
-        let images = {
+        let (images, links, master) = {
             let db = self.db.borrow();
             let Some(db) = db.as_ref() else {
                 nwg::simple_message("PhotoMatic", "Please scan and generate metadata before setting a time correction.");
                 return;
             };
-            // Deleted photos aren't shown, but Accept still corrects them with their directory.
-            db.list_images_for_time_correction().unwrap_or_default()
+            // Deleted photos aren't shown, but OK still corrects them with their camera.
+            (db.list_images_for_time_correction().unwrap_or_default(), db.camera_links().unwrap_or_default(), db.time_master().unwrap_or_default())
         };
 
         let thumbs_path = self.current_db_path.borrow().as_deref().map(thumbnails::cache_path);
-        let handle = time_correction_modal::open(images, source_dir, thumbs_path, self.time_correction_notice.sender());
+        let input = time_links_modal::CircleInput { images, source_dir, thumbs_path, links, master };
+        let handle = time_links_modal::open(input, self.time_correction_notice.sender());
         *self.time_correction_thread.borrow_mut() = Some(handle);
     }
 
     /// Fired via `OnNotice` once the Set Time Correction dialog thread finishes. `None`
-    /// (Cancel, or the dialog's own close button) does nothing. `Some(corrections)` writes the
-    /// offsets (`ProjectDb::apply_time_corrections`) and then re-runs Generate Events
-    /// (`regenerate_events_now`) so the app is left consistent with the new alignment — events
-    /// were clustered on the pre-correction `corrected_date_taken` values, which just changed.
+    /// (Cancel, or the dialog's own close button) does nothing. `Some((links, master))` stores the
+    /// camera links and master, recalculates every photo's corrected time from them
+    /// (`ProjectDb::apply_camera_links`), then re-runs Generate Events (`regenerate_events_now`)
+    /// — events were clustered on the previous corrected times, which just changed.
     fn time_correction_dialog_closed(&self) {
         let Some(handle) = self.time_correction_thread.borrow_mut().take() else { return };
-        let Ok(Some(corrections)) = handle.join() else { return };
+        let Ok(Some((links, master))) = handle.join() else { return };
 
         {
             let mut db = self.db.borrow_mut();
             let Some(db) = db.as_mut() else { return };
-            if let Err(err) = db.apply_time_corrections(&corrections) {
+            let saved = db.replace_camera_links(&links).and_then(|()| db.set_time_master(master.as_ref())).and_then(|()| db.apply_camera_links());
+            if let Err(err) = saved {
                 nwg::simple_message("PhotoMatic", &format!("Failed to apply the time correction: {err}"));
                 return;
             }
@@ -4767,6 +4766,15 @@ impl App {
 
         self.metadata_progress.set_visible(false);
         *self.db.borrow_mut() = db;
+        // Newly read photos start on their camera's own clock: give them their camera's
+        // correction, so Set Time Correction's links keep holding.
+        if let Some(db) = self.db.borrow_mut().as_mut() {
+            if db.camera_links().is_ok_and(|links| !links.is_empty()) {
+                if let Err(err) = db.apply_camera_links() {
+                    nwg::simple_message("PhotoMatic", &format!("Failed to reapply the time correction: {err}"));
+                }
+            }
+        }
         // Generate MetaData creates/fills the default collection, so the tree's Collections
         // node (and its photo counts) may have changed.
         self.refresh_nav_tree();

@@ -8,6 +8,7 @@ mod migrations;
 pub mod models;
 mod project_settings;
 mod text_areas;
+mod time_links;
 
 pub use albums::new_guid;
 pub use collections::DEFAULT_COLLECTION_DESCRIPTION;
@@ -229,11 +230,48 @@ impl ProjectDb {
         images::update_metadata(&self.conn, key, metadata)
     }
 
-    /// Shifts `corrected_date_taken` by each `(toplevel_dir, offset)` pair's offset, for every
-    /// dated row under that directory, in one transaction — backs the Set Time Correction
-    /// dialog's Accept button.
-    pub fn apply_time_corrections(&mut self, corrections: &[(Option<String>, Duration)]) -> Result<(), DbError> {
-        images::apply_time_corrections(&mut self.conn, corrections)
+    /// Sets every photo's `corrected_date_taken` to its `date_taken` plus its camera's correction
+    /// (`None`: no correction) — Set Time Correction's OK, and reapplying after Generate MetaData.
+    pub fn set_time_corrections(&mut self, corrections: &[(Option<String>, Option<Duration>)]) -> Result<(), DbError> {
+        images::set_time_corrections(&mut self.conn, corrections)
+    }
+
+    /// Recalculates every photo's corrected time from the stored camera links and master: each
+    /// camera's `date_taken` plus its correction along the links from the master
+    /// (`time_correction::camera_offsets`), its own clock when no link reaches it. The master is
+    /// the chosen one, else the camera with the most (undeleted, event-eligible) photos.
+    pub fn apply_camera_links(&mut self) -> Result<(), DbError> {
+        use crate::time_correction::{camera_offsets, effective_master, group_lanes, Camera};
+        let links = self.camera_links()?;
+        let chosen = self.time_master()?;
+        let counts: Vec<(Camera, usize)> =
+            group_lanes(self.list_images_for_time_correction()?).into_iter().map(|lane| (lane.toplevel_dir, lane.photos.len())).collect();
+        let mut cameras: Vec<Camera> = self.list_images()?.into_iter().map(|image| image.toplevel_dir).collect();
+        cameras.sort();
+        cameras.dedup();
+        let corrections = match effective_master(chosen.as_ref(), &counts) {
+            Some(master) => camera_offsets(&master, &cameras, &links),
+            None => cameras.into_iter().map(|camera| (camera, None)).collect(),
+        };
+        self.set_time_corrections(&corrections)
+    }
+
+    /// Set Time Correction's camera links.
+    pub fn camera_links(&self) -> Result<Vec<crate::time_correction::CameraLink>, DbError> {
+        time_links::list_links(&self.conn)
+    }
+
+    pub fn replace_camera_links(&self, links: &[crate::time_correction::CameraLink]) -> Result<(), DbError> {
+        time_links::replace_links(&self.conn, links)
+    }
+
+    /// The chosen master camera, `None` when none has been chosen.
+    pub fn time_master(&self) -> Result<Option<crate::time_correction::Camera>, DbError> {
+        time_links::master(&self.conn)
+    }
+
+    pub fn set_time_master(&self, master: Option<&crate::time_correction::Camera>) -> Result<(), DbError> {
+        time_links::set_master(&self.conn, master)
     }
 
     /// Per-directory, per-extension image counts backing the Left Navigation tree.
@@ -565,10 +603,12 @@ impl ProjectDb {
         images::clear_time_correction(&self.conn, key)
     }
 
-    /// Resets every image's `corrected_date_taken` back to its original `date_taken` — the main
-    /// window's Edit > Clear All Time Correction.
+    /// Resets every image's `corrected_date_taken` back to its original `date_taken` and forgets
+    /// Set Time Correction's camera links and master — Clear All Time Correction.
     pub fn clear_all_time_corrections(&self) -> Result<(), DbError> {
-        images::clear_all_time_corrections(&self.conn)
+        images::clear_all_time_corrections(&self.conn)?;
+        time_links::replace_links(&self.conn, &[])?;
+        time_links::set_master(&self.conn, None)
     }
 
     /// Removes one image from every collection it belongs to, default collection included —
@@ -651,7 +691,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 27);
+        assert_eq!(db.schema_version().unwrap(), 28);
     }
 
     #[test]

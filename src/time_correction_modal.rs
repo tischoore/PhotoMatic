@@ -7,7 +7,6 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
-use chrono::Duration;
 use native_windows_derive::NwgUi;
 use native_windows_gui as nwg;
 use nwg::NativeUi;
@@ -17,7 +16,7 @@ use crate::db::models::ImageRecord;
 use crate::explorer;
 use crate::image_viewer;
 use crate::thumbnails;
-use crate::time_correction::{self, LaneSelection};
+use crate::time_correction::{self, CameraLink};
 
 /// The thumbnails' size: drawn from the stored thumbnails (`thumbnails`, 200 px), so they stay
 /// sharp at this size.
@@ -25,20 +24,27 @@ const THUMBNAIL_SIZE: f32 = 128.0;
 const THUMB_BORDER: f32 = 3.0;
 const THUMB_CELL: f32 = THUMBNAIL_SIZE + 2.0 * THUMB_BORDER;
 const THUMB_GAP: f32 = 4.0;
-/// The thumbnail cells a card has: its strip is virtual, these few cells show whichever photos
-/// the strip's scrollbar (counting photos, not pixels) has scrolled to (`show_strip`).
-const THUMBS_VISIBLE_PER_CARD: usize = 4;
+/// The fewest and most thumbnail cells a card's strip has — as many as fit the screen's width
+/// (`dialog_layout`). The strip is virtual: these few cells show whichever photos its scrollbar
+/// (counting photos, not pixels) has scrolled to (`show_strip`).
+const MIN_STRIP_CELLS: usize = 4;
+const MAX_STRIP_CELLS: usize = 10;
 /// How many decoded thumbnails a card keeps before dropping those no longer on screen.
 const DECODED_CACHE: usize = 64;
-const CARD_STRIP_VIEWPORT_WIDTH: f32 =
-    THUMBS_VISIBLE_PER_CARD as f32 * THUMB_CELL + (THUMBS_VISIBLE_PER_CARD as f32 - 1.0) * THUMB_GAP;
 const CARD_STRIP_HEIGHT: f32 = THUMB_CELL;
 const SCROLLBAR_THICKNESS: f32 = 17.0;
 const CARD_PADDING: f32 = 8.0;
 const CARD_HEADER_HEIGHT: f32 = 22.0;
 const CARD_STATUS_HEIGHT: f32 = 18.0;
 const CARD_INNER_GAP: f32 = 4.0;
-const CARD_WIDTH: f32 = CARD_STRIP_VIEWPORT_WIDTH + 2.0 * CARD_PADDING;
+/// A strip of `cells` thumbnails' width.
+fn strip_width(cells: usize) -> f32 {
+    cells as f32 * THUMB_CELL + (cells as f32 - 1.0) * THUMB_GAP
+}
+
+fn card_width(cells: usize) -> f32 {
+    strip_width(cells) + 2.0 * CARD_PADDING
+}
 const CARD_HEIGHT: f32 = 2.0 * CARD_PADDING
     + CARD_HEADER_HEIGHT
     + CARD_INNER_GAP
@@ -53,17 +59,18 @@ const FOOTER_HEIGHT: f32 = 30.0;
 /// Room the window's title bar and borders take beyond its client area.
 const WINDOW_FRAME: (f32, f32) = (16.0, 40.0);
 
-/// How the card grid is laid out: cards side by side, and card rows shown before the grid
-/// scrolls. Chosen to fit the screen (`dialog_layout`).
+/// How the two cameras' cards are laid out: one above the other, card rows shown before the grid
+/// scrolls, and thumbnail cells per strip. Chosen to fit the screen (`dialog_layout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GridLayout {
     cards_per_row: usize,
     visible_rows: usize,
+    cells: usize,
 }
 
 impl GridLayout {
     fn content_width(&self) -> f32 {
-        self.cards_per_row as f32 * CARD_WIDTH + (self.cards_per_row as f32 - 1.0) * CARD_GAP
+        self.cards_per_row as f32 * card_width(self.cells) + (self.cards_per_row as f32 - 1.0) * CARD_GAP
     }
 
     /// The window's client width: the grid, its scrollbar and the padding.
@@ -81,15 +88,18 @@ impl GridLayout {
     }
 }
 
-/// The largest grid that fits a `work_area` (width, height) screen: two cards per row where they
-/// fit, else one; up to three rows, at least one.
+/// The pair view's layout on a `work_area` (width, height) screen: the two cameras' cards one
+/// above the other (both visible where they fit, else one at a time), each strip with as many
+/// cells as fit the width, between `MIN_STRIP_CELLS` and `MAX_STRIP_CELLS`.
 fn dialog_layout(work_area: (i32, i32)) -> GridLayout {
-    let fits = |layout: &GridLayout| {
-        layout.dialog_width() + WINDOW_FRAME.0 <= work_area.0 as f32 && layout.dialog_height() + WINDOW_FRAME.1 <= work_area.1 as f32
-    };
-    let cards_per_row = if fits(&GridLayout { cards_per_row: 2, visible_rows: 1 }) { 2 } else { 1 };
-    let visible_rows = (1..=3).rev().find(|&rows| fits(&GridLayout { cards_per_row, visible_rows: rows })).unwrap_or(1);
-    GridLayout { cards_per_row, visible_rows }
+    let fits_width = |layout: &GridLayout| layout.dialog_width() + WINDOW_FRAME.0 <= work_area.0 as f32;
+    let fits = |layout: &GridLayout| fits_width(layout) && layout.dialog_height() + WINDOW_FRAME.1 <= work_area.1 as f32;
+    let cells = (MIN_STRIP_CELLS..=MAX_STRIP_CELLS)
+        .rev()
+        .find(|&cells| fits_width(&GridLayout { cards_per_row: 1, visible_rows: 1, cells }))
+        .unwrap_or(MIN_STRIP_CELLS);
+    let visible_rows = if fits(&GridLayout { cards_per_row: 1, visible_rows: 2, cells }) { 2 } else { 1 };
+    GridLayout { cards_per_row: 1, visible_rows, cells }
 }
 
 /// The screen's work area (without the taskbar): left, top, width, height.
@@ -116,28 +126,28 @@ const VSCROLL_HANDLER_ID: usize = 0x1_0000;
 /// see `init`'s doc comment).
 const HSCROLL_HANDLER_ID: usize = 0x1_0001;
 
-/// Opens the Set Time Correction dialog on its own thread and returns a handle whose `join()`
-/// yields `Some(corrections)` — one `(toplevel_dir, offset)` pair per non-baseline lane, ready
-/// for `ProjectDb::apply_time_corrections` — if the user hit Accept, or `None` on Cancel/close.
+/// Opens Set Time Correction's pair view on its own thread — the two cameras whose photos
+/// `images` holds, one strip above the other — and returns a handle whose `join()` yields the
+/// `CameraLink` the user's two chosen photos make if they hit Accept, or `None` on Cancel/close.
+/// `existing` is the pair's current link, if any: its photos start selected.
 /// Same thread-per-dialog pattern as `settings_modal.rs`/`collection_modal.rs` (NWG only allows
 /// one message loop per thread), plus `export_modal.rs`'s `CoInitializeEx`/`CoUninitialize`
 /// bracket: this dialog decodes thumbnails via `nwg::ImageDecoder`, which needs COM initialized
 /// on the thread that uses it.
 ///
-/// `images` should be `ProjectDb::list_images_for_event_generation`'s result (already
-/// RAW/compressed-linking aware) — grouped into lanes by `TimeCorrectionDialog::init`, fired via
+/// `images` is the two cameras' photos from `ProjectDb::list_images_for_time_correction` (already
+/// RAW/compressed-linking aware, deleted photos left out) — grouped into lanes by `init`, fired via
 /// `OnInit` once `dispatch`'s message loop starts, by which point `images`/`source_dir` below are
 /// already populated (see `init`'s doc comment). `init` immediately shows a small "Generating
 /// Thumbnails" spinner dialog and kicks off `generate_thumbnails` on a second, inner background
-/// thread rather than decoding synchronously — `images` is the *entire* project's event-eligible
-/// list, not scoped to one event, so decoding every photo before the window can even appear would
-/// otherwise freeze it (invisibly, with no feedback) for as long as that takes.
+/// thread rather than decoding synchronously, so the window doesn't freeze while it works.
 pub fn open(
     images: Vec<ImageRecord>,
     source_dir: PathBuf,
     thumbs_path: Option<PathBuf>,
+    existing: Option<CameraLink>,
     sender: nwg::NoticeSender,
-) -> thread::JoinHandle<Option<Vec<(Option<String>, Duration)>>> {
+) -> thread::JoinHandle<Option<CameraLink>> {
     thread::spawn(move || {
         unsafe {
             winapi::um::combaseapi::CoInitializeEx(std::ptr::null_mut(), winapi::um::objbase::COINIT_APARTMENTTHREADED);
@@ -151,6 +161,7 @@ pub fn open(
         *dialog.images.borrow_mut() = images;
         *dialog.source_dir.borrow_mut() = source_dir;
         *dialog.thumbs_path.borrow_mut() = thumbs_path;
+        *dialog.existing.borrow_mut() = existing;
 
         dispatch();
 
@@ -171,7 +182,7 @@ pub fn open(
 /// to dispatch (`bypasses_dialog_navigation`), leave every other message (Tab, mnemonics, etc.)
 /// routed through `IsDialogMessageW` exactly as before, so normal dialog-style focus navigation
 /// between Accept/Cancel is unaffected.
-fn dispatch() {
+pub(crate) fn dispatch() {
     unsafe {
         let mut msg: winapi::um::winuser::MSG = std::mem::zeroed();
         while winapi::um::winuser::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) != 0 {
@@ -294,7 +305,7 @@ struct ThumbnailCell {
 
 /// One directory's card in the dialog's grid: its ordered photo list, which one is currently
 /// selected (`current_index`), and the controls displaying it — a bold/larger directory-name
-/// header, a virtual strip of `THUMBS_VISIBLE_PER_CARD` clickable `ThumbnailCell`s showing the
+/// header, a virtual strip of a few clickable `ThumbnailCell`s showing the
 /// photos `strip_scrollbar` (counting photos) has scrolled to, and a status label. Built at runtime by `build_card` (the number of lanes
 /// — one per top-level directory with at least one event-eligible photo — is only known once the
 /// project's images are grouped), so these can't be static `#[nwg_control]` fields on
@@ -303,17 +314,13 @@ struct ThumbnailCell {
 struct Lane {
     toplevel_dir: Option<String>,
     photos: Vec<ImageRecord>,
-    /// Which photo is currently selected, or `None` if the user has deselected the lane entirely
-    /// (clicked its selected thumbnail a second time) — a deselected lane shows no outline on any
-    /// thumbnail and is excluded from the correction (see `select_thumbnail`).
+    /// Which photo is selected — the photo of the moment both cameras captured.
     current_index: Cell<Option<usize>>,
-    /// Shows the directory name plus its live offset from the baseline lane, or "not selected"
-    /// while the lane is deselected (see `refresh_lane_headers`) — text is refreshed on every
-    /// thumbnail click, in this lane or any other, since a click in the baseline lane shifts every
-    /// other lane's displayed offset too.
+    /// Shows the camera's name: "(reference)" on the first card, the live offset to it on the
+    /// second (see `refresh_lane_headers`) — refreshed on every thumbnail click in either card.
     dir_label: nwg::Label,
     status_label: nwg::Label,
-    /// The `THUMBS_VISIBLE_PER_CARD` cells, left to right; cell `c` shows photo
+    /// The strip's cells, left to right (as many as `dialog_layout` fits); cell `c` shows photo
     /// `first_shown + c` (`strip_photo`). A strip of every photo side by side would be far wider
     /// than the ±32,767 px Win32 child windows reliably paint, so the strip is virtual.
     thumbnails: Vec<ThumbnailCell>,
@@ -341,7 +348,9 @@ pub struct TimeCorrectionDialog {
     /// Decodes thumbnails as they scroll into view (`show_strip`), on this dialog's thread
     /// (COM is initialised by `open`).
     decoder: RefCell<Option<nwg::ImageDecoder>>,
-    result: RefCell<Option<Vec<(Option<String>, Duration)>>>,
+    result: RefCell<Option<CameraLink>>,
+    /// The pair's link before this alignment, whose photos start selected.
+    existing: RefCell<Option<CameraLink>>,
     /// Set before `generate_thumbnails` is spawned, read by `on_progress_window_close` to decide
     /// whether closing `progress_window` must be treated as Cancel (still generating) or allowed
     /// through normally (already finished — `thumbnails_ready` closes it programmatically itself).
@@ -383,7 +392,7 @@ pub struct TimeCorrectionDialog {
     #[allow(dead_code)]
     hscroll_handler: RefCell<Option<nwg::RawEventHandler>>,
 
-    #[nwg_control(size: (800, 400), position: (420, 150), title: "Set Time Correction", flags: "WINDOW")]
+    #[nwg_control(size: (800, 400), position: (420, 150), title: "Align Two Cameras", flags: "WINDOW")]
     #[nwg_events(
         OnInit: [TimeCorrectionDialog::init(RC_SELF)],
         OnWindowClose: [TimeCorrectionDialog::exit],
@@ -512,10 +521,11 @@ impl TimeCorrectionDialog {
             let row = index / cards_per_row;
             let col = index % cards_per_row;
             let position = (
-                (col as f32 * (CARD_WIDTH + CARD_GAP)) as i32,
+                (col as f32 * (card_width(layout.cells) + CARD_GAP)) as i32,
                 (row as f32 * (CARD_HEIGHT + CARD_GAP)) as i32,
             );
-            let lane = build_card(&dialog.grid_content, header_font_ref, group, jpegs, position);
+            let chosen = dialog.existing.borrow().as_ref().and_then(|link| link.key_for(&group.toplevel_dir).map(str::to_string));
+            let lane = build_card(&dialog.grid_content, header_font_ref, group, jpegs, position, layout.cells, chosen.as_deref());
             show_strip(&lane, decoder.as_ref());
             lanes.push(lane);
         }
@@ -640,7 +650,7 @@ impl TimeCorrectionDialog {
                 let next = scroll_offset_after(
                     lane.first_shown.get() as i32,
                     lane.photos.len() as i32,
-                    THUMBS_VISIBLE_PER_CARD as i32,
+                    lane.thumbnails.len() as i32,
                     LOWORD(w as u32),
                     scroll_track_pos(scrollbar_hwnd),
                     1,
@@ -686,27 +696,19 @@ impl TimeCorrectionDialog {
         }
     }
 
-    /// Gathers each lane's currently-selected photo (and whether it's deselected entirely) and
-    /// hands it to the pure `time_correction::compute_offsets` — on success, stores the result
-    /// and closes; on failure (fewer than two lanes *included*, or an included lane's selection
-    /// has no `corrected_date_taken` yet), shows the error and leaves the dialog open so the user
-    /// can fix it, the same validate-then-close-or-explain shape `collection_modal::accept` uses.
+    /// Makes the link the two selected photos give (`CameraLink::between`) and closes; when a
+    /// photo has no date yet, shows why and leaves the dialog open so the user can choose another,
+    /// the same validate-then-close-or-explain shape `collection_modal::accept` uses.
     fn accept(&self) {
-        let selections: Vec<LaneSelection> = self
-            .lanes
-            .borrow()
-            .iter()
-            .map(|lane| LaneSelection {
-                toplevel_dir: lane.toplevel_dir.clone(),
-                photo_count: lane.photos.len(),
-                selected_corrected_date_taken: lane.current_index.get().and_then(|i| lane.photos.get(i)).and_then(|p| p.corrected_date_taken),
-                included: lane.current_index.get().is_some(),
-            })
-            .collect();
-
-        match time_correction::compute_offsets(&selections) {
-            Ok(corrections) => {
-                *self.result.borrow_mut() = Some(corrections);
+        let lanes = self.lanes.borrow();
+        let selected: Vec<&ImageRecord> = lanes.iter().filter_map(|lane| lane.current_index.get().and_then(|i| lane.photos.get(i))).collect();
+        let link = match selected.as_slice() {
+            [a, b] => CameraLink::between(a, b),
+            _ => Err("Select one photo in each camera.".to_string()),
+        };
+        match link {
+            Ok(link) => {
+                *self.result.borrow_mut() = Some(link);
                 self.window.close();
             }
             Err(message) => {
@@ -726,10 +728,10 @@ impl TimeCorrectionDialog {
 
 /// Builds one lane's card (parented to `parent`, the placeholder `grid_content`) at `position`
 /// (top-left, in `grid_content`-local coordinates): a bold/larger directory-name header, every
-/// `THUMBS_VISIBLE_PER_CARD` empty `ThumbnailCell`s in a row (filled by `show_strip` from `jpegs`,
-/// one per photo of `group`, same order), the strip's scrollbar counting photos, and a status
-/// label. The strip's own scrollbar is only shown
-/// when the lane has more photos than fit in `THUMBS_VISIBLE_PER_CARD` — every card still
+/// `cells` empty `ThumbnailCell`s in a row (filled by `show_strip` from `jpegs`, one per photo of
+/// `group`, same order), the strip's scrollbar counting photos, and a status label. `chosen` is
+/// the key of the photo to start selected (scrolled into view), else the first. The strip's own
+/// scrollbar is only shown when the lane has more photos than `cells` — every card still
 /// reserves the space for it, so every card in a grid row stays the same height regardless of
 /// photo count.
 fn build_card(
@@ -738,7 +740,12 @@ fn build_card(
     group: time_correction::LaneImages,
     jpegs: Vec<Option<Vec<u8>>>,
     position: (i32, i32),
+    cells: usize,
+    chosen: Option<&str>,
 ) -> Lane {
+    let strip_w = strip_width(cells);
+    let selected = chosen.and_then(|key| group.photos.iter().position(|p| p.key == key)).unwrap_or(0);
+    let first_shown = selected.saturating_sub(cells / 2).min(strip_max_first(group.photos.len(), cells));
     let (card_x, card_y) = position;
     let dir_text = group.toplevel_dir.clone().unwrap_or_else(|| "(root)".to_string());
 
@@ -748,7 +755,7 @@ fn build_card(
         .text(&dir_text)
         .font(Some(header_font))
         .position((card_x + CARD_PADDING as i32, card_y + CARD_PADDING as i32))
-        .size((CARD_STRIP_VIEWPORT_WIDTH as i32, CARD_HEADER_HEIGHT as i32))
+        .size((strip_w as i32, CARD_HEADER_HEIGHT as i32))
         .build(&mut dir_label)
         .expect("Failed to build a card's directory label");
 
@@ -758,12 +765,12 @@ fn build_card(
         .parent(parent)
         .flags(nwg::FrameFlags::VISIBLE)
         .position((card_x + CARD_PADDING as i32, strip_y))
-        .size((CARD_STRIP_VIEWPORT_WIDTH as i32, CARD_STRIP_HEIGHT as i32))
+        .size((strip_w as i32, CARD_STRIP_HEIGHT as i32))
         .build(&mut strip_viewport)
         .expect("Failed to build a card's thumbnail strip viewport");
 
-    let mut thumbnails = Vec::with_capacity(THUMBS_VISIBLE_PER_CARD);
-    for cell in 0..THUMBS_VISIBLE_PER_CARD {
+    let mut thumbnails = Vec::with_capacity(cells);
+    for cell in 0..cells {
         let cell_x = (cell as f32 * (THUMB_CELL + THUMB_GAP)) as i32;
 
         let mut outline = nwg::Frame::default();
@@ -794,58 +801,48 @@ fn build_card(
         .parent(parent)
         .flags(nwg::ScrollBarFlags::VISIBLE | nwg::ScrollBarFlags::HORIZONTAL)
         .position((card_x + CARD_PADDING as i32, scrollbar_y))
-        .size((CARD_STRIP_VIEWPORT_WIDTH as i32, SCROLLBAR_THICKNESS as i32))
-        .range(Some(0..strip_max_first(group.photos.len(), THUMBS_VISIBLE_PER_CARD)))
-        .pos(Some(0))
+        .size((strip_w as i32, SCROLLBAR_THICKNESS as i32))
+        .range(Some(0..strip_max_first(group.photos.len(), cells)))
+        .pos(Some(first_shown))
         .build(&mut strip_scrollbar)
         .expect("Failed to build a card's thumbnail strip scrollbar");
-    strip_scrollbar.set_visible(group.photos.len() > THUMBS_VISIBLE_PER_CARD);
+    strip_scrollbar.set_visible(group.photos.len() > cells);
 
     let status_y = scrollbar_y + SCROLLBAR_THICKNESS as i32 + CARD_INNER_GAP as i32;
     let mut status_label = nwg::Label::default();
     nwg::Label::builder()
         .parent(parent)
-        .text(&lane_status_text(&group.photos, Some(0)))
+        .text(&lane_status_text(&group.photos, Some(selected)))
         .position((card_x + CARD_PADDING as i32, status_y))
-        .size((CARD_STRIP_VIEWPORT_WIDTH as i32, CARD_STATUS_HEIGHT as i32))
+        .size((strip_w as i32, CARD_STATUS_HEIGHT as i32))
         .build(&mut status_label)
         .expect("Failed to build a card's status label");
 
     Lane {
         toplevel_dir: group.toplevel_dir,
         photos: group.photos,
-        current_index: Cell::new(Some(0)),
+        current_index: Cell::new(Some(selected)),
         dir_label,
         status_label,
         thumbnails,
         strip_viewport,
-        first_shown: Cell::new(0),
+        first_shown: Cell::new(first_shown),
         jpegs,
         decoded: RefCell::new(HashMap::new()),
         strip_scrollbar,
     }
 }
 
-/// Handles a click on `lane`'s `clicked_index` thumbnail: if it's already the lane's selected
-/// photo, this is the *second* click on it, so the lane is deselected entirely (`new_index` is
-/// `None` — no thumbnail shows an outline, and the lane is excluded from the correction).
-/// Otherwise `clicked_index` becomes the new selection, whether the lane was previously deselected
-/// or had a different photo selected. Toggles the old and new `ThumbnailCell`'s outline visibility
-/// and updates the status label, then redraws the strip (`show_strip`) so the outline sits on the
-/// selected photo's cell, if it's scrolled into view.
+/// Handles a click on `lane`'s `clicked_index` thumbnail: it becomes the lane's selected photo,
+/// the status label follows, and the strip is redrawn (`show_strip`) so the outline sits on it.
 ///
 /// The outline is a plain `WS_BORDER` frame rather than a painted/colored highlight deliberately:
-/// this dialog can be opened repeatedly and a lane can hold hundreds of photos, and both
 /// `panel_background::paint` and `ImageFrame::background_color` allocate a GDI brush plus a raw
-/// event handler with no cleanup path — fine for the handful of permanent, process-lifetime
-/// frames they're otherwise used for, but here it would leak one GDI brush per thumbnail per
-/// dialog open, eventually exhausting the process's GDI object quota app-wide. `set_visible` has
-/// no such cost.
+/// event handler with no cleanup path, which would leak per thumbnail per dialog open;
+/// `set_visible` has no such cost.
 fn select_thumbnail(lane: &Lane, clicked_index: usize, decoder: Option<&nwg::ImageDecoder>) {
-    let old_index = lane.current_index.get();
-    let new_index = if old_index == Some(clicked_index) { None } else { Some(clicked_index) };
-    lane.current_index.set(new_index);
-    lane.status_label.set_text(&lane_status_text(&lane.photos, new_index));
+    lane.current_index.set(Some(clicked_index));
+    lane.status_label.set_text(&lane_status_text(&lane.photos, Some(clicked_index)));
     show_strip(lane, decoder);
 }
 
@@ -856,7 +853,7 @@ fn show_strip(lane: &Lane, decoder: Option<&nwg::ImageDecoder>) {
     let first = lane.first_shown.get();
     let mut decoded = lane.decoded.borrow_mut();
     if decoded.len() > DECODED_CACHE {
-        decoded.retain(|index, _| (first..first + THUMBS_VISIBLE_PER_CARD).contains(index));
+        decoded.retain(|index, _| (first..first + lane.thumbnails.len()).contains(index));
     }
     let size = (THUMBNAIL_SIZE as u32, THUMBNAIL_SIZE as u32);
     for (cell_index, cell) in lane.thumbnails.iter().enumerate() {
@@ -902,36 +899,39 @@ fn scroll_track_pos(scrollbar: winapi::shared::windef::HWND) -> i32 {
     info.nTrackPos
 }
 
-/// Recomputes and redraws every card's directory-name header with its live offset from the
-/// baseline lane (`0` for the baseline itself, signed `HH:MM:SS` for the rest, a call-out when a
-/// selection has no `corrected_date_taken` yet, or "not selected" for a deselected lane) — called
-/// once `lanes` is fully built and again after every thumbnail click, since a click in the
-/// baseline lane changes every other lane's offset, not just the clicked one. Builds the same
-/// `LaneSelection` shape `accept` does, from each lane's currently selected photo (or lack of one).
+/// Redraws both cards' headers: the first camera is the reference, the second shows how far its
+/// clock is from the first's by the two selected photos (`pair_offset_text`).
 fn refresh_lane_headers(lanes: &[Lane]) {
-    let selections: Vec<LaneSelection> = lanes
-        .iter()
-        .map(|lane| LaneSelection {
-            toplevel_dir: lane.toplevel_dir.clone(),
-            photo_count: lane.photos.len(),
-            selected_corrected_date_taken: lane.current_index.get().and_then(|i| lane.photos.get(i)).and_then(|p| p.corrected_date_taken),
-            included: lane.current_index.get().is_some(),
-        })
-        .collect();
+    fn selected(lane: &Lane) -> Option<&ImageRecord> {
+        lane.current_index.get().and_then(|i| lane.photos.get(i))
+    }
+    let first = lanes.first().and_then(selected);
+    for (index, lane) in lanes.iter().enumerate() {
+        let name = time_correction::camera_label(&lane.toplevel_dir);
+        let text = if index == 0 {
+            format!("{name}   (reference)")
+        } else {
+            let reference = lanes.first().map(|l| time_correction::camera_label(&l.toplevel_dir)).unwrap_or_default();
+            format!("{name}   {}", pair_offset_text(first, selected(lane), reference))
+        };
+        lane.dir_label.set_text(&text);
+    }
+}
 
-    for (lane, offset) in lanes.iter().zip(time_correction::lane_offsets(&selections)) {
-        let dir_text = lane.toplevel_dir.clone().unwrap_or_else(|| "(root)".to_string());
-        lane.dir_label.set_text(&format!("{dir_text}   {}", time_correction::format_lane_offset(offset)));
+/// How far the second camera's selected photo is from the reference camera's, as the time to add
+/// to it: `+00:05:00 to 50D`, or a note when either photo has no date yet.
+fn pair_offset_text(reference: Option<&ImageRecord>, other: Option<&ImageRecord>, reference_name: &str) -> String {
+    match (reference.and_then(|p| p.date_taken), other.and_then(|p| p.date_taken)) {
+        (Some(a), Some(b)) => format!("{} to {reference_name}", time_correction::format_offset(a - b)),
+        _ => "no date yet".to_string(),
     }
 }
 
 /// The status label text under a lane's thumbnail strip: filename, position within the lane, and
-/// the selected photo's `corrected_date_taken` (or a call-out that it's missing, since that also
-/// means `compute_offsets` will reject this lane's current selection if left there) — or, when
-/// `index` is `None` (the lane has been deselected), a call-out that it's excluded from the
-/// correction entirely. Pure so it's unit-testable without a window.
+/// the selected photo's `corrected_date_taken` (or a call-out that it's missing) — or, when
+/// `index` is `None`, nothing. Pure so it's unit-testable without a window.
 fn lane_status_text(photos: &[ImageRecord], index: Option<usize>) -> String {
-    let Some(index) = index else { return "Not part of the time correction".to_string() };
+    let Some(index) = index else { return String::new() };
     let Some(photo) = photos.get(index) else { return String::new() };
     let filename = photo.path.rsplit('/').next().unwrap_or(photo.path.as_str());
     match photo.corrected_date_taken {
@@ -1045,12 +1045,9 @@ mod tests {
     }
 
     #[test]
-    fn lane_status_text_calls_out_a_deselected_lane() {
+    fn lane_status_text_is_empty_without_a_selection() {
         let photos = vec![photo("50D/a.jpg", Some("2026-01-01 10:00:00"))];
-
-        let text = lane_status_text(&photos, None);
-
-        assert!(text.contains("Not part of the time correction"));
+        assert_eq!(lane_status_text(&photos, None), "");
     }
 
     #[test]
@@ -1081,13 +1078,26 @@ mod tests {
     }
 
     #[test]
-    fn the_dialog_fits_the_screen() {
-        assert_eq!(dialog_layout((1920, 1040)), GridLayout { cards_per_row: 2, visible_rows: 3 });
-        assert_eq!(dialog_layout((1366, 728)), GridLayout { cards_per_row: 2, visible_rows: 2 });
-        assert_eq!(dialog_layout((1024, 728)), GridLayout { cards_per_row: 1, visible_rows: 2 });
-        assert_eq!(dialog_layout((640, 300)), GridLayout { cards_per_row: 1, visible_rows: 1 }, "at least one card");
+    fn the_two_cameras_fit_the_screen_with_as_many_thumbnails_as_room_allows() {
+        assert_eq!(dialog_layout((1920, 1040)), GridLayout { cards_per_row: 1, visible_rows: 2, cells: 10 });
+        assert_eq!(dialog_layout((1366, 728)), GridLayout { cards_per_row: 1, visible_rows: 2, cells: 9 });
+        assert_eq!(dialog_layout((1024, 728)), GridLayout { cards_per_row: 1, visible_rows: 2, cells: 6 });
+        assert_eq!(dialog_layout((640, 300)), GridLayout { cards_per_row: 1, visible_rows: 1, cells: 4 }, "at least one card of four");
         let big = dialog_layout((1920, 1040));
         assert!(big.dialog_width() + WINDOW_FRAME.0 <= 1920.0 && big.dialog_height() + WINDOW_FRAME.1 <= 1040.0);
+    }
+
+    #[test]
+    fn the_second_camera_shows_its_time_to_the_reference() {
+        let at = |dir: &str, date: &str| ImageRecord {
+            toplevel_dir: Some(dir.to_string()),
+            date_taken: Some(NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S").unwrap()),
+            ..ImageRecord::default()
+        };
+        let reference = at("50D", "2026-01-01 10:00:00");
+        let other = at("Pixel7", "2026-01-01 10:05:00");
+        assert_eq!(pair_offset_text(Some(&reference), Some(&other), "50D"), "-00:05:00 to 50D");
+        assert_eq!(pair_offset_text(Some(&reference), Some(&ImageRecord::default()), "50D"), "no date yet");
     }
 
     #[test]

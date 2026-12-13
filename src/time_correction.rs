@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use chrono::{Duration, NaiveDateTime};
+use chrono::Duration;
 
 use crate::db::models::ImageRecord;
 
@@ -14,7 +14,7 @@ pub struct LaneImages {
     pub photos: Vec<ImageRecord>,
 }
 
-/// Groups `images` (expected to be `ProjectDb::list_images_for_event_generation`'s result —
+/// Groups `images` (expected to be `ProjectDb::list_images_for_time_correction`'s result —
 /// already RAW/compressed-linking aware, since `linked_key` is only ever set while Link RAW+JPG
 /// is on) into one `LaneImages` per distinct `toplevel_dir`, each internally sorted
 /// `(corrected_date_taken, path)` — the same ordering `db::images::list_images_by_directory`
@@ -22,11 +22,9 @@ pub struct LaneImages {
 /// Groups themselves come back sorted by photo count descending — directories with more photos
 /// (more likely alignment references) surface first in the Set Time Correction dialog's card
 /// grid — with ties broken by `toplevel_dir` ascending (`None`/root first, then alphabetical);
-/// that tie-break is a stable sort over the initial `BTreeMap` order, so it agrees with
-/// `compute_offsets`'s own independent baseline tie-break without the two sharing code. A
+/// that tie-break is a stable sort over the initial `BTreeMap` order. A
 /// directory with no images in `images` (e.g. its only photo is a linked RAW with no independent
-/// slide) simply never produces an entry, so it never gets a lane and never participates in
-/// baseline selection.
+/// slide) simply never produces an entry, so it never gets a lane.
 pub fn group_lanes(images: Vec<ImageRecord>) -> Vec<LaneImages> {
     let mut groups: BTreeMap<Option<String>, Vec<ImageRecord>> = BTreeMap::new();
     for image in images {
@@ -44,161 +42,234 @@ pub fn group_lanes(images: Vec<ImageRecord>) -> Vec<LaneImages> {
     lanes
 }
 
-/// One lane's contribution to `compute_offsets`: which directory it is, how many photos it
-/// holds (used to pick the baseline), the `corrected_date_taken` of whichever photo the user
-/// currently has that lane's Prev/Next stepped to, and whether the user has left the lane
-/// selected at all — a lane the user deselected (clicking its selected thumbnail a second time)
-/// has `included: false` and takes no part in `compute_offsets`/`lane_offsets`: it can't become
-/// the baseline, and it never appears in `compute_offsets`'s result, so its photos are left
-/// uncorrected by this run.
+/// A camera — a top-level directory of the source directory; `None` is the project-root bucket.
+pub type Camera = Option<String>;
+
+/// A camera's name for display: its directory, or "(root)".
+pub fn camera_label(camera: &Camera) -> &str {
+    camera.as_deref().unwrap_or("(root)")
+}
+
+/// Two cameras brought into relation by a photo of the same moment in each (Set Time
+/// Correction's pair view): `offset` is what to add to camera `b`'s `date_taken` to put it on
+/// camera `a`'s clock. Kept with `a < b` (`None`, the root, first), so a pair has one form.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LaneSelection {
-    pub toplevel_dir: Option<String>,
-    pub photo_count: usize,
-    pub selected_corrected_date_taken: Option<NaiveDateTime>,
-    pub included: bool,
+pub struct CameraLink {
+    pub a: Camera,
+    pub b: Camera,
+    pub key_a: String,
+    pub key_b: String,
+    pub offset: Duration,
 }
 
-/// Computes each non-baseline *included* lane's `corrected_date_taken` offset from the photo the
-/// user has currently aligned it to, relative to the included lane with the most photos (the
-/// baseline, implicitly offset zero and excluded from the result). Ties on photo count are broken
-/// by `toplevel_dir` ascending — `None` (the project-root bucket) wins a tie over any named
-/// directory, matching `group_lanes`'s ordering. A deselected (`included: false`) lane is skipped
-/// entirely: it's never eligible as baseline and never appears in the result, leaving its photos
-/// untouched by whatever `apply_time_corrections` does with this function's output.
-///
-/// Each returned offset is `baseline's selection − that lane's selection`, meant to be *added*
-/// to `corrected_date_taken`.
-///
-/// Errors (the message names the offending lane, for display via `nwg::modal_error_message`
-/// without closing the dialog) when: fewer than two lanes are *included*; the baseline lane's
-/// current selection has no `corrected_date_taken` yet; or any other included lane's current
-/// selection doesn't either — in both of the latter cases, Generate MetaData hasn't run on that
-/// photo yet and there's nothing to align against.
-pub fn compute_offsets(selections: &[LaneSelection]) -> Result<Vec<(Option<String>, Duration)>, String> {
-    let included: Vec<usize> = (0..selections.len()).filter(|&i| selections[i].included).collect();
-    if included.len() < 2 {
-        return Err("At least two included folders are needed to set a time correction.".to_string());
-    }
-
-    let baseline_idx = baseline_index_among(selections, &included);
-    let baseline = &selections[baseline_idx];
-
-    let baseline_dt = baseline.selected_corrected_date_taken.ok_or_else(|| missing_date_message(&baseline.toplevel_dir))?;
-
-    let mut offsets = Vec::new();
-    for &index in &included {
-        if index == baseline_idx {
-            continue;
+impl CameraLink {
+    /// The link the user's two photos of one moment make, from their original `date_taken`
+    /// (so it doesn't depend on any earlier correction). Errors when a photo has no date yet or
+    /// both are from the same camera.
+    pub fn between(photo_a: &ImageRecord, photo_b: &ImageRecord) -> Result<CameraLink, String> {
+        if photo_a.toplevel_dir == photo_b.toplevel_dir {
+            return Err("Choose photos from two different cameras.".to_string());
         }
-        let lane = &selections[index];
-        let dt = lane.selected_corrected_date_taken.ok_or_else(|| missing_date_message(&lane.toplevel_dir))?;
-        offsets.push((lane.toplevel_dir.clone(), baseline_dt - dt));
+        let date = |photo: &ImageRecord| photo.date_taken.ok_or_else(|| missing_date_message(&photo.toplevel_dir));
+        let (date_a, date_b) = (date(photo_a)?, date(photo_b)?);
+        let link = CameraLink {
+            a: photo_a.toplevel_dir.clone(),
+            b: photo_b.toplevel_dir.clone(),
+            key_a: photo_a.key.clone(),
+            key_b: photo_b.key.clone(),
+            offset: date_a - date_b,
+        };
+        Ok(if link.a > link.b { link.reversed() } else { link })
     }
 
-    Ok(offsets)
-}
-
-/// A lane's display-only offset from the baseline, as shown live in the Set Time Correction
-/// dialog's card headers (see `lane_offsets`) — unlike `compute_offsets`, this never errors out
-/// the whole batch over one lane's missing date, since it must still render a header for every
-/// other lane while the user works.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaneOffset {
-    /// The included lane with the most photos — always displayed as `0`, never computed against
-    /// itself.
-    Baseline,
-    /// `baseline's selection − this lane's selection`, meant to be *added* to `corrected_date_taken`.
-    Offset(Duration),
-    /// Either the baseline's or this lane's current selection has no `corrected_date_taken` yet
-    /// (Generate MetaData hasn't run on it), so no offset can be computed.
-    Unknown,
-    /// The user deselected this lane (clicked its selected thumbnail a second time) — it takes no
-    /// part in the correction, isn't eligible as baseline, and is skipped by `compute_offsets`.
-    NotSelected,
-}
-
-/// The index, among `candidates` (indices into `selections`), of the one with the most photos,
-/// ties broken by `toplevel_dir` ascending (`None`/root wins a tie over any named directory) —
-/// shared by `compute_offsets` and `lane_offsets` so both agree on which lane is the baseline.
-/// `candidates` must not be empty.
-fn baseline_index_among(selections: &[LaneSelection], candidates: &[usize]) -> usize {
-    let mut ordered: Vec<usize> = candidates.to_vec();
-    ordered.sort_by(|&a, &b| {
-        selections[b].photo_count.cmp(&selections[a].photo_count).then_with(|| selections[a].toplevel_dir.cmp(&selections[b].toplevel_dir))
-    });
-    ordered[0]
-}
-
-/// One `LaneOffset` per lane in `selections`, same order, for the Set Time Correction dialog's
-/// card headers — recomputed on every thumbnail click (including in the baseline lane itself,
-/// which shifts every other lane's offset) so the headers always reflect the current selections.
-/// A deselected lane always renders as `NotSelected`; if no lane is included at all, every lane
-/// renders as `NotSelected` since there's no baseline to compute anything against.
-pub fn lane_offsets(selections: &[LaneSelection]) -> Vec<LaneOffset> {
-    if selections.is_empty() {
-        return Vec::new();
+    fn reversed(self) -> CameraLink {
+        CameraLink { a: self.b, b: self.a, key_a: self.key_b, key_b: self.key_a, offset: -self.offset }
     }
 
-    let included: Vec<usize> = (0..selections.len()).filter(|&i| selections[i].included).collect();
-    if included.is_empty() {
-        return selections.iter().map(|_| LaneOffset::NotSelected).collect();
+    /// Whether this link joins cameras `x` and `y` (in either order).
+    pub fn joins(&self, x: &Camera, y: &Camera) -> bool {
+        (&self.a == x && &self.b == y) || (&self.a == y && &self.b == x)
     }
 
-    let baseline_idx = baseline_index_among(selections, &included);
-    let baseline_dt = selections[baseline_idx].selected_corrected_date_taken;
+    /// The camera at the other end from `camera`, with what to add to the offset (to the master's
+    /// clock) of `camera` to get the other's — `None` when `camera` isn't on this link.
+    fn step_from(&self, camera: &Camera) -> Option<(&Camera, Duration)> {
+        if &self.a == camera {
+            Some((&self.b, self.offset))
+        } else if &self.b == camera {
+            Some((&self.a, -self.offset))
+        } else {
+            None
+        }
+    }
 
-    selections
-        .iter()
-        .enumerate()
-        .map(|(index, lane)| {
-            if !lane.included {
-                return LaneOffset::NotSelected;
+    /// The photo key this link chose in `camera`, if it's one of its ends.
+    pub fn key_for(&self, camera: &Camera) -> Option<&str> {
+        if &self.a == camera {
+            Some(&self.key_a)
+        } else if &self.b == camera {
+            Some(&self.key_b)
+        } else {
+            None
+        }
+    }
+}
+
+/// Each of `cameras`' correction: what to add to its photos' `date_taken` to put them on the
+/// `master`'s clock, found by following `links` out from the master (which gets zero). A camera
+/// no link path reaches gets `None` — it keeps its own clock.
+pub fn camera_offsets(master: &Camera, cameras: &[Camera], links: &[CameraLink]) -> Vec<(Camera, Option<Duration>)> {
+    let mut found: BTreeMap<Camera, Duration> = BTreeMap::new();
+    found.insert(master.clone(), Duration::zero());
+    let mut queue = std::collections::VecDeque::from([master.clone()]);
+    while let Some(camera) = queue.pop_front() {
+        let here = found[&camera];
+        for link in links {
+            if let Some((other, step)) = link.step_from(&camera) {
+                if !found.contains_key(other) {
+                    found.insert(other.clone(), here + step);
+                    queue.push_back(other.clone());
+                }
             }
-            if index == baseline_idx {
-                return LaneOffset::Baseline;
-            }
-            match (baseline_dt, lane.selected_corrected_date_taken) {
-                (Some(baseline_dt), Some(dt)) => LaneOffset::Offset(baseline_dt - dt),
-                _ => LaneOffset::Unknown,
-            }
-        })
-        .collect()
+        }
+    }
+    cameras.iter().map(|camera| (camera.clone(), found.get(camera).copied())).collect()
 }
 
-/// Renders a `LaneOffset` for display in a card header: `"0"` for the baseline, a signed
-/// `HH:MM:SS` for a computed offset, a call-out matching `lane_status_text`'s wording when the
-/// offset can't be computed yet, or `"not selected"` when the user has deselected the lane.
-pub fn format_lane_offset(offset: LaneOffset) -> String {
-    match offset {
-        LaneOffset::Baseline => "0".to_string(),
-        LaneOffset::Offset(duration) => format_offset(duration),
-        LaneOffset::Unknown => "no date yet".to_string(),
-        LaneOffset::NotSelected => "not selected".to_string(),
+/// What relating cameras `a` and `b` would do to `links`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkCheck {
+    /// They aren't related yet: a new line.
+    New,
+    /// They already have a line of their own, which the new one replaces.
+    Replaces,
+    /// They're already related through these cameras; a direct line would close a loop.
+    Loop(Vec<Camera>),
+}
+
+/// Whether `a` and `b` can be linked — only one path may join any two cameras.
+pub fn link_check(links: &[CameraLink], a: &Camera, b: &Camera) -> LinkCheck {
+    if links.iter().any(|link| link.joins(a, b)) {
+        return LinkCheck::Replaces;
     }
+    let mut came_from: BTreeMap<Camera, Camera> = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::from([a.clone()]);
+    came_from.insert(a.clone(), a.clone());
+    while let Some(camera) = queue.pop_front() {
+        if &camera == b {
+            let mut via = Vec::new();
+            let mut step = came_from[b].clone();
+            while &step != a {
+                via.push(step.clone());
+                step = came_from[&step].clone();
+            }
+            via.reverse();
+            return LinkCheck::Loop(via);
+        }
+        for link in links {
+            if let Some((other, _)) = link.step_from(&camera) {
+                if !came_from.contains_key(other) {
+                    came_from.insert(other.clone(), camera.clone());
+                    queue.push_back(other.clone());
+                }
+            }
+        }
+    }
+    LinkCheck::New
+}
+
+/// The message for a refused link that would close a loop.
+pub fn loop_message(a: &Camera, b: &Camera, via: &[Camera]) -> String {
+    let names: Vec<&str> = via.iter().map(camera_label).collect();
+    format!(
+        "{} and {} are already related through {}. Remove one of those links first (right-click a camera > Remove Link).",
+        camera_label(a),
+        camera_label(b),
+        names.join(", ")
+    )
+}
+
+/// `links` with `link` added, replacing any earlier line between the same two cameras.
+pub fn with_link(links: &[CameraLink], link: CameraLink) -> Vec<CameraLink> {
+    let mut out: Vec<CameraLink> = links.iter().filter(|l| !l.joins(&link.a, &link.b)).cloned().collect();
+    out.push(link);
+    out
+}
+
+/// `links` without the line between `a` and `b`.
+pub fn remove_link(links: &[CameraLink], a: &Camera, b: &Camera) -> Vec<CameraLink> {
+    links.iter().filter(|l| !l.joins(a, b)).cloned().collect()
+}
+
+/// The cameras `camera` has a line to, in link order.
+pub fn linked_cameras<'a>(links: &'a [CameraLink], camera: &Camera) -> Vec<&'a Camera> {
+    links.iter().filter_map(|link| link.step_from(camera).map(|(other, _)| other)).collect()
+}
+
+/// The master camera when none has been chosen: the one with the most photos, ties going to the
+/// directory name that sorts first (the root before any named directory). `None` without cameras.
+pub fn default_master(cameras: &[(Camera, usize)]) -> Option<Camera> {
+    cameras.iter().max_by(|(a, na), (b, nb)| na.cmp(nb).then_with(|| b.cmp(a))).map(|(camera, _)| camera.clone())
+}
+
+/// The master to use: `chosen` while it's still one of `cameras`, else `default_master`.
+pub fn effective_master(chosen: Option<&Camera>, cameras: &[(Camera, usize)]) -> Option<Camera> {
+    match chosen {
+        Some(chosen) if cameras.iter().any(|(camera, _)| camera == chosen) => Some(chosen.clone()),
+        _ => default_master(cameras),
+    }
+}
+
+/// Where the circle view draws its cameras in an area of `size`: the master at the centre (first)
+/// and the `others` evenly around a ring, starting at the top and going clockwise, kept
+/// `circle_radius` plus a margin inside the area.
+pub fn circle_layout(others: usize, size: (i32, i32), circle_radius: i32) -> Vec<(i32, i32)> {
+    let centre = (size.0 / 2, size.1 / 2);
+    let ring = ((size.0.min(size.1) / 2) - circle_radius - 12).max(circle_radius * 2);
+    let mut points = vec![centre];
+    for i in 0..others {
+        let angle = -std::f64::consts::FRAC_PI_2 + i as f64 * std::f64::consts::TAU / others as f64;
+        points.push((centre.0 + (ring as f64 * angle.cos()).round() as i32, centre.1 + (ring as f64 * angle.sin()).round() as i32));
+    }
+    points
+}
+
+/// The camera (index into `points`) whose circle of `radius` contains `point`.
+pub fn camera_at(point: (i32, i32), points: &[(i32, i32)], radius: i32) -> Option<usize> {
+    points.iter().position(|&(x, y)| {
+        let (dx, dy) = ((point.0 - x) as i64, (point.1 - y) as i64);
+        dx * dx + dy * dy <= (radius as i64) * (radius as i64)
+    })
+}
+
+/// How far `point` is from the segment `from`–`to`, in pixels.
+pub fn distance_to_segment(point: (i32, i32), from: (i32, i32), to: (i32, i32)) -> f64 {
+    let (px, py) = (point.0 as f64, point.1 as f64);
+    let (ax, ay, bx, by) = (from.0 as f64, from.1 as f64, to.0 as f64, to.1 as f64);
+    let (dx, dy) = (bx - ax, by - ay);
+    let length = dx * dx + dy * dy;
+    let t = if length == 0.0 { 0.0 } else { (((px - ax) * dx + (py - ay) * dy) / length).clamp(0.0, 1.0) };
+    ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
 }
 
 /// Formats a `Duration` as a signed `HH:MM:SS`, e.g. `+01:23:45` or `-00:05:00` — hours are not
 /// capped at 24, so a multi-day offset still renders as a single (larger) hour count rather than
 /// wrapping.
-fn format_offset(duration: Duration) -> String {
+pub fn format_offset(duration: Duration) -> String {
     let total_seconds = duration.num_seconds();
     let sign = if total_seconds < 0 { '-' } else { '+' };
     let magnitude = total_seconds.abs();
     format!("{sign}{:02}:{:02}:{:02}", magnitude / 3600, (magnitude % 3600) / 60, magnitude % 60)
 }
 
-fn lane_label(toplevel_dir: &Option<String>) -> &str {
-    toplevel_dir.as_deref().unwrap_or("(root)")
-}
-
 fn missing_date_message(toplevel_dir: &Option<String>) -> String {
-    format!("\"{}\" has no corrected date yet on the selected photo — run Generate MetaData first.", lane_label(toplevel_dir))
+    format!("\"{}\" has no date yet on the selected photo — run Generate MetaData first.", camera_label(toplevel_dir))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDateTime;
 
     fn image(path: &str, toplevel_dir: Option<&str>, corrected_date_taken: Option<&str>) -> ImageRecord {
         ImageRecord {
@@ -255,202 +326,89 @@ mod tests {
         assert_eq!(paths, vec!["50D/c.jpg", "50D/a.jpg", "50D/b.jpg"]);
     }
 
-    fn selection(toplevel_dir: Option<&str>, photo_count: usize, selected: Option<&str>) -> LaneSelection {
-        LaneSelection {
-            toplevel_dir: toplevel_dir.map(|s| s.to_string()),
-            photo_count,
-            selected_corrected_date_taken: selected.map(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()),
-            included: true,
+    fn cam(name: &str) -> Camera {
+        Some(name.to_string())
+    }
+
+    fn link(a: &str, b: &str, seconds: i64) -> CameraLink {
+        CameraLink { a: cam(a), b: cam(b), key_a: format!("{a}-key"), key_b: format!("{b}-key"), offset: Duration::seconds(seconds) }
+    }
+
+    fn dated(key: &str, dir: Option<&str>, date: &str) -> ImageRecord {
+        ImageRecord {
+            key: key.to_string(),
+            toplevel_dir: dir.map(|s| s.to_string()),
+            date_taken: Some(NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S").unwrap()),
+            ..ImageRecord::default()
         }
     }
 
-    fn excluded(mut lane: LaneSelection) -> LaneSelection {
-        lane.included = false;
-        lane
+    #[test]
+    fn a_link_is_made_from_the_two_photos_original_dates_in_one_order() {
+        let fast = dated("p", Some("Pixel7"), "2026-01-01 10:05:00");
+        let slow = dated("c", Some("50D"), "2026-01-01 10:00:00");
+        let link = CameraLink::between(&fast, &slow).unwrap();
+        // 50D sorts first, so it's `a`: Pixel7 (b) runs 5 minutes ahead of it.
+        assert_eq!((link.a.as_deref(), link.b.as_deref(), link.offset), (Some("50D"), Some("Pixel7"), Duration::minutes(-5)));
+        assert_eq!((link.key_a.as_str(), link.key_b.as_str()), ("c", "p"));
+        assert_eq!(CameraLink::between(&slow, &fast).unwrap(), link, "either order gives the same link");
+        assert!(CameraLink::between(&slow, &dated("d", Some("50D"), "2026-01-01 09:00:00")).is_err());
+        assert!(CameraLink::between(&slow, &ImageRecord { toplevel_dir: cam("X"), ..ImageRecord::default() }).unwrap_err().contains("no date"));
     }
 
     #[test]
-    fn compute_offsets_errors_with_fewer_than_two_lanes() {
-        let selections = vec![selection(Some("50D"), 10, Some("2026-01-01 10:00:00"))];
-        assert!(compute_offsets(&selections).is_err());
+    fn offsets_follow_the_links_out_from_the_master_in_both_directions() {
+        // A–B: +60 s puts B on A's clock; B–C: +30 s puts C on B's clock.
+        let links = vec![link("A", "B", 60), link("B", "C", 30)];
+        let cameras = vec![cam("A"), cam("B"), cam("C"), cam("D")];
+        let from_a = camera_offsets(&cam("A"), &cameras, &links);
+        let secs = |offsets: &[(Camera, Option<Duration>)]| offsets.iter().map(|(_, o)| o.map(|d| d.num_seconds())).collect::<Vec<_>>();
+        assert_eq!(secs(&from_a), vec![Some(0), Some(60), Some(90), None], "D has no link: its own clock");
+        let from_c = camera_offsets(&cam("C"), &cameras, &links);
+        assert_eq!(secs(&from_c), vec![Some(-90), Some(-30), Some(0), None], "a new master turns the signs");
     }
 
     #[test]
-    fn compute_offsets_errors_with_fewer_than_two_included_lanes() {
-        let selections = vec![
-            selection(Some("50D"), 10, Some("2026-01-01 10:00:00")),
-            excluded(selection(Some("40D"), 5, Some("2026-01-01 10:00:00"))),
-        ];
-        assert!(compute_offsets(&selections).is_err());
+    fn only_one_path_may_join_two_cameras() {
+        let links = vec![link("A", "B", 1), link("B", "C", 1)];
+        assert_eq!(link_check(&links, &cam("A"), &cam("D")), LinkCheck::New);
+        assert_eq!(link_check(&links, &cam("B"), &cam("A")), LinkCheck::Replaces);
+        assert_eq!(link_check(&links, &cam("A"), &cam("C")), LinkCheck::Loop(vec![cam("B")]));
+        assert!(loop_message(&cam("A"), &cam("C"), &[cam("B")]).starts_with("A and C are already related through B."));
     }
 
     #[test]
-    fn compute_offsets_skips_an_excluded_lane_entirely() {
-        let selections = vec![
-            selection(Some("50D"), 10, Some("2026-01-01 12:00:00")),
-            selection(Some("40D"), 3, Some("2026-01-01 11:30:00")),
-            excluded(selection(Some("60D"), 20, Some("2026-01-01 09:00:00"))),
-        ];
-
-        let offsets = compute_offsets(&selections).unwrap();
-
-        // 60D has the most photos but is excluded, so it neither becomes the baseline nor
-        // receives an offset; 50D (the largest included lane) is the baseline instead.
-        assert_eq!(offsets.len(), 1);
-        assert_eq!(offsets[0].0, Some("40D".to_string()));
-        assert_eq!(offsets[0].1, Duration::minutes(30));
+    fn links_are_replaced_removed_and_listed_per_camera() {
+        let links = vec![link("A", "B", 1), link("B", "C", 1)];
+        let replaced = with_link(&links, link("A", "B", 7));
+        assert_eq!(replaced.len(), 2);
+        assert_eq!(replaced.iter().find(|l| l.joins(&cam("B"), &cam("A"))).unwrap().offset, Duration::seconds(7));
+        let removed = remove_link(&links, &cam("C"), &cam("B"));
+        assert_eq!(removed, vec![link("A", "B", 1)]);
+        assert_eq!(linked_cameras(&links, &cam("B")), vec![&cam("A"), &cam("C")]);
+        assert_eq!(links[0].key_for(&cam("B")), Some("B-key"));
     }
 
     #[test]
-    fn compute_offsets_picks_the_lane_with_the_most_photos_as_baseline() {
-        let selections = vec![
-            selection(Some("40D"), 5, Some("2026-01-01 10:00:00")),
-            selection(Some("50D"), 10, Some("2026-01-01 10:05:00")),
-        ];
-
-        let offsets = compute_offsets(&selections).unwrap();
-
-        // 50D (10 photos) is the baseline, so only 40D gets an offset.
-        assert_eq!(offsets.len(), 1);
-        assert_eq!(offsets[0].0, Some("40D".to_string()));
-        assert_eq!(offsets[0].1, Duration::minutes(5));
+    fn the_master_is_the_chosen_camera_or_the_one_with_most_photos() {
+        let cameras = vec![(cam("50D"), 10), (cam("40D"), 10), (None, 3)];
+        assert_eq!(default_master(&cameras), Some(cam("40D")), "a tie goes to the name sorting first");
+        assert_eq!(effective_master(Some(&None), &cameras), Some(None));
+        assert_eq!(effective_master(Some(&cam("gone")), &cameras), Some(cam("40D")), "a vanished choice falls back");
+        assert_eq!(default_master(&[]), None);
     }
 
     #[test]
-    fn compute_offsets_breaks_a_photo_count_tie_by_directory_name_with_root_winning() {
-        let selections = vec![
-            selection(Some("50D"), 10, Some("2026-01-01 10:00:00")),
-            selection(None, 10, Some("2026-01-01 09:00:00")),
-        ];
-
-        let offsets = compute_offsets(&selections).unwrap();
-
-        // Root (None) wins the tie, so 50D is the one corrected, by -1 hour (root - 50D).
-        assert_eq!(offsets.len(), 1);
-        assert_eq!(offsets[0].0, Some("50D".to_string()));
-        assert_eq!(offsets[0].1, Duration::hours(-1));
-    }
-
-    #[test]
-    fn compute_offsets_computes_baseline_minus_lane_for_every_non_baseline_lane() {
-        let selections = vec![
-            selection(Some("50D"), 10, Some("2026-01-01 12:00:00")),
-            selection(Some("40D"), 3, Some("2026-01-01 11:30:00")),
-            selection(Some("60D"), 2, Some("2026-01-01 12:10:00")),
-        ];
-
-        let offsets = compute_offsets(&selections).unwrap();
-
-        assert_eq!(offsets.len(), 2);
-        let forty_d = offsets.iter().find(|(dir, _)| dir.as_deref() == Some("40D")).unwrap();
-        assert_eq!(forty_d.1, Duration::minutes(30));
-        let sixty_d = offsets.iter().find(|(dir, _)| dir.as_deref() == Some("60D")).unwrap();
-        assert_eq!(sixty_d.1, Duration::minutes(-10));
-    }
-
-    #[test]
-    fn compute_offsets_errors_naming_the_baseline_when_its_selection_has_no_corrected_date() {
-        let selections = vec![selection(Some("50D"), 10, None), selection(Some("40D"), 5, Some("2026-01-01 10:00:00"))];
-
-        let err = compute_offsets(&selections).unwrap_err();
-
-        assert!(err.contains("50D"));
-    }
-
-    #[test]
-    fn compute_offsets_errors_naming_a_non_baseline_lane_when_its_selection_has_no_corrected_date() {
-        let selections = vec![selection(Some("50D"), 10, Some("2026-01-01 10:00:00")), selection(Some("40D"), 5, None)];
-
-        let err = compute_offsets(&selections).unwrap_err();
-
-        assert!(err.contains("40D"));
-    }
-
-    #[test]
-    fn lane_offsets_marks_the_largest_lane_baseline_and_computes_the_rest() {
-        let selections = vec![
-            selection(Some("40D"), 5, Some("2026-01-01 10:00:00")),
-            selection(Some("50D"), 10, Some("2026-01-01 10:05:00")),
-        ];
-
-        let offsets = lane_offsets(&selections);
-
-        assert_eq!(offsets[1], LaneOffset::Baseline);
-        assert_eq!(offsets[0], LaneOffset::Offset(Duration::minutes(5)));
-    }
-
-    #[test]
-    fn lane_offsets_breaks_a_photo_count_tie_the_same_way_compute_offsets_does() {
-        let selections = vec![selection(Some("50D"), 10, Some("2026-01-01 10:00:00")), selection(None, 10, Some("2026-01-01 09:00:00"))];
-
-        let offsets = lane_offsets(&selections);
-
-        // Root (None) wins the tie, matching compute_offsets_breaks_a_photo_count_tie_with_root_winning.
-        assert_eq!(offsets[0], LaneOffset::Offset(Duration::hours(-1)));
-        assert_eq!(offsets[1], LaneOffset::Baseline);
-    }
-
-    #[test]
-    fn lane_offsets_is_unknown_when_the_baseline_has_no_selection() {
-        let selections = vec![selection(Some("50D"), 10, None), selection(Some("40D"), 5, Some("2026-01-01 10:00:00"))];
-
-        let offsets = lane_offsets(&selections);
-
-        assert_eq!(offsets[0], LaneOffset::Baseline);
-        assert_eq!(offsets[1], LaneOffset::Unknown);
-    }
-
-    #[test]
-    fn lane_offsets_is_unknown_when_a_non_baseline_lane_has_no_selection() {
-        let selections = vec![selection(Some("50D"), 10, Some("2026-01-01 10:00:00")), selection(Some("40D"), 5, None)];
-
-        let offsets = lane_offsets(&selections);
-
-        assert_eq!(offsets[1], LaneOffset::Unknown);
-    }
-
-    #[test]
-    fn lane_offsets_on_a_single_lane_is_just_the_baseline() {
-        let selections = vec![selection(Some("50D"), 10, Some("2026-01-01 10:00:00"))];
-
-        assert_eq!(lane_offsets(&selections), vec![LaneOffset::Baseline]);
-    }
-
-    #[test]
-    fn lane_offsets_on_an_empty_slice_is_empty() {
-        assert_eq!(lane_offsets(&[]), Vec::new());
-    }
-
-    #[test]
-    fn lane_offsets_marks_a_deselected_lane_not_selected_and_ineligible_as_baseline() {
-        let selections = vec![
-            selection(Some("50D"), 10, Some("2026-01-01 12:00:00")),
-            excluded(selection(Some("60D"), 20, Some("2026-01-01 09:00:00"))),
-        ];
-
-        let offsets = lane_offsets(&selections);
-
-        // 60D has more photos but is excluded, so 50D (the only included lane) is the baseline.
-        assert_eq!(offsets[0], LaneOffset::Baseline);
-        assert_eq!(offsets[1], LaneOffset::NotSelected);
-    }
-
-    #[test]
-    fn lane_offsets_is_all_not_selected_when_no_lane_is_included() {
-        let selections = vec![excluded(selection(Some("50D"), 10, Some("2026-01-01 10:00:00"))), excluded(selection(Some("40D"), 5, None))];
-
-        let offsets = lane_offsets(&selections);
-
-        assert_eq!(offsets, vec![LaneOffset::NotSelected, LaneOffset::NotSelected]);
-    }
-
-    #[test]
-    fn format_lane_offset_renders_each_variant() {
-        assert_eq!(format_lane_offset(LaneOffset::Baseline), "0");
-        assert_eq!(format_lane_offset(LaneOffset::Offset(Duration::minutes(5))), "+00:05:00");
-        assert_eq!(format_lane_offset(LaneOffset::Offset(Duration::hours(-1))), "-01:00:00");
-        assert_eq!(format_lane_offset(LaneOffset::Unknown), "no date yet");
-        assert_eq!(format_lane_offset(LaneOffset::NotSelected), "not selected");
+    fn the_circle_puts_the_master_in_the_middle_and_the_others_around_it() {
+        let points = circle_layout(4, (400, 300), 40);
+        assert_eq!(points[0], (200, 150));
+        assert_eq!(points.len(), 5);
+        assert_eq!(points[1].0, 200, "the first camera is straight above");
+        assert!(points[1].1 < 150 && points[3].1 > 150);
+        assert_eq!(camera_at((205, 150), &points, 40), Some(0));
+        assert_eq!(camera_at((5, 5), &points, 40), None);
+        assert!(distance_to_segment((5, 5), (0, 0), (10, 0)) - 5.0 < 1e-9);
+        assert!(distance_to_segment((20, 0), (0, 0), (10, 0)) - 10.0 < 1e-9);
     }
 
     #[test]

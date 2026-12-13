@@ -50,6 +50,7 @@ mod shortcuts;
 mod thumbnails;
 mod time_correction;
 mod time_correction_modal;
+mod time_links_modal;
 mod tree_icons;
 mod ui_labels;
 mod ui_layout;

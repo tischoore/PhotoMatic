@@ -241,8 +241,8 @@ pub fn set_color_blend(conn: &Connection, key: &str, blend: f64) -> Result<(), D
 }
 
 /// Resets one photo's `corrected_date_taken` back to its original `date_taken` — backs the
-/// Image Viewer's Edit > Clear Time Correction, undoing any per-directory shift a previous
-/// Set Time Correction run (`apply_time_corrections`) applied to it.
+/// Image Viewer's Edit > Clear Time Correction, undoing the shift Set Time Correction
+/// (`set_time_corrections`) gave it.
 pub fn clear_time_correction(conn: &Connection, key: &str) -> Result<(), DbError> {
     conn.execute("UPDATE images SET corrected_date_taken = date_taken WHERE key = ?1", rusqlite::params![key])
         .map_err(DbError::Sqlite)?;
@@ -307,25 +307,20 @@ pub fn list_images_by_keys(conn: &Connection, keys: &[String]) -> Result<Vec<Ima
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
 }
 
-/// Adds `offset` to `corrected_date_taken` for every row under `toplevel_dir` (`None` = the
-/// project-root bucket), for each `(toplevel_dir, offset)` pair in `corrections`, in one
-/// transaction — backs the Set Time Correction dialog's Accept button. Applied against *every*
-/// row under the directory, not `list_event_eligible_images`'s filtered view, so a linked RAW
-/// picks up the same shift as the compressed sibling its lane displayed on its behalf. A row
-/// whose `corrected_date_taken` is still NULL is left untouched rather than erred: it has
-/// nothing to offset yet, and will be seeded already-corrected the next time Generate MetaData
-/// runs on it (mirrors `update_metadata`'s "not yet processed" stance). The new value is
-/// computed in Rust (`NaiveDateTime + Duration`) and written back directly, not via a SQL
-/// `datetime()` modifier, so no sub-second precision is lost. Uses `toplevel_dir IS ?1`, not
-/// `= ?1`, since `=` never matches NULL and the project-root bucket needs it to.
-pub fn apply_time_corrections(conn: &mut Connection, corrections: &[(Option<String>, Duration)]) -> Result<(), DbError> {
+/// Sets `corrected_date_taken = date_taken + offset` for every row under each `toplevel_dir`
+/// (`None` = the project-root bucket) in `corrections`, or `= date_taken` where the offset is
+/// `None` (a camera no link joins to the master keeps its own clock), in one transaction — Set
+/// Time Correction's OK. Absolute, not added to an earlier correction, so applying it again
+/// changes nothing. Every row counts, linked RAWs and deleted photos included, so they stay with
+/// their camera. A row without a `date_taken` (Generate MetaData not run on it) is left alone.
+/// `toplevel_dir IS ?1`, not `= ?1`, so the root bucket's NULL matches.
+pub fn set_time_corrections(conn: &mut Connection, corrections: &[(Option<String>, Option<Duration>)]) -> Result<(), DbError> {
     let tx = conn.transaction().map_err(DbError::Sqlite)?;
     {
         let mut select_stmt = tx
-            .prepare("SELECT key, corrected_date_taken FROM images WHERE toplevel_dir IS ?1 AND corrected_date_taken IS NOT NULL")
+            .prepare("SELECT key, date_taken FROM images WHERE toplevel_dir IS ?1 AND date_taken IS NOT NULL")
             .map_err(DbError::Sqlite)?;
         let mut update_stmt = tx.prepare("UPDATE images SET corrected_date_taken = ?2 WHERE key = ?1").map_err(DbError::Sqlite)?;
-
         for (toplevel_dir, offset) in corrections {
             let rows: Vec<(String, NaiveDateTime)> = select_stmt
                 .query_map(rusqlite::params![toplevel_dir], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -333,7 +328,7 @@ pub fn apply_time_corrections(conn: &mut Connection, corrections: &[(Option<Stri
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(DbError::Sqlite)?;
             for (key, date_taken) in rows {
-                update_stmt.execute(rusqlite::params![key, date_taken + *offset]).map_err(DbError::Sqlite)?;
+                update_stmt.execute(rusqlite::params![key, date_taken + offset.unwrap_or_else(Duration::zero)]).map_err(DbError::Sqlite)?;
             }
         }
     }
@@ -610,16 +605,17 @@ mod tests {
         }
     }
 
-    fn set_corrected_date_taken(conn: &Connection, key: &str, value: &str) {
+    fn set_dates(conn: &Connection, key: &str, taken: &str, corrected: &str) {
+        let parse = |v: &str| NaiveDateTime::parse_from_str(v, "%Y-%m-%d %H:%M:%S").unwrap();
         conn.execute(
-            "UPDATE images SET corrected_date_taken = ?2 WHERE key = ?1",
-            rusqlite::params![key, NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").unwrap()],
+            "UPDATE images SET date_taken = ?2, corrected_date_taken = ?3 WHERE key = ?1",
+            rusqlite::params![key, parse(taken), parse(corrected)],
         )
         .unwrap();
     }
 
     #[test]
-    fn apply_time_corrections_shifts_only_the_targeted_directorys_dated_rows() {
+    fn time_corrections_are_set_from_the_original_date_not_added_up() {
         let mut conn = migrated_conn();
         super::super::directories::upsert_directories(&mut conn, &["50D".to_string(), "40D".to_string()]).unwrap();
         upsert_images(
@@ -628,39 +624,24 @@ mod tests {
                 image_with_dir("a", "50D/a.jpg", Some("50D")),
                 image_with_dir("b", "50D/b.jpg", Some("50D")),
                 image_with_dir("c", "40D/c.jpg", Some("40D")),
+                image_with_dir("root", "root.jpg", None),
             ],
         )
         .unwrap();
-        set_corrected_date_taken(&conn, "a", "2026-01-01 10:00:00");
-        // "b" is left with no corrected_date_taken, as if Generate MetaData hasn't run on it yet.
-        set_corrected_date_taken(&conn, "c", "2026-01-01 10:00:00");
+        set_dates(&conn, "a", "2026-01-01 10:00:00", "2026-01-01 12:00:00");
+        // "b" has no date yet, as if Generate MetaData hasn't run on it.
+        set_dates(&conn, "c", "2026-01-01 10:00:00", "2026-01-01 09:00:00");
+        set_dates(&conn, "root", "2026-01-01 10:00:00", "2026-01-01 10:00:00");
 
-        apply_time_corrections(&mut conn, &[(Some("50D".to_string()), Duration::minutes(30))]).unwrap();
-
-        let images = list_images(&conn).unwrap();
-        let a = images.iter().find(|i| i.key == "a").unwrap();
-        let b = images.iter().find(|i| i.key == "b").unwrap();
-        let c = images.iter().find(|i| i.key == "c").unwrap();
-        assert_eq!(a.corrected_date_taken.unwrap().to_string(), "2026-01-01 10:30:00");
-        assert_eq!(b.corrected_date_taken, None);
-        assert_eq!(c.corrected_date_taken.unwrap().to_string(), "2026-01-01 10:00:00");
-    }
-
-    #[test]
-    fn apply_time_corrections_matches_the_project_root_bucket_via_is_null() {
-        let mut conn = migrated_conn();
-        super::super::directories::upsert_directories(&mut conn, &["50D".to_string()]).unwrap();
-        upsert_images(&mut conn, &[image_with_dir("root", "root.jpg", None), image_with_dir("dir", "50D/a.jpg", Some("50D"))])
-            .unwrap();
-        set_corrected_date_taken(&conn, "root", "2026-01-01 10:00:00");
-        set_corrected_date_taken(&conn, "dir", "2026-01-01 10:00:00");
-
-        apply_time_corrections(&mut conn, &[(None, Duration::hours(1))]).unwrap();
+        let corrections = [(Some("50D".to_string()), Some(Duration::minutes(30))), (Some("40D".to_string()), None), (None, Some(Duration::hours(1)))];
+        set_time_corrections(&mut conn, &corrections).unwrap();
+        set_time_corrections(&mut conn, &corrections).unwrap();
 
         let images = list_images(&conn).unwrap();
-        let root = images.iter().find(|i| i.key == "root").unwrap();
-        let dir = images.iter().find(|i| i.key == "dir").unwrap();
-        assert_eq!(root.corrected_date_taken.unwrap().to_string(), "2026-01-01 11:00:00");
-        assert_eq!(dir.corrected_date_taken.unwrap().to_string(), "2026-01-01 10:00:00");
+        let corrected = |key: &str| images.iter().find(|i| i.key == key).unwrap().corrected_date_taken.map(|d| d.to_string());
+        assert_eq!(corrected("a").as_deref(), Some("2026-01-01 10:30:00"), "from date_taken, and twice is the same as once");
+        assert_eq!(corrected("b"), None);
+        assert_eq!(corrected("c").as_deref(), Some("2026-01-01 10:00:00"), "no correction: its own clock");
+        assert_eq!(corrected("root").as_deref(), Some("2026-01-01 11:00:00"), "the root bucket matches");
     }
 }
