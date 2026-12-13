@@ -301,7 +301,7 @@ pub struct App {
     /// The drop preview shown while the floating viewer is dragged over the dock area.
     dock_preview: RefCell<Option<docking::DockPreview>>,
     config: RefCell<AppConfig>,
-    settings_thread: RefCell<Option<thread::JoinHandle<Option<bool>>>>,
+    settings_thread: RefCell<Option<thread::JoinHandle<Option<settings_modal::SettingsChoice>>>>,
     project: RefCell<ProjectFile>,
     current_project_path: RefCell<Option<PathBuf>>,
     scan_thread: RefCell<Option<thread::JoinHandle<(scan::ScanResult, Option<db::ProjectDb>)>>>,
@@ -481,6 +481,34 @@ pub struct App {
     #[nwg_control(parent: file_menu, text: ui_labels::FILE_SAVE_AS)]
     #[nwg_events(OnMenuItemSelected: [App::file_save_as])]
     file_save_as: nwg::MenuItem,
+
+    #[nwg_control(parent: file_menu)]
+    file_menu_sep_recent: nwg::MenuSeparator,
+
+    /// File > Recent Projects: one fixed item per slot (`settings::MAX_RECENT_PROJECTS`), its
+    /// text set and unused slots taken out by `refresh_recent_menu`.
+    #[nwg_control(parent: file_menu, text: ui_labels::FILE_RECENT)]
+    file_recent_menu: nwg::Menu,
+
+    #[nwg_control(parent: file_recent_menu, text: "&1")]
+    #[nwg_events(OnMenuItemSelected: [App::open_recent_1])]
+    file_recent_1: nwg::MenuItem,
+
+    #[nwg_control(parent: file_recent_menu, text: "&2")]
+    #[nwg_events(OnMenuItemSelected: [App::open_recent_2])]
+    file_recent_2: nwg::MenuItem,
+
+    #[nwg_control(parent: file_recent_menu, text: "&3")]
+    #[nwg_events(OnMenuItemSelected: [App::open_recent_3])]
+    file_recent_3: nwg::MenuItem,
+
+    #[nwg_control(parent: file_recent_menu, text: "&4")]
+    #[nwg_events(OnMenuItemSelected: [App::open_recent_4])]
+    file_recent_4: nwg::MenuItem,
+
+    #[nwg_control(parent: file_recent_menu, text: "&5")]
+    #[nwg_events(OnMenuItemSelected: [App::open_recent_5])]
+    file_recent_5: nwg::MenuItem,
 
     #[nwg_control(parent: file_menu)]
     file_menu_sep: nwg::MenuSeparator,
@@ -1116,7 +1144,15 @@ impl App {
         self.refresh_metadata_button_label();
         self.refresh_events_button_enabled();
         self.refresh_status_bar();
+        self.refresh_recent_menu();
         self.window.set_visible(true);
+
+        // "Open last project at startup": a project that has since gone missing is skipped
+        // quietly here; choosing it from File > Recent Projects reports it and drops it.
+        let startup = settings::startup_project(&self.config.borrow()).map(Path::to_path_buf);
+        if let Some(path) = startup.filter(|path| path.exists()) {
+            self.load_project_from(&path);
+        }
     }
 
     /// Each toolbar button's tooltip names the command and the menu shortcut it duplicates,
@@ -1653,6 +1689,13 @@ impl App {
             Err(_) => return,
         };
 
+        self.load_project_from(&path);
+    }
+
+    /// Loads the project file at `path` into the window and starts opening its database —
+    /// shared by File > Open, File > Recent Projects and "Open last project at startup".
+    fn load_project_from(&self, path: &Path) {
+        let path = path.to_path_buf();
         match project::load(&path) {
             Ok(loaded) => {
                 let source_dir = loaded.source_directory.clone();
@@ -3947,16 +3990,95 @@ impl App {
     /// still exists — used to default the Load and Save As dialogs.
     fn recent_dir(&self) -> Option<PathBuf> {
         let config = self.config.borrow();
-        let dir = config.recent_path.as_ref()?.parent()?;
+        let dir = config.recent_projects.first()?.parent()?;
         dir.exists().then(|| dir.to_path_buf())
     }
 
+    /// Puts `path` at the top of File > Recent Projects and saves the config.
     fn remember_recent_path(&self, path: PathBuf) {
-        let mut config = self.config.borrow_mut();
-        config.recent_path = Some(path);
-        if let Err(err) = settings::save(&config) {
+        settings::push_recent(&mut self.config.borrow_mut().recent_projects, path);
+        self.save_config();
+        self.refresh_recent_menu();
+    }
+
+    fn save_config(&self) {
+        if let Err(err) = settings::save(&self.config.borrow()) {
             nwg::simple_message("PhotoMatic", &format!("Failed to save settings: {err}"));
         }
+    }
+
+    fn recent_menu_items(&self) -> [&nwg::MenuItem; settings::MAX_RECENT_PROJECTS] {
+        [&self.file_recent_1, &self.file_recent_2, &self.file_recent_3, &self.file_recent_4, &self.file_recent_5]
+    }
+
+    /// Shows one File > Recent Projects item per remembered project, newest first, and takes
+    /// the unused slots out of the submenu (disabling the submenu when there are none).
+    /// `nwg::MenuItem` can't be hidden, so a slot is removed and re-inserted by its command ID —
+    /// NWG routes a menu click by that ID (`WM_MENUCOMMAND` -> `GetMenuItemID`), so a
+    /// re-inserted item still reaches its `open_recent_N` handler.
+    fn refresh_recent_menu(&self) {
+        use winapi::um::winuser::{GetMenuState, InsertMenuW, RemoveMenu, MF_BYCOMMAND, MF_BYPOSITION, MF_STRING};
+
+        let recent = self.config.borrow().recent_projects.clone();
+        let mut position = 0u32;
+        for (index, item) in self.recent_menu_items().into_iter().enumerate() {
+            let Some((submenu, id)) = item.handle.hmenu_item() else { continue };
+            let present = unsafe { GetMenuState(submenu, id, MF_BYCOMMAND) } != u32::MAX;
+            match recent.get(index) {
+                Some(path) => {
+                    let label = ui_labels::recent_project_label(index, path);
+                    if present {
+                        set_menu_item_text(item, &label);
+                    } else {
+                        let text: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe { InsertMenuW(submenu, position, MF_BYPOSITION | MF_STRING, id as usize, text.as_ptr()) };
+                    }
+                    position += 1;
+                }
+                None if present => unsafe {
+                    RemoveMenu(submenu, id, MF_BYCOMMAND);
+                },
+                None => {}
+            }
+        }
+        self.file_recent_menu.set_enabled(!recent.is_empty());
+    }
+
+    fn open_recent_1(&self) {
+        self.open_recent(0);
+    }
+
+    fn open_recent_2(&self) {
+        self.open_recent(1);
+    }
+
+    fn open_recent_3(&self) {
+        self.open_recent(2);
+    }
+
+    fn open_recent_4(&self) {
+        self.open_recent(3);
+    }
+
+    fn open_recent_5(&self) {
+        self.open_recent(4);
+    }
+
+    /// Opens File > Recent Projects slot `index`. A project file that no longer exists is
+    /// reported and dropped from the list instead.
+    fn open_recent(&self, index: usize) {
+        let Some(path) = self.config.borrow().recent_projects.get(index).cloned() else { return };
+        if !path.exists() {
+            settings::remove_recent(&mut self.config.borrow_mut().recent_projects, &path);
+            self.save_config();
+            self.refresh_recent_menu();
+            nwg::simple_message(
+                "PhotoMatic",
+                &format!("Project not found:\n{}\n\nIt has been removed from the Recent Projects list.", path.display()),
+            );
+            return;
+        }
+        self.load_project_from(&path);
     }
 
     fn show_about(&self) {
@@ -3970,8 +4092,11 @@ impl App {
             return;
         }
 
-        let fullscreen = self.config.borrow().fullscreen;
-        let handle = settings_modal::open(fullscreen, self.settings_notice.sender());
+        let current = {
+            let config = self.config.borrow();
+            settings_modal::SettingsChoice { fullscreen: config.fullscreen, open_last_project: config.open_last_project }
+        };
+        let handle = settings_modal::open(current, self.settings_notice.sender());
         *self.settings_thread.borrow_mut() = Some(handle);
     }
 
@@ -3983,15 +4108,17 @@ impl App {
             None => return,
         };
 
-        let Ok(Some(fullscreen)) = handle.join() else {
+        let Ok(Some(choice)) = handle.join() else {
             return;
         };
 
-        self.config.borrow_mut().fullscreen = fullscreen;
-        if let Err(err) = settings::save(&self.config.borrow()) {
-            nwg::simple_message("PhotoMatic", &format!("Failed to save settings: {err}"));
+        {
+            let mut config = self.config.borrow_mut();
+            config.fullscreen = choice.fullscreen;
+            config.open_last_project = choice.open_last_project;
         }
-        window_mode::apply(&self.window, fullscreen);
+        self.save_config();
+        window_mode::apply(&self.window, choice.fullscreen);
     }
 
     /// Starts a recursive directory scan on a background thread, so the GUI stays responsive.

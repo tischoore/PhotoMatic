@@ -65,8 +65,10 @@ impl MergePlan {
     }
 }
 
-/// A plain count of what a `regenerate` run actually did — enough for its own direct callers
-/// (mainly this module's tests) without needing the full `MergePlan`.
+/// A plain count of what a `regenerate` run actually did — enough for its callers (this
+/// module's tests) without needing the full `MergePlan`. Test-only: the app plans and applies
+/// separately (`plan_regeneration` / `apply_plan`) so it can confirm before writing.
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq)]
 pub struct MergeSummary {
     pub inserted: usize,
@@ -241,7 +243,9 @@ pub fn apply_plan(conn: &mut Connection, merge_plan: MergePlan) -> Result<(), Db
 }
 
 /// Convenience wrapper for callers that don't need to confirm anything before writing (this
-/// module's own tests, mainly): plans and immediately applies a regeneration in one call.
+/// module's tests): plans and immediately applies a regeneration in one call. Test-only, like
+/// `MergeSummary`.
+#[cfg(test)]
 pub fn regenerate(conn: &mut Connection, images: &[ImageRecord], thresholds: &EventThresholds) -> Result<MergeSummary, DbError> {
     let existing = load_existing(conn)?;
     let merge_plan = plan(existing, images, thresholds);

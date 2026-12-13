@@ -2010,10 +2010,6 @@ mod tests {
         assert_eq!(escape(tool), (Tool::Idle, Effect::Cancel));
     }
 
-    fn rec(id: i64, kind: &str) -> DesignRecord {
-        DesignRecord { id, album_id: 1, kind: kind.into(), name: format!("Design {id}"), ..Default::default() }
-    }
-
     fn named(id: i64, kind: &str, name: &str, is_default: bool) -> DesignRecord {
         DesignRecord { id, album_id: 1, kind: kind.into(), name: name.into(), is_default, ..Default::default() }
     }

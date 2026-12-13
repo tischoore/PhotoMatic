@@ -16,7 +16,53 @@ pub const FILE_NEW: &str = "&New\tCtrl+N";
 pub const FILE_OPEN: &str = "&Open...\tCtrl+O";
 pub const FILE_SAVE: &str = "&Save\tCtrl+S";
 pub const FILE_SAVE_AS: &str = "Save &As...\tCtrl+Shift+S";
+/// Submenu listing the last few projects opened or saved; its items are `recent_project_label`s.
+pub const FILE_RECENT: &str = "Recent &Projects";
 pub const FILE_EXIT: &str = "E&xit\tAlt+F4";
+
+/// Longest a Recent Projects path may be in the menu before `recent_project_label` shortens it.
+const RECENT_PATH_MAX_CHARS: usize = 60;
+
+/// A File > Recent Projects item: `"&1 C:\Photos\Trip.json"` for slot `index` 0 (so Alt+1..5
+/// pick them, the standard Windows recent-file convention), with any `&` in the path doubled so
+/// it shows literally, and a long path shortened in the middle by `shorten_path`.
+pub fn recent_project_label(index: usize, path: &std::path::Path) -> String {
+    let shown = shorten_path(&path.to_string_lossy(), RECENT_PATH_MAX_CHARS).replace('&', "&&");
+    format!("&{} {}", index + 1, shown)
+}
+
+/// Shortens `path` to at most `max` characters (where possible) by replacing its middle
+/// folders with `…`, always keeping the root (e.g. `C:`) and the file name:
+/// `C:\…\Folder\Name.json`.
+fn shorten_path(path: &str, max: usize) -> String {
+    if path.chars().count() <= max {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split(['\\', '/']).collect();
+    if parts.len() < 3 {
+        return path.to_string();
+    }
+    let head = parts[0];
+    let shortened = |tail: &[&str]| format!("{head}\\\u{2026}\\{}", tail.join("\\"));
+    // Keep the file name, then add folders back from the end while the result still fits.
+    let mut tail: Vec<&str> = vec![parts[parts.len() - 1]];
+    for part in parts[1..parts.len() - 1].iter().rev() {
+        let mut candidate = vec![*part];
+        candidate.extend(&tail);
+        if shortened(&candidate).chars().count() > max {
+            break;
+        }
+        tail = candidate;
+    }
+    shortened(&tail)
+}
+
+// ---- Settings dialog ----
+pub const SETTINGS_WINDOWED: &str = "&Windowed";
+pub const SETTINGS_FULLSCREEN: &str = "&Full screen";
+pub const SETTINGS_OPEN_LAST_PROJECT: &str = "&Open last project at startup";
+pub const SETTINGS_ACCEPT: &str = "&Accept";
+pub const SETTINGS_CANCEL: &str = "&Cancel";
 
 // ---- Main window: Edit menu ----
 pub const EDIT_SETTINGS: &str = "&Settings...";
@@ -266,6 +312,40 @@ mod tests {
     }
 
     #[test]
+    fn recent_project_items_are_numbered_one_to_five() {
+        use crate::mnemonics::mnemonic;
+        let path = std::path::Path::new(r"C:\Photos\Trip.json");
+        assert_eq!(recent_project_label(0, path), r"&1 C:\Photos\Trip.json");
+        for index in 0..5 {
+            let expected = char::from_digit(index as u32 + 1, 10).unwrap();
+            assert_eq!(mnemonic(&recent_project_label(index, path)), Some(expected));
+        }
+    }
+
+    #[test]
+    fn recent_project_label_shows_ampersands_literally() {
+        let label = recent_project_label(1, std::path::Path::new(r"C:\Tom & Ann\Wedding.json"));
+        assert_eq!(label, r"&2 C:\Tom && Ann\Wedding.json");
+        assert_eq!(crate::mnemonics::mnemonic(&label), Some('2'));
+    }
+
+    #[test]
+    fn long_recent_paths_are_shortened_in_the_middle() {
+        let long = r"C:\Users\someone\Pictures\Projects\2026\Summer holiday in Denmark\Holiday.json";
+        let shown = shorten_path(long, 60);
+        assert!(shown.chars().count() <= 60, "{shown}");
+        assert!(shown.starts_with("C:\\\u{2026}\\"), "{shown}");
+        assert!(shown.ends_with(r"\Summer holiday in Denmark\Holiday.json"), "{shown}");
+        assert_eq!(shorten_path(r"C:\Short\Name.json", 60), r"C:\Short\Name.json");
+    }
+
+    #[test]
+    fn settings_dialog_mnemonics_are_unique() {
+        let labels = [SETTINGS_WINDOWED, SETTINGS_FULLSCREEN, SETTINGS_OPEN_LAST_PROJECT, SETTINGS_ACCEPT, SETTINGS_CANCEL];
+        assert!(duplicates(&labels).is_empty());
+    }
+
+    #[test]
     fn main_menu_bar_mnemonics_are_unique() {
         assert!(duplicates(&MAIN_MENU_BAR).is_empty());
     }
@@ -273,7 +353,7 @@ mod tests {
     #[test]
     fn every_main_menu_has_unique_item_mnemonics() {
         for items in [
-            &[FILE_NEW, FILE_OPEN, FILE_SAVE, FILE_SAVE_AS, FILE_EXIT][..],
+            &[FILE_NEW, FILE_OPEN, FILE_SAVE, FILE_SAVE_AS, FILE_RECENT, FILE_EXIT][..],
             &[EDIT_SETTINGS, EDIT_ADD_COLLECTION][..],
             &[VIEW_LIBRARY_PANE, VIEW_PROPERTIES_PANE, VIEW_STATUS_BAR][..],
             &[
