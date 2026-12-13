@@ -15,9 +15,12 @@ use crate::color_correction;
 use crate::db::models::ImageRecord;
 use crate::explorer;
 use crate::image_viewer;
+use crate::thumbnails;
 use crate::time_correction::{self, LaneSelection};
 
-const THUMBNAIL_SIZE: f32 = 72.0;
+/// The thumbnails' size: drawn from the stored thumbnails (`thumbnails`, 200 px), so they stay
+/// sharp at this size.
+const THUMBNAIL_SIZE: f32 = 128.0;
 const THUMB_BORDER: f32 = 3.0;
 const THUMB_CELL: f32 = THUMBNAIL_SIZE + 2.0 * THUMB_BORDER;
 const THUMB_GAP: f32 = 4.0;
@@ -39,14 +42,61 @@ const CARD_HEIGHT: f32 = 2.0 * CARD_PADDING
     + SCROLLBAR_THICKNESS
     + CARD_INNER_GAP
     + CARD_STATUS_HEIGHT;
-const CARDS_PER_ROW: usize = 2;
 const CARD_GAP: f32 = 12.0;
 const WINDOW_PADDING: f32 = 12.0;
-const GRID_CONTENT_WIDTH: f32 = CARDS_PER_ROW as f32 * CARD_WIDTH + (CARDS_PER_ROW as f32 - 1.0) * CARD_GAP;
-const DIALOG_WIDTH: f32 = 2.0 * WINDOW_PADDING + GRID_CONTENT_WIDTH + SCROLLBAR_THICKNESS;
-const MAX_VISIBLE_ROWS: usize = 3;
-const GRID_VIEWPORT_MAX_HEIGHT: f32 = MAX_VISIBLE_ROWS as f32 * CARD_HEIGHT + (MAX_VISIBLE_ROWS as f32 - 1.0) * CARD_GAP;
 const FOOTER_HEIGHT: f32 = 30.0;
+/// Room the window's title bar and borders take beyond its client area.
+const WINDOW_FRAME: (f32, f32) = (16.0, 40.0);
+
+/// How the card grid is laid out: cards side by side, and card rows shown before the grid
+/// scrolls. Chosen to fit the screen (`dialog_layout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GridLayout {
+    cards_per_row: usize,
+    visible_rows: usize,
+}
+
+impl GridLayout {
+    fn content_width(&self) -> f32 {
+        self.cards_per_row as f32 * CARD_WIDTH + (self.cards_per_row as f32 - 1.0) * CARD_GAP
+    }
+
+    /// The window's client width: the grid, its scrollbar and the padding.
+    fn dialog_width(&self) -> f32 {
+        2.0 * WINDOW_PADDING + self.content_width() + SCROLLBAR_THICKNESS
+    }
+
+    fn viewport_max_height(&self) -> f32 {
+        self.visible_rows as f32 * CARD_HEIGHT + (self.visible_rows as f32 - 1.0) * CARD_GAP
+    }
+
+    /// The window's client height with every visible row shown.
+    fn dialog_height(&self) -> f32 {
+        3.0 * WINDOW_PADDING + self.viewport_max_height() + FOOTER_HEIGHT
+    }
+}
+
+/// The largest grid that fits a `work_area` (width, height) screen: two cards per row where they
+/// fit, else one; up to three rows, at least one.
+fn dialog_layout(work_area: (i32, i32)) -> GridLayout {
+    let fits = |layout: &GridLayout| {
+        layout.dialog_width() + WINDOW_FRAME.0 <= work_area.0 as f32 && layout.dialog_height() + WINDOW_FRAME.1 <= work_area.1 as f32
+    };
+    let cards_per_row = if fits(&GridLayout { cards_per_row: 2, visible_rows: 1 }) { 2 } else { 1 };
+    let visible_rows = (1..=3).rev().find(|&rows| fits(&GridLayout { cards_per_row, visible_rows: rows })).unwrap_or(1);
+    GridLayout { cards_per_row, visible_rows }
+}
+
+/// The screen's work area (without the taskbar): left, top, width, height.
+fn work_area() -> (i32, i32, i32, i32) {
+    use winapi::shared::windef::RECT;
+    use winapi::um::winuser::{SystemParametersInfoW, SPI_GETWORKAREA};
+    let mut rect = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect as *mut _ as _, 0);
+    }
+    (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+}
 const FOOTER_BUTTON_WIDTH: f32 = 90.0;
 /// How far one scrollbar arrow click moves the page-level grid: one card row plus its gap.
 const GRID_LINE_STEP: i32 = (CARD_HEIGHT + CARD_GAP) as i32;
@@ -82,6 +132,7 @@ const HSCROLL_HANDLER_ID: usize = 0x1_0001;
 pub fn open(
     images: Vec<ImageRecord>,
     source_dir: PathBuf,
+    thumbs_path: Option<PathBuf>,
     sender: nwg::NoticeSender,
 ) -> thread::JoinHandle<Option<Vec<(Option<String>, Duration)>>> {
     thread::spawn(move || {
@@ -96,6 +147,7 @@ pub fn open(
         crate::dark_mode::apply_title_bar(&dialog.progress_window, dark);
         *dialog.images.borrow_mut() = images;
         *dialog.source_dir.borrow_mut() = source_dir;
+        *dialog.thumbs_path.borrow_mut() = thumbs_path;
 
         dispatch();
 
@@ -162,6 +214,7 @@ unsafe impl Send for SendBitmap {}
 fn generate_thumbnails(
     groups: Vec<time_correction::LaneImages>,
     source_dir: PathBuf,
+    thumbs_path: Option<PathBuf>,
     cancel_flag: Arc<AtomicBool>,
     tx: mpsc::Sender<ThumbnailBatchResult>,
     notice: nwg::NoticeSender,
@@ -170,6 +223,9 @@ fn generate_thumbnails(
         winapi::um::combaseapi::CoInitializeEx(std::ptr::null_mut(), winapi::um::objbase::COINIT_APARTMENTTHREADED);
     }
 
+    // The stored thumbnails, when the project has them; new ones made here are stored too.
+    let store = thumbs_path.and_then(|path| thumbnails::ThumbnailDb::open(&path).ok());
+    let mut made: Vec<thumbnails::NewThumb> = Vec::new();
     let mut bitmaps: Vec<Vec<Option<SendBitmap>>> = Vec::with_capacity(groups.len());
     let mut cancelled = false;
     'lanes: for group in &groups {
@@ -187,24 +243,55 @@ fn generate_thumbnails(
             let path = explorer::resolve_path(&source_dir, &photo.path);
             let rotation = photo.rotation.unwrap_or(0);
             let color_params = color_correction::from_record(photo);
-            let bitmap = image_viewer::decode_and_fit(
-                &decoder,
-                &path,
-                (THUMBNAIL_SIZE as u32, THUMBNAIL_SIZE as u32),
-                rotation,
-                color_params.as_ref(),
-            );
+            let size = (THUMBNAIL_SIZE as u32, THUMBNAIL_SIZE as u32);
+            let bitmap = match &store {
+                Some(store) => {
+                    let thumb = stored_or_made(store, &decoder, &photo.key, &path, &mut made);
+                    thumb.and_then(|jpeg| image_viewer::decode_bytes_and_fit(&decoder, &jpeg, size, rotation, color_params.as_ref()))
+                }
+                None => image_viewer::decode_and_fit(&decoder, &path, size, rotation, color_params.as_ref()),
+            };
             lane_bitmaps.push(bitmap.map(SendBitmap));
+            if made.len() >= thumbnails::WRITE_BATCH {
+                if let Some(store) = &store {
+                    let _ = store.put_many(&made);
+                }
+                made.clear();
+            }
         }
         bitmaps.push(lane_bitmaps);
     }
 
+    if let Some(store) = &store {
+        let _ = store.put_many(&made);
+    }
     unsafe {
         winapi::um::combaseapi::CoUninitialize();
     }
 
     let _ = tx.send(ThumbnailBatchResult { cancelled, bitmaps });
     notice.notice();
+}
+
+/// The JPEG of photo `key`'s thumbnail: the stored one while its file is unchanged, else one made
+/// from the file now (added to `made`, for storing). `None` when the photo can't be read.
+fn stored_or_made(
+    store: &thumbnails::ThumbnailDb,
+    decoder: &nwg::ImageDecoder,
+    key: &str,
+    path: &std::path::Path,
+    made: &mut Vec<thumbnails::NewThumb>,
+) -> Option<Vec<u8>> {
+    let stamp = thumbnails::file_stamp(path)?;
+    if let Ok(Some(stored)) = store.get(key) {
+        if !thumbnails::needs_thumbnail(Some(stored.stamp), stamp) {
+            return stored.jpeg;
+        }
+    }
+    let thumb = thumbnails::make_thumbnail(decoder, path)?;
+    let jpeg = thumb.jpeg.clone();
+    made.push(thumbnails::NewThumb { key: key.to_string(), thumb });
+    jpeg
 }
 
 /// One photo's clickable cell inside a lane's thumbnail strip: `outline` is a `WS_BORDER` frame
@@ -258,6 +345,8 @@ struct Lane {
 pub struct TimeCorrectionDialog {
     images: RefCell<Vec<ImageRecord>>,
     source_dir: RefCell<PathBuf>,
+    /// The project's stored thumbnails (`thumbnails::cache_path`), when it has a database.
+    thumbs_path: RefCell<Option<PathBuf>>,
     lanes: RefCell<Vec<Lane>>,
     result: RefCell<Option<Vec<(Option<String>, Duration)>>>,
     /// Set before `generate_thumbnails` is spawned, read by `on_progress_window_close` to decide
@@ -284,7 +373,7 @@ pub struct TimeCorrectionDialog {
     grid_offset: Cell<i32>,
     /// `grid_content`'s full height in pixels, computed once in `init` from the lane count.
     grid_content_height: Cell<i32>,
-    /// `grid_viewport`'s actual height in pixels — `min(grid_content_height, GRID_VIEWPORT_MAX_HEIGHT)`.
+    /// `grid_viewport`'s actual height in pixels — `min(grid_content_height, the layout's viewport_max_height)`.
     grid_viewport_height: Cell<i32>,
     /// Holds the `full_bind_event_handler` subclass `init` binds for thumbnail clicks and
     /// Enter/Escape — never read again, but must be kept alive for the same reason
@@ -301,7 +390,7 @@ pub struct TimeCorrectionDialog {
     #[allow(dead_code)]
     hscroll_handler: RefCell<Option<nwg::RawEventHandler>>,
 
-    #[nwg_control(size: (DIALOG_WIDTH as i32, 400), position: (420, 150), title: "Set Time Correction", flags: "WINDOW")]
+    #[nwg_control(size: (800, 400), position: (420, 150), title: "Set Time Correction", flags: "WINDOW")]
     #[nwg_events(
         OnInit: [TimeCorrectionDialog::init(RC_SELF)],
         OnWindowClose: [TimeCorrectionDialog::exit],
@@ -333,19 +422,19 @@ pub struct TimeCorrectionDialog {
     #[nwg_events(OnNotice: [TimeCorrectionDialog::thumbnails_ready(RC_SELF)])]
     thumbnails_notice: nwg::Notice,
 
-    /// The fixed-size, clipping viewport for the card grid. Only as tall as `GRID_VIEWPORT_MAX_HEIGHT`
+    /// The fixed-size, clipping viewport for the card grid. Only as tall as `the layout's viewport_max_height`
     /// allows; `grid_content` (its child) can be taller, in which case `grid_scrollbar` (a sibling,
     /// not a child — it must never scroll along with the content it controls) lets the user pan it.
     #[nwg_control(parent: window, flags: "VISIBLE", size: (100, 100), position: (0, 0))]
     grid_viewport: nwg::Frame,
 
-    /// Holds every card, stacked into rows of `CARDS_PER_ROW`. Resized to its true (possibly
+    /// Holds every card, stacked into rows of `GridLayout::cards_per_row`. Resized to its true (possibly
     /// overflowing) height in `init`, then repositioned vertically by the `WM_VSCROLL` handler.
     #[nwg_control(parent: grid_viewport, flags: "VISIBLE", size: (100, 100), position: (0, 0))]
     grid_content: nwg::Frame,
 
     /// The page-level vertical scrollbar. Only made visible in `init` when the grid's full content
-    /// height exceeds `GRID_VIEWPORT_MAX_HEIGHT` — default `ScrollBar` flags are already
+    /// height exceeds `the layout's viewport_max_height` — default `ScrollBar` flags are already
     /// `VISIBLE | VERTICAL`, which is exactly what's wanted once shown, so no explicit `flags` override.
     #[nwg_control(parent: window, size: (100, 100), position: (0, 0))]
     grid_scrollbar: nwg::ScrollBar,
@@ -373,6 +462,7 @@ impl TimeCorrectionDialog {
     fn init(dialog: &Rc<TimeCorrectionDialog>) {
         let images = dialog.images.borrow().clone();
         let source_dir = dialog.source_dir.borrow().clone();
+        let thumbs_path = dialog.thumbs_path.borrow().clone();
         let groups = time_correction::group_lanes(images);
         let groups_for_worker = groups.clone();
         *dialog.pending_groups.borrow_mut() = groups;
@@ -386,18 +476,18 @@ impl TimeCorrectionDialog {
         dialog.thumbnails_pending.set(true);
         let cancel_flag = dialog.cancel_flag.clone();
         let notice = dialog.thumbnails_notice.sender();
-        thread::spawn(move || generate_thumbnails(groups_for_worker, source_dir, cancel_flag, tx, notice));
+        thread::spawn(move || generate_thumbnails(groups_for_worker, source_dir, thumbs_path, cancel_flag, tx, notice));
     }
 
     /// Fired via `OnNotice` once `generate_thumbnails` sends its result. On cancel, discards
     /// everything and closes both windows (yielding `None` from `open`, the same as any other
     /// Cancel). Otherwise builds every lane as a fixed-size card (`build_card`) positioned into a
-    /// `CARDS_PER_ROW`-wide grid inside `grid_content` — every position is computed directly in
+    /// `GridLayout::cards_per_row`-wide grid inside `grid_content` — every position is computed directly in
     /// Rust (not via a flex/wrap layout engine) since the scrollable content height must be known
     /// *before* `grid_viewport`/the window are sized, the same reason the original single-column
     /// version of this dialog computed `lanes_frame_height` by hand instead of querying a layout
     /// engine. Sizes `grid_viewport`/`grid_scrollbar` (showing the scrollbar only if the grid
-    /// doesn't fit `GRID_VIEWPORT_MAX_HEIGHT`), the window, then binds one `full_bind_event_handler`
+    /// doesn't fit `the layout's viewport_max_height`), the window, then binds one `full_bind_event_handler`
     /// (thumbnail clicks + Enter/Escape, mirroring the by-handle lookup idiom `ImageViewer::setup`
     /// uses for its runtime-built collection toggle buttons) plus two raw scroll handlers — see
     /// `VSCROLL_HANDLER_ID`/`HSCROLL_HANDLER_ID`'s doc comments for why there are only two despite
@@ -419,10 +509,13 @@ impl TimeCorrectionDialog {
         let header_font_ref = dialog.header_font.borrow();
         let header_font_ref = header_font_ref.as_ref().expect("Header font was built in init");
 
+        let (area_left, area_top, area_width, area_height) = work_area();
+        let layout = dialog_layout((area_width, area_height));
+        let cards_per_row = layout.cards_per_row;
         let mut lanes = Vec::with_capacity(lane_count);
         for (index, (group, bitmaps)) in groups.into_iter().zip(result.bitmaps.into_iter()).enumerate() {
-            let row = index / CARDS_PER_ROW;
-            let col = index % CARDS_PER_ROW;
+            let row = index / cards_per_row;
+            let col = index % cards_per_row;
             let position = (
                 (col as f32 * (CARD_WIDTH + CARD_GAP)) as i32,
                 (row as f32 * (CARD_HEIGHT + CARD_GAP)) as i32,
@@ -434,19 +527,19 @@ impl TimeCorrectionDialog {
         refresh_lane_headers(&lanes);
         *dialog.lanes.borrow_mut() = lanes;
 
-        let rows = row_count(lane_count, CARDS_PER_ROW);
+        let rows = row_count(lane_count, cards_per_row);
         let grid_content_height = if rows == 0 { 0 } else { (rows as f32 * CARD_HEIGHT + (rows as f32 - 1.0) * CARD_GAP) as i32 };
-        let grid_viewport_height = grid_content_height.min(GRID_VIEWPORT_MAX_HEIGHT as i32);
+        let grid_viewport_height = grid_content_height.min(layout.viewport_max_height() as i32);
         dialog.grid_content_height.set(grid_content_height);
         dialog.grid_viewport_height.set(grid_viewport_height);
 
         dialog.grid_viewport.set_position(WINDOW_PADDING as i32, WINDOW_PADDING as i32);
-        dialog.grid_viewport.set_size(GRID_CONTENT_WIDTH as u32, grid_viewport_height.max(0) as u32);
+        dialog.grid_viewport.set_size(layout.content_width() as u32, grid_viewport_height.max(0) as u32);
         dialog.grid_content.set_position(0, 0);
-        dialog.grid_content.set_size(GRID_CONTENT_WIDTH as u32, grid_content_height.max(0) as u32);
+        dialog.grid_content.set_size(layout.content_width() as u32, grid_content_height.max(0) as u32);
 
         let needs_grid_scroll = grid_content_height > grid_viewport_height;
-        dialog.grid_scrollbar.set_position((WINDOW_PADDING + GRID_CONTENT_WIDTH) as i32, WINDOW_PADDING as i32);
+        dialog.grid_scrollbar.set_position((WINDOW_PADDING + layout.content_width()) as i32, WINDOW_PADDING as i32);
         dialog.grid_scrollbar.set_size(SCROLLBAR_THICKNESS as u32, grid_viewport_height.max(0) as u32);
         dialog.grid_scrollbar.set_range(0..(grid_content_height - grid_viewport_height).max(0) as usize);
         dialog.grid_scrollbar.set_pos(0);
@@ -459,7 +552,12 @@ impl TimeCorrectionDialog {
         dialog.cancel_btn.set_size(FOOTER_BUTTON_WIDTH as u32, FOOTER_HEIGHT as u32);
 
         let window_height = 3.0 * WINDOW_PADDING + grid_viewport_height as f32 + FOOTER_HEIGHT;
-        dialog.window.set_size(DIALOG_WIDTH as u32, window_height as u32);
+        let window_width = layout.dialog_width();
+        dialog.window.set_size(window_width as u32, window_height as u32);
+        // Centred on the screen's work area, which it was sized to fit.
+        let left = area_left + ((area_width as f32 - window_width - WINDOW_FRAME.0) / 2.0).max(0.0) as i32;
+        let top = area_top + ((area_height as f32 - window_height - WINDOW_FRAME.1) / 2.0).max(0.0) as i32;
+        dialog.window.set_position(left, top);
 
         let dialog_weak = Rc::downgrade(dialog);
         let click_handler_weak = dialog_weak.clone();
@@ -942,6 +1040,16 @@ mod tests {
     #[test]
     fn non_keydown_message_does_not_bypass_dialog_navigation_even_for_return() {
         assert!(!bypasses_dialog_navigation(winapi::um::winuser::WM_CHAR, nwg::keys::RETURN as usize));
+    }
+
+    #[test]
+    fn the_dialog_fits_the_screen() {
+        assert_eq!(dialog_layout((1920, 1040)), GridLayout { cards_per_row: 2, visible_rows: 3 });
+        assert_eq!(dialog_layout((1366, 728)), GridLayout { cards_per_row: 2, visible_rows: 2 });
+        assert_eq!(dialog_layout((1024, 728)), GridLayout { cards_per_row: 1, visible_rows: 2 });
+        assert_eq!(dialog_layout((640, 300)), GridLayout { cards_per_row: 1, visible_rows: 1 }, "at least one card");
+        let big = dialog_layout((1920, 1040));
+        assert!(big.dialog_width() + WINDOW_FRAME.0 <= 1920.0 && big.dialog_height() + WINDOW_FRAME.1 <= 1040.0);
     }
 
     #[test]

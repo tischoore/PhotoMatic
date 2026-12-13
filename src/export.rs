@@ -224,6 +224,11 @@ fn write_jpeg(decoder: &nwg::ImageDecoder, image: &nwg::ImageData, dest: &Path, 
     encode(decoder, image, Encoding::Jpeg(quality), Sink::File(dest)).map(|_| ())
 }
 
+/// `image` as JPEG bytes at `quality` (0.0-1.0) — the stored thumbnails (`thumbnails`).
+pub(crate) fn encode_jpeg_bytes(decoder: &nwg::ImageDecoder, image: &nwg::ImageData, quality: f32) -> Result<Vec<u8>, String> {
+    encode(decoder, image, Encoding::Jpeg(quality), Sink::Memory)
+}
+
 /// The file format `encode` writes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Encoding {

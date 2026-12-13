@@ -98,6 +98,14 @@ pub const EDIT_SETTINGS: &str = "&Settings...";
 pub const EDIT_ADD_COLLECTION: &str = "&Add Collection...";
 /// Edit > Paper Sizes...: the user's own paper sizes, kept in the central library.
 pub const EDIT_PAPER_SIZES: &str = "&Paper Sizes...";
+/// Makes and stores a thumbnail of every photo that lacks an up-to-date one (`thumbnails`).
+pub const EDIT_GENERATE_THUMBNAILS: &str = "Generate &Thumbnails";
+/// The Library tree's camera-directory menu.
+pub const DIR_OPEN_IN_EXPLORER: &str = "&Open in Explorer";
+pub const DIR_IMAGE_LIST: &str = "&Image List";
+pub const DIR_VIEW_IMAGES: &str = "&View Images";
+/// The Library tree's camera-directory menu: brings that directory's stored thumbnails up to date.
+pub const DIR_UPDATE_THUMBNAILS: &str = "Update &Thumbnails";
 
 // ---- Main window: View menu (checkable pane toggles; no Windows-standard accelerator) ----
 pub const VIEW_LIBRARY_PANE: &str = "&Library Pane";
@@ -414,6 +422,11 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_menu_has_unique_mnemonics() {
+        assert!(duplicates(&[DIR_OPEN_IN_EXPLORER, DIR_IMAGE_LIST, DIR_VIEW_IMAGES, DIR_UPDATE_THUMBNAILS]).is_empty());
+    }
+
+    #[test]
     fn main_menu_bar_mnemonics_are_unique() {
         assert!(duplicates(&MAIN_MENU_BAR).is_empty());
     }
@@ -422,7 +435,7 @@ mod tests {
     fn every_main_menu_has_unique_item_mnemonics() {
         for items in [
             &[FILE_NEW, FILE_OPEN, FILE_SAVE, FILE_SAVE_AS, FILE_RECENT, FILE_EXIT][..],
-            &[EDIT_SETTINGS, EDIT_ADD_COLLECTION, EDIT_PAPER_SIZES][..],
+            &[EDIT_SETTINGS, EDIT_ADD_COLLECTION, EDIT_PAPER_SIZES, EDIT_GENERATE_THUMBNAILS][..],
             &[VIEW_LIBRARY_PANE, VIEW_PROPERTIES_PANE, VIEW_STATUS_BAR][..],
             &[
                 PROJECT_SCAN,

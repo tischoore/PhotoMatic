@@ -1719,6 +1719,31 @@ pub(crate) fn decode_and_fit(
     color_params: Option<&color_correction::ColorCorrectionParams>,
 ) -> Option<nwg::Bitmap> {
     let source = decoder.from_filename(&path.to_string_lossy()).ok()?;
+    fit_source(decoder, &source, frame_size, rotation_degrees, color_params)
+}
+
+/// `decode_and_fit` for an image held in memory — a stored thumbnail (`thumbnails`), drawn with
+/// the photo's rotation and color correction like the original.
+pub(crate) fn decode_bytes_and_fit(
+    decoder: &nwg::ImageDecoder,
+    bytes: &[u8],
+    frame_size: (u32, u32),
+    rotation_degrees: i32,
+    color_params: Option<&color_correction::ColorCorrectionParams>,
+) -> Option<nwg::Bitmap> {
+    let source = decoder.from_stream(bytes).ok()?;
+    fit_source(decoder, &source, frame_size, rotation_degrees, color_params)
+}
+
+/// The part of `decode_and_fit` after opening the image: its first frame scaled to fit
+/// `frame_size` (turned by `rotation_degrees`), color-corrected, then rotated.
+fn fit_source(
+    decoder: &nwg::ImageDecoder,
+    source: &nwg::ImageSource,
+    frame_size: (u32, u32),
+    rotation_degrees: i32,
+    color_params: Option<&color_correction::ColorCorrectionParams>,
+) -> Option<nwg::Bitmap> {
     let frame = source.frame(0).ok()?;
     let fit_target_size = swapped_for_rotation(frame_size, rotation_degrees);
     let scaled = match fitted_target_size(fit_target_size, frame.size()) {

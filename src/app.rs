@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
@@ -10,6 +11,7 @@ use native_windows_gui as nwg;
 use nwg::stretch::geometry::{Rect, Size};
 use nwg::stretch::style::{AlignItems, Dimension as D, FlexDirection};
 
+use crate::thumbnails;
 use crate::album_export;
 use crate::album_export_modal;
 use crate::album_export_progress_modal;
@@ -308,6 +310,14 @@ pub struct App {
     current_project_path: RefCell<Option<PathBuf>>,
     scan_thread: RefCell<Option<thread::JoinHandle<(scan::ScanResult, Option<db::ProjectDb>)>>>,
     metadata_thread: RefCell<Option<thread::JoinHandle<Option<db::ProjectDb>>>>,
+    /// Generate Thumbnails: its thread, its stop flag, and its (done, total) progress.
+    thumbs_thread: RefCell<Option<thread::JoinHandle<thumbnails::GenerateOutcome>>>,
+    thumbs_stop: RefCell<Option<Arc<AtomicBool>>>,
+    thumbs_progress: Arc<(AtomicUsize, AtomicUsize)>,
+    /// The camera directory the running thumbnail job covers; `None` for every photo.
+    thumbs_scope: RefCell<Option<String>>,
+    /// The last Generate Thumbnails run's summary, shown in the status bar until the next project.
+    thumbs_summary: RefCell<Option<String>>,
     db: RefCell<Option<db::ProjectDb>>,
     db_open_thread: RefCell<Option<thread::JoinHandle<Result<db::ProjectDb, db::DbError>>>>,
     /// The top-level directory right-clicked in `nav_tree`, remembered between
@@ -454,6 +464,11 @@ pub struct App {
     #[nwg_events(OnNotice: [App::generate_metadata_finished])]
     metadata_notice: nwg::Notice,
 
+    /// Fired by Generate Thumbnails after each batch it stores, and when it ends.
+    #[nwg_control]
+    #[nwg_events(OnNotice: [App::thumbnails_progress])]
+    thumbs_notice: nwg::Notice,
+
     #[nwg_control]
     #[nwg_events(OnNotice: [App::time_correction_dialog_closed])]
     time_correction_notice: nwg::Notice,
@@ -537,6 +552,10 @@ pub struct App {
     #[nwg_control(parent: edit_menu, text: ui_labels::EDIT_PAPER_SIZES)]
     #[nwg_events(OnMenuItemSelected: [App::open_paper_sizes])]
     edit_paper_sizes: nwg::MenuItem,
+
+    #[nwg_control(parent: edit_menu, text: ui_labels::EDIT_GENERATE_THUMBNAILS)]
+    #[nwg_events(OnMenuItemSelected: [App::generate_all_thumbnails])]
+    edit_generate_thumbnails: nwg::MenuItem,
 
     /// Checkable pane toggles. No accelerators per `CLAUDE.md`: Windows has no standard key
     /// combination for showing/hiding an application's own panes, so mnemonics only.
@@ -765,6 +784,10 @@ pub struct App {
     #[nwg_control(parent: toolbar_frame, flags: "MARQUEE", marquee: true, marquee_update: 30)]
     metadata_progress: nwg::ProgressBar,
 
+    /// Generate/Update Thumbnails' progress (photos done of all to check); shown while it runs.
+    #[nwg_control(parent: toolbar_frame)]
+    thumbs_progress_bar: nwg::ProgressBar,
+
     // ---- Body: Library | content | Properties ----
     #[nwg_control(parent: window, flags: "VISIBLE")]
     body_frame: nwg::Frame,
@@ -800,17 +823,21 @@ pub struct App {
     #[nwg_control(parent: window, popup: true)]
     nav_tree_menu: nwg::Menu,
 
-    #[nwg_control(parent: nav_tree_menu, text: "&Open in Explorer")]
+    #[nwg_control(parent: nav_tree_menu, text: ui_labels::DIR_OPEN_IN_EXPLORER)]
     #[nwg_events(OnMenuItemSelected: [App::open_selected_dir_in_explorer])]
     nav_tree_menu_open_explorer: nwg::MenuItem,
 
-    #[nwg_control(parent: nav_tree_menu, text: "&Image List")]
+    #[nwg_control(parent: nav_tree_menu, text: ui_labels::DIR_IMAGE_LIST)]
     #[nwg_events(OnMenuItemSelected: [App::open_image_list_tab(RC_SELF)])]
     nav_tree_menu_image_list: nwg::MenuItem,
 
-    #[nwg_control(parent: nav_tree_menu, text: "&View Images")]
+    #[nwg_control(parent: nav_tree_menu, text: ui_labels::DIR_VIEW_IMAGES)]
     #[nwg_events(OnMenuItemSelected: [App::open_directory_image_viewer])]
     nav_tree_menu_view_images: nwg::MenuItem,
+
+    #[nwg_control(parent: nav_tree_menu, text: ui_labels::DIR_UPDATE_THUMBNAILS)]
+    #[nwg_events(OnMenuItemSelected: [App::update_directory_thumbnails])]
+    nav_tree_menu_update_thumbnails: nwg::MenuItem,
 
     #[nwg_control(parent: window, popup: true)]
     event_context_menu: nwg::Menu,
@@ -1161,6 +1188,7 @@ impl App {
         self.refresh_metadata_button_enabled();
         self.refresh_metadata_button_label();
         self.refresh_events_button_enabled();
+        self.thumbs_progress_bar.set_visible(false);
         self.refresh_status_bar();
         self.refresh_recent_menu();
         self.window.set_visible(true);
@@ -1306,6 +1334,9 @@ impl App {
             .child_size(progress)
             .child_margin(after(TOOLBAR_BUTTON_GAP))
             .child(&self.metadata_progress)
+            .child_size(progress)
+            .child_margin(after(TOOLBAR_BUTTON_GAP))
+            .child(&self.thumbs_progress_bar)
             .child_size(progress)
             .build(&self.toolbar_layout)
             .expect("Failed to build the toolbar layout");
@@ -1699,6 +1730,7 @@ impl App {
     }
 
     fn file_new(&self) {
+        self.stop_generate_thumbnails();
         *self.project.borrow_mut() = ProjectFile::default();
         *self.current_project_path.borrow_mut() = None;
         *self.db.borrow_mut() = None;
@@ -1734,6 +1766,7 @@ impl App {
     /// Loads the project file at `path` into the window and starts opening its database —
     /// shared by File > Open, File > Recent Projects and "Open last project at startup".
     fn load_project_from(&self, path: &Path) {
+        self.stop_generate_thumbnails();
         let path = path.to_path_buf();
         match project::load(&path) {
             Ok(loaded) => {
@@ -2046,7 +2079,15 @@ impl App {
             let extensions = self.project.borrow().file_extensions.clone();
             let node = nav_tree::build(&dirs, &counts, &extensions).pop();
             let type_counts = node.map(|n| n.type_counts).unwrap_or_default();
-            properties_pane::directory_details(&type_counts, image_type)
+            let thumbs = self
+                .current_db_path
+                .borrow()
+                .as_deref()
+                .map(thumbnails::cache_path)
+                .filter(|path| path.exists())
+                .and_then(|path| thumbnails::ThumbnailDb::open(&path).ok())
+                .and_then(|store| store.directory_run(dir_name).ok().flatten());
+            format!("{}\r\n{}", properties_pane::directory_details(&type_counts, image_type), thumbnails::directory_status_text(thumbs.as_ref()))
         };
         set_multiline_text(&self.directory_details, &details);
     }
@@ -2133,17 +2174,29 @@ impl App {
             Some(DockedDoc::Album) => self.current_album().map(|a| a.status_line()),
             None => None,
         };
+        // A thumbnail job runs alongside anything, so its progress shows with a docked line too.
+        let thumbs_line = if self.thumbs_thread.borrow().is_some() {
+            let (done, total) = &*self.thumbs_progress;
+            Some(thumbnails::progress_text(self.thumbs_scope.borrow().as_deref(), done.load(Ordering::Relaxed), total.load(Ordering::Relaxed)))
+        } else {
+            self.thumbs_summary.borrow().clone()
+        };
         if let Some(line) = docked_line {
-            self.status_bar.set_text(0, &line);
+            match thumbs_line {
+                Some(thumbs) if !line.is_empty() => self.status_bar.set_text(0, &format!("{thumbs}    \u{2014}    {line}")),
+                Some(thumbs) => self.status_bar.set_text(0, &thumbs),
+                None => self.status_bar.set_text(0, &line),
+            }
             return;
         }
         let activity = if self.scan_thread.borrow().is_some() {
-            Some("Scanning\u{2026}")
+            Some("Scanning\u{2026}".to_string())
         } else if self.metadata_thread.borrow().is_some() {
-            Some("Generating metadata\u{2026}")
+            Some("Generating metadata\u{2026}".to_string())
         } else {
-            None
+            thumbs_line
         };
+        let activity = activity.as_deref();
         let counts = self.db.borrow().as_ref().map(|db| {
             let photos: i64 = db.directory_type_counts().unwrap_or_default().iter().map(|(_, _, n)| n).sum();
             let events = db.list_events().map(|e| e.len()).unwrap_or(0);
@@ -4369,6 +4422,9 @@ impl App {
             && self.metadata_thread.borrow().is_none();
         self.metadata_button.set_enabled(enabled);
         self.project_metadata.set_enabled(enabled);
+        // Thumbnails need the project's photos, and one run at a time.
+        let has_db = self.db.borrow().is_some() && self.current_db_path.borrow().is_some();
+        self.edit_generate_thumbnails.set_enabled(has_db && self.thumbs_thread.borrow().is_none());
     }
 
     /// Switches `metadata_button`'s label between "Generate MetaData" and "Update
@@ -4498,7 +4554,8 @@ impl App {
             db.list_images_for_event_generation().unwrap_or_default()
         };
 
-        let handle = time_correction_modal::open(images, source_dir, self.time_correction_notice.sender());
+        let thumbs_path = self.current_db_path.borrow().as_deref().map(thumbnails::cache_path);
+        let handle = time_correction_modal::open(images, source_dir, thumbs_path, self.time_correction_notice.sender());
         *self.time_correction_thread.borrow_mut() = Some(handle);
     }
 
@@ -4607,6 +4664,98 @@ impl App {
     }
 
     /// Fired via `OnNotice` once the Generate MetaData thread finishes.
+    /// Edit > Generate Thumbnails: makes and stores a thumbnail (`thumbnails`) of every photo
+    /// without an up-to-date one, beside the project database, on a pool of decoding threads
+    /// with one writer. It reads the photo list once and then needs nothing more from the project
+    /// database, so the app stays usable while it runs; progress shows in the status bar.
+    fn generate_all_thumbnails(&self) {
+        self.start_generate_thumbnails(None);
+    }
+
+    /// The Library tree's directory menu "Update Thumbnails": brings the right-clicked camera
+    /// directory's thumbnails up to date (only new or changed photos are made again).
+    fn update_directory_thumbnails(&self) {
+        let Some(dir) = self.nav_tree_context_dir.borrow_mut().take() else { return };
+        if self.thumbs_thread.borrow().is_some() {
+            nwg::modal_info_message(&self.window, "PhotoMatic", "Thumbnails are already being generated. Please wait until that finishes.");
+            return;
+        }
+        self.start_generate_thumbnails(Some(dir));
+    }
+
+    /// Starts making thumbnails for camera directory `scope`, or for every photo when `None`.
+    fn start_generate_thumbnails(&self, scope: Option<String>) {
+        if self.thumbs_thread.borrow().is_some() {
+            return;
+        }
+        let (Some(db_path), Some(source_dir)) = (self.current_db_path.borrow().clone(), self.project.borrow().source_directory.clone()) else { return };
+        let images = match self.db.borrow().as_ref().map(|db| db.list_images()) {
+            Some(Ok(images)) => match &scope {
+                Some(dir) => images.into_iter().filter(|i| i.toplevel_dir.as_deref() == Some(dir.as_str())).collect(),
+                None => images,
+            },
+            Some(Err(err)) => {
+                nwg::modal_error_message(&self.window, "PhotoMatic", &format!("Failed to read the photos: {err}"));
+                return;
+            }
+            None => return,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let progress = Arc::clone(&self.thumbs_progress);
+        progress.0.store(0, Ordering::Relaxed);
+        progress.1.store(images.len(), Ordering::Relaxed);
+        *self.thumbs_summary.borrow_mut() = None;
+        *self.thumbs_scope.borrow_mut() = scope;
+        self.thumbs_progress_bar.set_range(0..images.len().max(1) as u32);
+        self.thumbs_progress_bar.set_pos(0);
+        self.thumbs_progress_bar.set_visible(true);
+        let sender = self.thumbs_notice.sender();
+        let thread_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let outcome = generate_thumbnails(&thumbnails::cache_path(&db_path), &source_dir, images, &thread_stop, &progress, &sender);
+            sender.notice();
+            outcome
+        });
+        *self.thumbs_thread.borrow_mut() = Some(handle);
+        *self.thumbs_stop.borrow_mut() = Some(stop);
+        self.refresh_metadata_button_enabled();
+        self.refresh_status_bar();
+    }
+
+    /// A Generate Thumbnails batch was stored, or the run ended: updates the status bar, and at
+    /// the end reports what it did.
+    fn thumbnails_progress(&self) {
+        let finished = self.thumbs_thread.borrow().as_ref().is_some_and(|h| h.is_finished());
+        if finished {
+            let handle = self.thumbs_thread.borrow_mut().take();
+            self.thumbs_stop.borrow_mut().take();
+            let outcome = handle.and_then(|h| h.join().ok()).unwrap_or_default();
+            *self.thumbs_summary.borrow_mut() = Some(thumbnails::summary_text(&outcome));
+            self.thumbs_progress_bar.set_visible(false);
+            self.refresh_metadata_button_enabled();
+            // A shown directory's "Thumbnails:" line may have changed.
+            if let SelectedNode::Directory { dir_name, image_type } = self.selected_node.borrow().clone() {
+                self.fill_directory_page(&dir_name, image_type.as_deref());
+            }
+        } else {
+            self.thumbs_progress_bar.set_pos(self.thumbs_progress.0.load(Ordering::Relaxed) as u32);
+        }
+        self.refresh_status_bar();
+    }
+
+    /// Stops a Generate Thumbnails run (a project is closing) and waits for it; what it stored
+    /// so far is kept.
+    fn stop_generate_thumbnails(&self) {
+        if let Some(stop) = self.thumbs_stop.borrow_mut().take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.thumbs_thread.borrow_mut().take() {
+            let _ = handle.join();
+        }
+        *self.thumbs_summary.borrow_mut() = None;
+        self.thumbs_progress_bar.set_visible(false);
+    }
+
     fn generate_metadata_finished(&self) {
         let Some(handle) = self.metadata_thread.borrow_mut().take() else {
             return;
@@ -4624,6 +4773,105 @@ impl App {
         self.refresh_metadata_button_label();
         self.refresh_events_button_enabled();
     }
+}
+
+/// Generate Thumbnails' work, on its own thread: reader threads (each with its own COM and WIC
+/// decoder) check each photo's file against its stored thumbnail and make the ones needed; this
+/// thread alone writes them, `thumbnails::WRITE_BATCH` at a time, counting `progress.0` up and
+/// noticing the window after each batch. Stops early when `stop` is set.
+fn generate_thumbnails(
+    cache: &Path,
+    source_dir: &Path,
+    images: Vec<db::models::ImageRecord>,
+    stop: &Arc<AtomicBool>,
+    progress: &Arc<(AtomicUsize, AtomicUsize)>,
+    notice: &nwg::NoticeSender,
+) -> thumbnails::GenerateOutcome {
+    enum Made {
+        UpToDate,
+        Missing,
+        New(thumbnails::NewThumb),
+    }
+    let mut outcome = thumbnails::GenerateOutcome::default();
+    let directories = thumbnails::directory_counts(images.iter().map(|i| i.toplevel_dir.as_deref()));
+    let Ok(store) = thumbnails::ThumbnailDb::open(cache) else {
+        outcome.missing = images.len();
+        return outcome;
+    };
+    let stored = Arc::new(store.stamps().unwrap_or_default());
+    let queue = Arc::new(Mutex::new(VecDeque::from(images)));
+    let (tx, rx) = mpsc::channel::<Made>();
+    let reader_count = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let readers: Vec<_> = (0..reader_count)
+        .map(|_| {
+            let (queue, tx, stored, stop, source_dir) = (Arc::clone(&queue), tx.clone(), Arc::clone(&stored), Arc::clone(stop), source_dir.to_path_buf());
+            thread::spawn(move || {
+                unsafe {
+                    winapi::um::combaseapi::CoInitializeEx(std::ptr::null_mut(), winapi::um::objbase::COINIT_APARTMENTTHREADED);
+                }
+                let decoder = nwg::ImageDecoder::new().ok();
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(record) = queue.lock().unwrap().pop_front() else { break };
+                    let path = explorer::resolve_path(&source_dir, &record.path);
+                    let made = match thumbnails::file_stamp(&path) {
+                        None => Made::Missing,
+                        Some(stamp) if !thumbnails::needs_thumbnail(stored.get(&record.key).copied(), stamp) => Made::UpToDate,
+                        Some(stamp) => {
+                            let thumb = decoder
+                                .as_ref()
+                                .and_then(|d| thumbnails::make_thumbnail(d, &path))
+                                .unwrap_or(thumbnails::StoredThumb { stamp, size: (0, 0), jpeg: None });
+                            Made::New(thumbnails::NewThumb { key: record.key, thumb })
+                        }
+                    };
+                    if tx.send(made).is_err() {
+                        break;
+                    }
+                }
+                drop(decoder);
+                unsafe {
+                    winapi::um::combaseapi::CoUninitialize();
+                }
+            })
+        })
+        .collect();
+    drop(tx);
+
+    let mut batch = Vec::with_capacity(thumbnails::WRITE_BATCH);
+    // The window hears of progress a few times a second, however fast photos go by.
+    let mut last_notice = std::time::Instant::now();
+    for made in rx {
+        match made {
+            Made::UpToDate => outcome.up_to_date += 1,
+            Made::Missing => outcome.missing += 1,
+            Made::New(thumb) => {
+                if thumb.thumb.jpeg.is_some() {
+                    outcome.made += 1;
+                } else {
+                    outcome.unreadable += 1;
+                }
+                batch.push(thumb);
+            }
+        }
+        progress.0.fetch_add(1, Ordering::Relaxed);
+        if batch.len() >= thumbnails::WRITE_BATCH {
+            let _ = store.put_many(&batch);
+            batch.clear();
+        }
+        if last_notice.elapsed() >= std::time::Duration::from_millis(200) {
+            last_notice = std::time::Instant::now();
+            notice.notice();
+        }
+    }
+    let _ = store.put_many(&batch);
+    for reader in readers {
+        let _ = reader.join();
+    }
+    outcome.cancelled = stop.load(Ordering::Relaxed);
+    if !outcome.cancelled {
+        let _ = store.record_directories(&directories);
+    }
+    outcome
 }
 
 #[cfg(test)]
