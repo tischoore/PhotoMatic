@@ -251,8 +251,7 @@ pub fn remove_image_from_all_collections(conn: &Connection, image_key: &str) -> 
 /// collection it belongs to (not just the default one) — backs checking "Link RAW and
 /// compressed images", so a RAW image whose compressed twin already represents it doesn't
 /// also sit in a collection. Mirrors the exact `image_type = 'cr2' AND linked_key IS NOT
-/// NULL` rule `images::list_event_eligible_images` already uses to exclude a linked RAW from
-/// event generation. An unlinked RAW (no compressed sibling found) is left untouched, since
+/// NULL` rule `images::list_primary_images` already uses to exclude a linked RAW. An unlinked RAW (no compressed sibling found) is left untouched, since
 /// nothing else represents it in a collection.
 pub fn remove_linked_raw_images_from_collections(conn: &Connection) -> Result<(), DbError> {
     conn.execute(
@@ -300,8 +299,8 @@ mod tests {
     }
 
     /// Sets `images.linked_key` directly — `upsert_images` alone only stores
-    /// key/path/image_type/toplevel_dir, so this mirrors how `db::events::tests::seed_images`
-    /// backfills `date_taken` for fields a real scan would only fill in later.
+    /// key/path/image_type/toplevel_dir, so this fills in a field a real scan would only
+    /// set later.
     fn link(conn: &Connection, key: &str, linked_key: &str) {
         conn.execute("UPDATE images SET linked_key = ?2 WHERE key = ?1", rusqlite::params![key, linked_key]).unwrap();
     }

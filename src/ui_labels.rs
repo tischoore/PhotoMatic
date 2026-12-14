@@ -124,7 +124,6 @@ pub const PROJECT_SCAN: &str = "&Scan Directory";
 pub const PROJECT_ADD_CAMERA_DIRECTORY: &str = "Add Camera &Directory...";
 pub const PROJECT_GENERATE_METADATA: &str = "Generate &MetaData";
 pub const PROJECT_UPDATE_METADATA: &str = "Update &MetaData";
-pub const PROJECT_GENERATE_EVENTS: &str = "Generate &Events";
 pub const PROJECT_SET_TIME_CORRECTION: &str = "Set &Time Correction...";
 pub const PROJECT_CLEAR_ALL_TIME_CORRECTION: &str = "Clear &All Time Correction";
 
@@ -156,7 +155,6 @@ pub const TOOLBAR_SAVE: &str = "Save";
 pub const TOOLBAR_SCAN: &str = "Scan Directory";
 pub const TOOLBAR_GENERATE_METADATA: &str = "Generate MetaData";
 pub const TOOLBAR_UPDATE_METADATA: &str = "Update MetaData";
-pub const TOOLBAR_GENERATE_EVENTS: &str = "Generate Events";
 pub const TOOLBAR_TIME_CORRECTION: &str = "Time Correction";
 
 // ---- Main window: Properties pane pages ----
@@ -170,16 +168,11 @@ pub const DIRECTORY_PAGE_EXPLORER: &str = "Open in E&xplorer";
 pub const DIRECTORY_PAGE_IMAGE_LIST: &str = "&Image List";
 pub const DIRECTORY_PAGE_VIEW_IMAGES: &str = "View I&mages";
 
-pub const EVENT_PAGE_VIEW_IMAGES: &str = "View I&mages";
-pub const EVENT_PAGE_PREVIOUS: &str = "P&revious";
-pub const EVENT_PAGE_NEXT: &str = "&Next";
-
 pub const COLLECTION_PAGE_EDIT: &str = "E&dit...";
 pub const COLLECTION_PAGE_VIEW: &str = "View I&mages";
 pub const COLLECTION_PAGE_EXPORT: &str = "E&xport...";
 pub const COLLECTION_PAGE_DELETE: &str = "De&lete";
 
-pub const EVENTS_PAGE_GENERATE: &str = "&Generate Events";
 pub const COLLECTIONS_PAGE_ADD: &str = "&Add Collection...";
 
 pub const ALBUM_PAGE_OPEN: &str = "&Open Album";
@@ -454,7 +447,6 @@ mod tests {
                 PROJECT_SCAN,
                 PROJECT_ADD_CAMERA_DIRECTORY,
                 PROJECT_GENERATE_METADATA,
-                PROJECT_GENERATE_EVENTS,
                 PROJECT_SET_TIME_CORRECTION,
                 PROJECT_CLEAR_ALL_TIME_CORRECTION,
             ][..],
@@ -462,7 +454,6 @@ mod tests {
                 PROJECT_SCAN,
                 PROJECT_ADD_CAMERA_DIRECTORY,
                 PROJECT_UPDATE_METADATA,
-                PROJECT_GENERATE_EVENTS,
                 PROJECT_SET_TIME_CORRECTION,
                 PROJECT_CLEAR_ALL_TIME_CORRECTION,
             ][..],
@@ -481,7 +472,6 @@ mod tests {
             TOOLBAR_SCAN,
             TOOLBAR_GENERATE_METADATA,
             TOOLBAR_UPDATE_METADATA,
-            TOOLBAR_GENERATE_EVENTS,
             TOOLBAR_TIME_CORRECTION,
         ] {
             assert_eq!(crate::mnemonics::mnemonic(label), None, "{label}");
@@ -495,9 +485,7 @@ mod tests {
         for page in [
             &[PROJECT_PAGE_BROWSE, PROJECT_PAGE_JPG, PROJECT_PAGE_CR2, PROJECT_PAGE_GIF, PROJECT_PAGE_LINK_RAW][..],
             &[DIRECTORY_PAGE_EXPLORER, DIRECTORY_PAGE_IMAGE_LIST, DIRECTORY_PAGE_VIEW_IMAGES][..],
-            &[EVENT_PAGE_VIEW_IMAGES, EVENT_PAGE_PREVIOUS, EVENT_PAGE_NEXT][..],
             &[COLLECTION_PAGE_EDIT, COLLECTION_PAGE_VIEW, COLLECTION_PAGE_EXPORT, COLLECTION_PAGE_DELETE][..],
-            &[EVENTS_PAGE_GENERATE][..],
             &[COLLECTIONS_PAGE_ADD][..],
         ] {
             let labels = with_menu_bar(&MAIN_MENU_BAR, page);

@@ -30,73 +30,12 @@ pub struct ProjectFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database_last_modified: Option<chrono::DateTime<chrono::Utc>>,
 
-    /// The Generate Events button's per-tier gap thresholds.
-    #[serde(default, skip_serializing_if = "EventThresholds::is_default")]
-    pub event_thresholds: EventThresholds,
-
     /// Whether Scan Directory should also pair each `.cr2` file with its compressed sibling
     /// (same directory + filename stem, case-insensitive, strictly 1:1) and store a
     /// bidirectional link between the two `images` rows — see
     /// `db::images::relink_raw_images`. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link_raw_images: bool,
-}
-
-/// The Generate Events button's per-tier gap thresholds: two photos in the same tier's
-/// group when the gap since the previous one, sorted by `date_taken`, is at most this value.
-/// `session_max_distance_km`/`multi_hour_max_distance_km` additionally split a group wherever
-/// the GPS distance since the previous photo (when both have GPS) exceeds them; there is no
-/// distance threshold for Tight Burst, since GPS noise isn't meaningful at that time scale.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EventThresholds {
-    #[serde(default = "EventThresholds::default_burst_seconds")]
-    pub burst_gap_seconds: u32,
-    #[serde(default = "EventThresholds::default_session_minutes")]
-    pub session_gap_minutes: u32,
-    #[serde(default = "EventThresholds::default_multi_hour_hours")]
-    pub multi_hour_gap_hours: u32,
-    #[serde(default = "EventThresholds::default_session_distance_km")]
-    pub session_max_distance_km: f64,
-    #[serde(default = "EventThresholds::default_multi_hour_distance_km")]
-    pub multi_hour_max_distance_km: f64,
-}
-
-impl EventThresholds {
-    fn default_burst_seconds() -> u32 {
-        10
-    }
-
-    fn default_session_minutes() -> u32 {
-        60
-    }
-
-    fn default_multi_hour_hours() -> u32 {
-        8
-    }
-
-    fn default_session_distance_km() -> f64 {
-        2.0
-    }
-
-    fn default_multi_hour_distance_km() -> f64 {
-        50.0
-    }
-
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-impl Default for EventThresholds {
-    fn default() -> Self {
-        EventThresholds {
-            burst_gap_seconds: Self::default_burst_seconds(),
-            session_gap_minutes: Self::default_session_minutes(),
-            multi_hour_gap_hours: Self::default_multi_hour_hours(),
-            session_max_distance_km: Self::default_session_distance_km(),
-            multi_hour_max_distance_km: Self::default_multi_hour_distance_km(),
-        }
-    }
 }
 
 /// Which file extensions to include from the Source Directory. Defaults to all included.
@@ -240,38 +179,16 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Project files saved before the Events feature was removed still carry an
+    /// `event_thresholds` object; it must be ignored rather than fail the load.
     #[test]
-    fn event_thresholds_default_to_10s_60min_8h_2km_50km() {
-        assert_eq!(
-            EventThresholds::default(),
-            EventThresholds {
-                burst_gap_seconds: 10,
-                session_gap_minutes: 60,
-                multi_hour_gap_hours: 8,
-                session_max_distance_km: 2.0,
-                multi_hour_max_distance_km: 50.0,
-            }
-        );
-    }
+    fn loads_an_old_project_file_that_still_has_event_thresholds() {
+        let path = temp_path("project-old-event-thresholds.json");
+        std::fs::write(&path, r#"{"event_thresholds":{"burst_gap_seconds":5},"link_raw_images":true}"#).unwrap();
 
-    #[test]
-    fn round_trips_event_thresholds_through_json() {
-        let path = temp_path("project-event-thresholds.json");
-        let project = ProjectFile {
-            event_thresholds: EventThresholds {
-                burst_gap_seconds: 5,
-                session_gap_minutes: 30,
-                multi_hour_gap_hours: 6,
-                session_max_distance_km: 1.5,
-                multi_hour_max_distance_km: 25.0,
-            },
-            ..ProjectFile::default()
-        };
-
-        save(&path, &project).unwrap();
         let loaded = load(&path).unwrap();
 
-        assert_eq!(loaded, project);
+        assert_eq!(loaded, ProjectFile { link_raw_images: true, ..ProjectFile::default() });
         std::fs::remove_file(&path).ok();
     }
 

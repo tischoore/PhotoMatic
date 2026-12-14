@@ -21,8 +21,6 @@ mod context_tabs;
 mod dark_mode;
 mod db;
 mod docking;
-mod event_tree;
-mod events;
 mod exif;
 mod explorer;
 mod export;

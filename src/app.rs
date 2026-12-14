@@ -22,7 +22,6 @@ use crate::context_tabs;
 use crate::dark_mode;
 use crate::docking::{self, DockedDoc};
 use crate::db;
-use crate::event_tree;
 use crate::exif;
 use crate::explorer;
 use crate::export;
@@ -32,7 +31,7 @@ use crate::image_viewer;
 use crate::keyboard;
 use crate::nav_tree;
 use crate::panel_background;
-use crate::project::{self, EventThresholds, FileExtensions, ProjectFile};
+use crate::project::{self, FileExtensions, ProjectFile};
 use crate::properties_pane::{self, PropertiesPage};
 use crate::scan;
 use crate::settings::{self, AppConfig};
@@ -90,15 +89,8 @@ const CAPTION_HEIGHT: f32 = 18.0;
 const BROWSE_BUTTON_WIDTH: f32 = 90.0;
 /// Width of each File Types checkbox.
 const FILE_TYPE_CHECKBOX_WIDTH: f32 = 72.0;
-/// Width of each Event Gaps/Event Distance numeric input and of the unit label after it.
-const EVENT_THRESHOLD_INPUT_WIDTH: f32 = 45.0;
-const EVENT_THRESHOLD_UNIT_LABEL_WIDTH: f32 = 36.0;
 /// Height of a multi-line read-only details label on a Properties page.
 const DETAILS_HEIGHT: f32 = 96.0;
-/// Height of the Event page's multi-line Notes box.
-const NOTES_HEIGHT: f32 = 96.0;
-/// Width of the Event page's Previous/Next buttons, which share one row.
-const EVENT_NAV_BUTTON_WIDTH: f32 = 90.0;
 
 /// Sets a menu item's text after creation. `nwg::MenuItem` has no `set_text`, so this sends
 /// `SetMenuItemInfoW` directly — the same raw-winapi pattern `tree_hit_test_at_cursor` uses for
@@ -213,27 +205,6 @@ fn tab_strip_hit_test_at_cursor(container: &nwg::TabsContainer) -> Option<usize>
     }
 }
 
-/// The controls specific to one flavor of Context Window tab; `key`/`tab`/`layout` on
-/// `ContextTabEntry` are common to both and drive the shared open/switch/close/visibility
-/// machinery regardless of which kind a tab is.
-enum ContextTabKind {
-    /// A directory or File Type's photo table (`App::build_context_tab_entry`).
-    ImageList {
-        /// Never read after `build_context_tab_entry` populates it, but must be kept
-        /// alive: dropping it would run `nwg::ListView`'s `Drop` impl and destroy the
-        /// table's HWND out from under the still-visible tab.
-        #[allow(dead_code)]
-        list_view: nwg::ListView,
-    },
-    /// One event's photo table (`App::build_event_tab_entry`). The event's editable title and
-    /// notes live in the Properties pane's Event page, not in the tab.
-    Event {
-        event_id: i64,
-        #[allow(dead_code)]
-        list_view: nwg::ListView,
-    },
-}
-
 /// The Library tree node currently shown in the Properties pane — enough to find the same node
 /// again after `refresh_nav_tree` rebuilds the tree, and to act on it from the pane's buttons.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -242,24 +213,23 @@ enum SelectedNode {
     Project,
     /// A directory node (`image_type` `None`) or one of its File Type leaves.
     Directory { dir_name: String, image_type: Option<String> },
-    Event(i64),
     Collection(i64),
-    /// The Events root or one of its event-type nodes.
-    EventsRoot,
     CollectionsRoot,
     Album(i64),
     AlbumsRoot,
 }
 
-/// One open Context Window tab (an "Image List" table or an event).
+/// One open Context Window tab (an "Image List" table).
 struct ContextTabEntry {
-    /// Also the tab's display title — doubles as the switch-vs-create lookup key. An
-    /// Image List tab's is `context_tabs::tab_title`'s dir/type name; an event tab's is
-    /// the stable `context_tabs::event_tab_title` (never the event's editable title,
-    /// which that function's doc comment explains).
+    /// Also the tab's display title — doubles as the switch-vs-create lookup key:
+    /// `context_tabs::tab_title`'s dir/type name.
     key: String,
     tab: nwg::Tab,
-    kind: ContextTabKind,
+    /// The directory or File Type's photo table (`App::build_context_tab_entry`). Never read
+    /// after being populated, but must be kept alive: dropping it would run `nwg::ListView`'s
+    /// `Drop` impl and destroy the table's HWND out from under the still-visible tab.
+    #[allow(dead_code)]
+    list_view: nwg::ListView,
     /// Never read after being populated, but must be kept alive: dropping it would run
     /// `nwg::FlexboxLayout`'s `Drop` impl and stop the tab's content from being laid out.
     #[allow(dead_code)]
@@ -327,10 +297,6 @@ pub struct App {
     /// The File Type extension right-clicked (leaf node only; `None` for a directory-node
     /// right-click), stashed alongside `nav_tree_context_dir` for `open_image_list_tab`.
     nav_tree_context_type: RefCell<Option<String>>,
-    /// The event id right-clicked in `nav_tree`'s Events node, remembered between
-    /// `nav_tree_right_click` (which shows `event_context_menu`) and
-    /// `open_event_viewer_from_context_menu`.
-    event_context_id: RefCell<Option<i64>>,
     /// Open Context Window tabs, left-to-right in the same order as
     /// `context_tabs_container`'s native tab strip — always kept contiguous: `close_tab_at`
     /// removes exactly the closed tab's entry, and Win32 itself shifts the remaining
@@ -348,21 +314,12 @@ pub struct App {
     /// silently stop working. Each new tab gets its own hook bound the same way, kept
     /// alive here for the app's lifetime.
     context_tab_event_handlers: RefCell<Vec<nwg::EventHandler>>,
-    /// Every generated event's id, per type, in the same order as `nav_tree`'s Events
-    /// node — `App::navigate_event` (Prev/Next) steps through this rather than
-    /// re-querying the database on every click.
-    event_order: RefCell<HashMap<db::models::EventType, Vec<i64>>>,
-    /// Maps an event id to its `nav_tree` leaf node, rebuilt every `refresh_nav_tree` —
-    /// lets `open_event_tab`/`context_tab_selection_changed` re-select the matching tree
-    /// node whenever the active tab becomes that event (a direct tree click already moves
-    /// Win32's own selection; this covers Prev/Next and tab-strip clicks, which don't).
-    event_tree_items: RefCell<HashMap<i64, nwg::TreeItem>>,
     /// The absolute path to the currently open project database, if any — set by
     /// `start_db_open`/`ensure_database_provisioned`, cleared by `file_new`. Needed so the
     /// Image Viewer can be handed the database's location for its own toggle-write connection.
     current_db_path: RefCell<Option<PathBuf>>,
     /// Maps a collection id to its `nav_tree` leaf node under the Collections root, rebuilt
-    /// every `refresh_nav_tree` — mirrors `event_tree_items`.
+    /// every `refresh_nav_tree`, so a collection selection survives a tree rebuild.
     collection_tree_items: RefCell<HashMap<i64, nwg::TreeItem>>,
     /// The collection id right-clicked in `nav_tree`'s Collections node, remembered between
     /// `nav_tree_right_click` (which shows `collection_context_menu`) and its menu items
@@ -388,15 +345,13 @@ pub struct App {
     album_export_dialog: RefCell<Option<(thread::JoinHandle<Option<album_export::AlbumExportOptions>>, album_export::AlbumSnapshot)>>,
     album_export_run: RefCell<Option<thread::JoinHandle<album_export::AlbumExportOutcome>>>,
     time_correction_thread: RefCell<Option<thread::JoinHandle<Option<time_links_modal::CircleResult>>>>,
-    /// The Library tree's Project root node, and its fixed Events/Collections roots — rebuilt
+    /// The Library tree's Project root node, and its fixed Collections/Albums roots — rebuilt
     /// by every `refresh_nav_tree`, remembered so `reselect_tree_node` can restore a selection
     /// on one of them after a rebuild.
     project_tree_item: RefCell<Option<nwg::TreeItem>>,
-    events_root_item: RefCell<Option<nwg::TreeItem>>,
     collections_root_item: RefCell<Option<nwg::TreeItem>>,
     albums_root_item: RefCell<Option<nwg::TreeItem>>,
-    /// Maps a directory name to its `nav_tree` node — mirrors `event_tree_items` /
-    /// `collection_tree_items` so a directory selection survives a tree rebuild.
+    /// Maps a directory name to its `nav_tree` node — mirrors `collection_tree_items` so a directory selection survives a tree rebuild.
     directory_tree_items: RefCell<HashMap<String, nwg::TreeItem>>,
     /// Set while `refresh_nav_tree` clears and repopulates the tree, so the selection-change
     /// notifications that rebuild fires don't each re-render the Properties pane.
@@ -407,9 +362,6 @@ pub struct App {
     /// What the Library tree currently has selected, as last applied to the Properties pane.
     /// `refresh_nav_tree` uses it to restore the selection after rebuilding the tree.
     selected_node: RefCell<SelectedNode>,
-    /// Set while `show_event_page` fills the Event page's Title/Notes boxes, so the
-    /// `OnTextInput` that filling fires isn't mistaken for a user edit and written back.
-    filling_event_page: Cell<bool>,
 
     #[nwg_resource(family: "Segoe UI", size: 15, weight: 700)]
     header_font: nwg::Font,
@@ -584,8 +536,7 @@ pub struct App {
     project_scan: nwg::MenuItem,
 
     /// Scans one new top-level subdirectory of the Source Directory instead of the whole
-    /// tree, and merges its photos into events incrementally rather than wiping the
-    /// project's events — see `open_add_camera_directory`.
+    /// tree — see `open_add_camera_directory`.
     #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_ADD_CAMERA_DIRECTORY)]
     #[nwg_events(OnMenuItemSelected: [App::open_add_camera_directory])]
     project_add_camera_directory: nwg::MenuItem,
@@ -596,10 +547,6 @@ pub struct App {
     #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_GENERATE_METADATA)]
     #[nwg_events(OnMenuItemSelected: [App::start_generate_metadata])]
     project_metadata: nwg::MenuItem,
-
-    #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_GENERATE_EVENTS)]
-    #[nwg_events(OnMenuItemSelected: [App::start_generate_events])]
-    project_events: nwg::MenuItem,
 
     #[nwg_control(parent: project_menu, text: ui_labels::PROJECT_SET_TIME_CORRECTION)]
     #[nwg_events(OnMenuItemSelected: [App::open_time_correction])]
@@ -766,10 +713,6 @@ pub struct App {
     #[nwg_events(OnButtonClick: [App::start_generate_metadata])]
     metadata_button: nwg::Button,
 
-    #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_GENERATE_EVENTS)]
-    #[nwg_events(OnButtonClick: [App::start_generate_events])]
-    events_button: nwg::Button,
-
     #[nwg_control(parent: toolbar_frame, text: ui_labels::TOOLBAR_TIME_CORRECTION)]
     #[nwg_events(OnButtonClick: [App::open_time_correction])]
     time_correction_button: nwg::Button,
@@ -813,7 +756,6 @@ pub struct App {
     #[nwg_control(parent: nav_frame, flags: "VISIBLE|TAB_STOP|ALWAYS_SHOW_SELECTION")]
     #[nwg_events(
         OnTreeViewRightClick: [App::nav_tree_right_click],
-        OnTreeViewClick: [App::nav_tree_click(RC_SELF)],
         OnTreeViewDoubleClick: [App::nav_tree_double_click],
         OnTreeItemSelectionChanged: [App::nav_tree_selection_changed],
         OnKeyPress: [App::on_key_press(SELF, EVT_DATA)],
@@ -838,13 +780,6 @@ pub struct App {
     #[nwg_control(parent: nav_tree_menu, text: ui_labels::DIR_UPDATE_THUMBNAILS)]
     #[nwg_events(OnMenuItemSelected: [App::update_directory_thumbnails])]
     nav_tree_menu_update_thumbnails: nwg::MenuItem,
-
-    #[nwg_control(parent: window, popup: true)]
-    event_context_menu: nwg::Menu,
-
-    #[nwg_control(parent: event_context_menu, text: "&View Images")]
-    #[nwg_events(OnMenuItemSelected: [App::open_event_viewer_from_context_menu])]
-    event_context_menu_view: nwg::MenuItem,
 
     #[nwg_control(parent: window, popup: true)]
     collection_context_menu: nwg::Menu,
@@ -921,7 +856,7 @@ pub struct App {
     #[nwg_control(parent: properties_frame, text: "PROPERTIES", font: Some(&data.header_font))]
     properties_header: nwg::Label,
 
-    /// The selected node's name (project, directory, event title, collection name), in a
+    /// The selected node's name (project, directory, collection or album name), in a
     /// larger bold font above whichever page is showing.
     #[nwg_control(parent: properties_frame, text: "", font: Some(&data.title_font))]
     properties_title: nwg::Label,
@@ -963,42 +898,6 @@ pub struct App {
     #[nwg_events(OnButtonClick: [App::toggle_link_raw_images])]
     link_raw_images_checkbox: nwg::CheckBox,
 
-    #[nwg_control(parent: project_page, text: "Event Gaps:")]
-    event_thresholds_label: nwg::Label,
-
-    #[nwg_control(parent: project_page, text: "10")]
-    burst_gap_input: nwg::TextInput,
-
-    #[nwg_control(parent: project_page, text: "sec")]
-    burst_gap_unit_label: nwg::Label,
-
-    #[nwg_control(parent: project_page, text: "60")]
-    session_gap_input: nwg::TextInput,
-
-    #[nwg_control(parent: project_page, text: "min")]
-    session_gap_unit_label: nwg::Label,
-
-    #[nwg_control(parent: project_page, text: "8")]
-    multi_hour_gap_input: nwg::TextInput,
-
-    #[nwg_control(parent: project_page, text: "hr")]
-    multi_hour_gap_unit_label: nwg::Label,
-
-    #[nwg_control(parent: project_page, text: "Event Distance:")]
-    event_distances_label: nwg::Label,
-
-    #[nwg_control(parent: project_page, text: "2")]
-    session_distance_input: nwg::TextInput,
-
-    #[nwg_control(parent: project_page, text: "km")]
-    session_distance_unit_label: nwg::Label,
-
-    #[nwg_control(parent: project_page, text: "50")]
-    multi_hour_distance_input: nwg::TextInput,
-
-    #[nwg_control(parent: project_page, text: "km")]
-    multi_hour_distance_unit_label: nwg::Label,
-
     // -- Directory page (a directory or one of its File Type leaves) --
     #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
     directory_page: nwg::Frame,
@@ -1017,39 +916,6 @@ pub struct App {
     #[nwg_control(parent: directory_page, text: ui_labels::DIRECTORY_PAGE_VIEW_IMAGES)]
     #[nwg_events(OnButtonClick: [App::directory_page_view_images])]
     directory_view_images_button: nwg::Button,
-
-    // -- Event page: the event's editable title/notes (moved here from the event tab) --
-    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
-    event_page: nwg::Frame,
-
-    #[nwg_control(parent: event_page, text: "Title:")]
-    event_title_label: nwg::Label,
-
-    #[nwg_control(parent: event_page, text: "")]
-    #[nwg_events(OnTextInput: [App::persist_event_page_text])]
-    event_title_input: nwg::TextInput,
-
-    #[nwg_control(parent: event_page, text: "Notes:")]
-    event_notes_label: nwg::Label,
-
-    #[nwg_control(parent: event_page, text: "", flags: "VISIBLE|VSCROLL|AUTOVSCROLL|TAB_STOP")]
-    #[nwg_events(OnTextInput: [App::persist_event_page_text])]
-    event_notes_input: nwg::TextBox,
-
-    #[nwg_control(parent: event_page, text: "", v_align: nwg::VTextAlign::Top)]
-    event_details: nwg::Label,
-
-    #[nwg_control(parent: event_page, text: ui_labels::EVENT_PAGE_VIEW_IMAGES)]
-    #[nwg_events(OnButtonClick: [App::event_page_view_images])]
-    event_view_images_button: nwg::Button,
-
-    #[nwg_control(parent: event_page, text: ui_labels::EVENT_PAGE_PREVIOUS)]
-    #[nwg_events(OnButtonClick: [App::event_page_previous(RC_SELF)])]
-    event_previous_button: nwg::Button,
-
-    #[nwg_control(parent: event_page, text: ui_labels::EVENT_PAGE_NEXT)]
-    #[nwg_events(OnButtonClick: [App::event_page_next(RC_SELF)])]
-    event_next_button: nwg::Button,
 
     // -- Collection page --
     #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
@@ -1073,17 +939,6 @@ pub struct App {
     #[nwg_control(parent: collection_page, text: ui_labels::COLLECTION_PAGE_DELETE)]
     #[nwg_events(OnButtonClick: [App::collection_page_delete])]
     collection_delete_button: nwg::Button,
-
-    // -- Events summary page (Events root / event-type node) --
-    #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
-    events_page: nwg::Frame,
-
-    #[nwg_control(parent: events_page, text: "", v_align: nwg::VTextAlign::Top)]
-    events_summary: nwg::Label,
-
-    #[nwg_control(parent: events_page, text: ui_labels::EVENTS_PAGE_GENERATE)]
-    #[nwg_events(OnButtonClick: [App::start_generate_events])]
-    events_page_generate_button: nwg::Button,
 
     // -- Collections summary page (Collections root) --
     #[nwg_control(parent: properties_body_frame, flags: "VISIBLE")]
@@ -1132,13 +987,8 @@ pub struct App {
     project_page_layout: nwg::FlexboxLayout,
     source_dir_row_layout: nwg::FlexboxLayout,
     file_types_row_layout: nwg::FlexboxLayout,
-    event_gaps_row_layout: nwg::FlexboxLayout,
-    event_distances_row_layout: nwg::FlexboxLayout,
     directory_page_layout: nwg::FlexboxLayout,
-    event_page_layout: nwg::FlexboxLayout,
-    event_nav_row_layout: nwg::FlexboxLayout,
     collection_page_layout: nwg::FlexboxLayout,
-    events_page_layout: nwg::FlexboxLayout,
     collections_page_layout: nwg::FlexboxLayout,
     album_page_layout: nwg::FlexboxLayout,
     albums_page_layout: nwg::FlexboxLayout,
@@ -1172,9 +1022,7 @@ impl App {
             &self.properties_body_frame,
             &self.project_page,
             &self.directory_page,
-            &self.event_page,
             &self.collection_page,
-            &self.events_page,
             &self.collections_page,
             &self.album_page,
             &self.albums_page,
@@ -1187,7 +1035,6 @@ impl App {
         self.refresh_nav_tree();
         self.refresh_metadata_button_enabled();
         self.refresh_metadata_button_label();
-        self.refresh_events_button_enabled();
         self.thumbs_progress_bar.set_visible(false);
         self.refresh_status_bar();
         self.refresh_recent_menu();
@@ -1225,13 +1072,12 @@ impl App {
     /// Each toolbar button's tooltip names the command and the menu shortcut it duplicates,
     /// since toolbar buttons carry no mnemonic of their own (see `ui_labels`'s toolbar note).
     fn register_tooltips(&self) {
-        let tips: [(&nwg::Button, &str); 7] = [
+        let tips: [(&nwg::Button, &str); 6] = [
             (&self.toolbar_new, "New project (Ctrl+N)"),
             (&self.toolbar_open, "Open project (Ctrl+O)"),
             (&self.toolbar_save, "Save project (Ctrl+S)"),
             (&self.scan_button, "Scan the Source Directory (Project > Scan Directory, Alt+P, S)"),
             (&self.metadata_button, "Read photo metadata (Project > Generate MetaData, Alt+P, M)"),
-            (&self.events_button, "Group photos into events (Project > Generate Events, Alt+P, E)"),
             (&self.time_correction_button, "Align camera clocks (Project > Set Time Correction, Alt+P, T)"),
         ];
         for (button, text) in tips {
@@ -1286,7 +1132,6 @@ impl App {
 
         self.build_project_page_layout();
         self.build_directory_page_layout();
-        self.build_event_page_layout();
         self.build_collection_page_layout();
         self.build_summary_page_layouts();
 
@@ -1319,9 +1164,6 @@ impl App {
             .child_size(large)
             .child_margin(after(TOOLBAR_BUTTON_GAP))
             .child(&self.metadata_button)
-            .child_size(large)
-            .child_margin(after(TOOLBAR_BUTTON_GAP))
-            .child(&self.events_button)
             .child_size(large)
             .child_margin(after(TOOLBAR_BUTTON_GAP))
             .child(&self.time_correction_button)
@@ -1397,9 +1239,8 @@ impl App {
         builder.build(&self.body_layout).expect("Failed to build the body layout");
     }
 
-    /// The Project page: the Source Directory, File Types, Link RAW+JPG, and Event Gaps/Event
-    /// Distance settings, stacked vertically as caption-over-control rows to fit the pane's
-    /// narrow width.
+    /// The Project page: the Source Directory, File Types and Link RAW+JPG settings, stacked
+    /// vertically as caption-over-control rows to fit the pane's narrow width.
     fn build_project_page_layout(&self) {
         nwg::FlexboxLayout::builder()
             .parent(&self.project_page)
@@ -1431,48 +1272,6 @@ impl App {
             .build_partial(&self.file_types_row_layout)
             .expect("Failed to build the File Types row layout");
 
-        let input = fixed(EVENT_THRESHOLD_INPUT_WIDTH, ROW_HEIGHT);
-        let unit = fixed(EVENT_THRESHOLD_UNIT_LABEL_WIDTH, ROW_HEIGHT);
-        let unit_margin = Rect { start: D::Points(4.0), end: D::Points(ROW_GAP), top: D::Points(0.0), bottom: D::Points(0.0) };
-        nwg::FlexboxLayout::builder()
-            .parent(&self.project_page)
-            .flex_direction(FlexDirection::Row)
-            .padding(uniform(0.0))
-            .child(&self.burst_gap_input)
-            .child_size(input)
-            .child(&self.burst_gap_unit_label)
-            .child_size(unit)
-            .child_margin(unit_margin)
-            .child(&self.session_gap_input)
-            .child_size(input)
-            .child(&self.session_gap_unit_label)
-            .child_size(unit)
-            .child_margin(unit_margin)
-            .child(&self.multi_hour_gap_input)
-            .child_size(input)
-            .child(&self.multi_hour_gap_unit_label)
-            .child_size(unit)
-            .child_margin(unit_margin)
-            .build_partial(&self.event_gaps_row_layout)
-            .expect("Failed to build the Event Gaps row layout");
-
-        nwg::FlexboxLayout::builder()
-            .parent(&self.project_page)
-            .flex_direction(FlexDirection::Row)
-            .padding(uniform(0.0))
-            .child(&self.session_distance_input)
-            .child_size(input)
-            .child(&self.session_distance_unit_label)
-            .child_size(unit)
-            .child_margin(unit_margin)
-            .child(&self.multi_hour_distance_input)
-            .child_size(input)
-            .child(&self.multi_hour_distance_unit_label)
-            .child_size(unit)
-            .child_margin(unit_margin)
-            .build_partial(&self.event_distances_row_layout)
-            .expect("Failed to build the Event Distance row layout");
-
         nwg::FlexboxLayout::builder()
             .parent(&self.project_page)
             .flex_direction(FlexDirection::Column)
@@ -1487,16 +1286,6 @@ impl App {
             .child_layout(&self.file_types_row_layout)
             .child_size(full_row(ROW_HEIGHT))
             .child(&self.link_raw_images_checkbox)
-            .child_size(full_row(ROW_HEIGHT))
-            .child_margin(below(ROW_GAP * 2.0))
-            .child(&self.event_thresholds_label)
-            .child_size(full_row(CAPTION_HEIGHT))
-            .child_layout(&self.event_gaps_row_layout)
-            .child_size(full_row(ROW_HEIGHT))
-            .child_margin(below(ROW_GAP))
-            .child(&self.event_distances_label)
-            .child_size(full_row(CAPTION_HEIGHT))
-            .child_layout(&self.event_distances_row_layout)
             .child_size(full_row(ROW_HEIGHT))
             .build(&self.project_page_layout)
             .expect("Failed to build the Project page layout");
@@ -1524,49 +1313,6 @@ impl App {
             .expect("Failed to build the Directory page layout");
     }
 
-    /// The Event page: editable Title and Notes, read-only details, View Images, and a
-    /// Previous/Next row splitting the width evenly.
-    fn build_event_page_layout(&self) {
-        nwg::FlexboxLayout::builder()
-            .parent(&self.event_page)
-            .flex_direction(FlexDirection::Row)
-            .padding(uniform(0.0))
-            .child(&self.event_previous_button)
-            .child_size(Size { width: D::Points(EVENT_NAV_BUTTON_WIDTH), height: D::Points(ROW_HEIGHT) })
-            .child_flex_grow(1.0)
-            .child_margin(after(ROW_GAP))
-            .child(&self.event_next_button)
-            .child_size(Size { width: D::Points(EVENT_NAV_BUTTON_WIDTH), height: D::Points(ROW_HEIGHT) })
-            .child_flex_grow(1.0)
-            .build_partial(&self.event_nav_row_layout)
-            .expect("Failed to build the Event page's Previous/Next row layout");
-
-        nwg::FlexboxLayout::builder()
-            .parent(&self.event_page)
-            .flex_direction(FlexDirection::Column)
-            .padding(uniform(0.0))
-            .child(&self.event_title_label)
-            .child_size(full_row(CAPTION_HEIGHT))
-            .child(&self.event_title_input)
-            .child_size(full_row(ROW_HEIGHT))
-            .child_margin(below(ROW_GAP))
-            .child(&self.event_notes_label)
-            .child_size(full_row(CAPTION_HEIGHT))
-            .child(&self.event_notes_input)
-            .child_size(full_row(NOTES_HEIGHT))
-            .child_margin(below(ROW_GAP * 2.0))
-            .child(&self.event_details)
-            .child_size(full_row(CAPTION_HEIGHT * 3.0))
-            .child_margin(below(ROW_GAP))
-            .child(&self.event_view_images_button)
-            .child_size(full_row(ROW_HEIGHT))
-            .child_margin(below(ROW_GAP))
-            .child_layout(&self.event_nav_row_layout)
-            .child_size(full_row(ROW_HEIGHT))
-            .build(&self.event_page_layout)
-            .expect("Failed to build the Event page layout");
-    }
-
     /// The Collection page: details, then View/Edit/Export/Delete — the tree's right-click
     /// menu actions, as buttons.
     fn build_collection_page_layout(&self) {
@@ -1592,21 +1338,9 @@ impl App {
             .expect("Failed to build the Collection page layout");
     }
 
-    /// The Events and Collections summary pages: a short summary plus the one command that
-    /// creates more of them.
+    /// The Collections summary page (a short summary plus Add Collection), the Album page and
+    /// the Albums summary page.
     fn build_summary_page_layouts(&self) {
-        nwg::FlexboxLayout::builder()
-            .parent(&self.events_page)
-            .flex_direction(FlexDirection::Column)
-            .padding(uniform(0.0))
-            .child(&self.events_summary)
-            .child_size(full_row(DETAILS_HEIGHT))
-            .child_margin(below(ROW_GAP))
-            .child(&self.events_page_generate_button)
-            .child_size(full_row(ROW_HEIGHT))
-            .build(&self.events_page_layout)
-            .expect("Failed to build the Events page layout");
-
         nwg::FlexboxLayout::builder()
             .parent(&self.collections_page)
             .flex_direction(FlexDirection::Column)
@@ -1649,9 +1383,7 @@ impl App {
         match page {
             PropertiesPage::Project => &self.project_page,
             PropertiesPage::Directory => &self.directory_page,
-            PropertiesPage::Event => &self.event_page,
             PropertiesPage::Collection => &self.collection_page,
-            PropertiesPage::EventsSummary => &self.events_page,
             PropertiesPage::CollectionsSummary => &self.collections_page,
             PropertiesPage::Album => &self.album_page,
             PropertiesPage::AlbumsSummary => &self.albums_page,
@@ -1738,12 +1470,10 @@ impl App {
         self.source_dir_input.set_text("");
         self.set_file_type_checkboxes(&FileExtensions::default());
         self.set_link_raw_images_checkbox(false);
-        self.set_event_threshold_inputs(&EventThresholds::default());
         *self.selected_node.borrow_mut() = SelectedNode::Project;
         self.refresh_nav_tree();
         self.refresh_metadata_button_enabled();
         self.refresh_metadata_button_label();
-        self.refresh_events_button_enabled();
     }
 
     fn file_load(&self) {
@@ -1774,7 +1504,6 @@ impl App {
                 let database_path = loaded.database_path.clone();
                 self.set_file_type_checkboxes(&loaded.file_extensions);
                 self.set_link_raw_images_checkbox(loaded.link_raw_images);
-                self.set_event_threshold_inputs(&loaded.event_thresholds);
                 *self.project.borrow_mut() = loaded;
                 *self.current_project_path.borrow_mut() = Some(path.clone());
                 self.source_dir_input.set_text(
@@ -1837,7 +1566,6 @@ impl App {
                 self.refresh_nav_tree();
                 self.refresh_metadata_button_enabled();
                 self.refresh_metadata_button_label();
-                self.refresh_events_button_enabled();
             }
             Err(err) => {
                 nwg::simple_message("PhotoMatic", &format!("Failed to open project database: {err}"));
@@ -1848,8 +1576,8 @@ impl App {
     /// Rebuilds `nav_tree`: a single Project root (named after the project file, present even
     /// before the first save so the Project settings page is always reachable), holding one node
     /// per top-level directory (sorted, labeled with its photo count, each with a count child per
-    /// currently-enabled File Type — a disabled type gets no node at all), then the Events and
-    /// Collections roots. Every node gets its stock icon (`nav_tree::node_icon`). Called whenever
+    /// currently-enabled File Type — a disabled type gets no node at all), then the Collections
+    /// and Albums roots. Every node gets its stock icon (`nav_tree::node_icon`). Called whenever
     /// the database or the File Types selection changes under the tree — after a project load,
     /// after a scan, and after a File Types checkbox toggle — so the tree never drifts from
     /// what's stored or selected. The previous selection is restored afterwards
@@ -1857,12 +1585,9 @@ impl App {
     fn refresh_nav_tree(&self) {
         self.rebuilding_tree.set(true);
         self.nav_tree.clear();
-        self.event_tree_items.borrow_mut().clear();
-        self.event_order.borrow_mut().clear();
         self.collection_tree_items.borrow_mut().clear();
         self.album_tree_items.borrow_mut().clear();
         self.directory_tree_items.borrow_mut().clear();
-        *self.events_root_item.borrow_mut() = None;
         *self.collections_root_item.borrow_mut() = None;
         *self.albums_root_item.borrow_mut() = None;
 
@@ -1888,7 +1613,7 @@ impl App {
         item
     }
 
-    /// Fills the Project root with the database's directories, events and collections. Does
+    /// Fills the Project root with the database's directories, collections and albums. Does
     /// nothing before a database exists (a new, never-saved project), leaving just the root.
     fn populate_nav_tree(&self, root: &nwg::TreeItem) {
         let db = self.db.borrow();
@@ -1904,34 +1629,12 @@ impl App {
             self.directory_tree_items.borrow_mut().insert(node.dir_name.clone(), nwg::TreeItem { handle: dir_item.handle });
         }
 
-        // `TreeInsert::Last` (not `Sort`, unlike the directories above) so this always ends
-        // up after every directory node regardless of directory names — always present, even
-        // before Generate Events has ever run, in which case it simply gets no children.
-        let events_root = self.insert_tree_node("Events", Some(root), nwg::TreeInsert::Last, collection_tree::EVENTS_ROOT_PARAM);
-        for type_node in event_tree::build(&db.list_events().unwrap_or_default()) {
-            let type_item =
-                self.insert_tree_node(&type_node.label, Some(&events_root), nwg::TreeInsert::Last, collection_tree::EVENT_TYPE_PARAM);
-            let mut ids = Vec::with_capacity(type_node.events.len());
-            for leaf in &type_node.events {
-                // The event id rides on the node as its `lParam` (see `collection_tree::classify`)
-                // instead of being parsed out of the label — the label here is the event's own
-                // editable title, not a fixed, parseable format.
-                let item = self.insert_tree_node(&leaf.title, Some(&type_item), nwg::TreeInsert::Last, leaf.id as isize);
-                self.event_tree_items.borrow_mut().insert(leaf.id, item);
-                ids.push(leaf.id);
-            }
-            self.event_order.borrow_mut().insert(type_node.event_type, ids);
-        }
-        // The root is expanded so its type nodes are visible without an extra click; a type
-        // node itself starts collapsed since it can hold many events.
-        self.nav_tree.set_expand_state(&events_root, nwg::ExpandState::Expand);
-        *self.events_root_item.borrow_mut() = Some(events_root);
-
-        // A fixed "Collections" root (the project's albums), always present — flat and already
-        // id-ascending from `list_collections`, each leaf labeled with its photo count and
-        // shortcut key. Each leaf's id rides as the *negative* of its `lParam`
+        // A fixed "Collections" root, always present — flat and already id-ascending from
+        // `list_collections`, each leaf labeled with its photo count and shortcut key. Each
+        // leaf's id rides as the *negative* of its `lParam`
         // (`collection_tree::encode_collection_param`), so it can never be confused with an
-        // event leaf's positive id.
+        // album leaf's positive id. `TreeInsert::Last` (not `Sort`, unlike the directories
+        // above) so it always ends up after every directory node.
         let collections_root =
             self.insert_tree_node("Collections", Some(root), nwg::TreeInsert::Last, collection_tree::COLLECTIONS_ROOT_PARAM);
         for collection in db.list_collections().unwrap_or_default() {
@@ -1945,8 +1648,7 @@ impl App {
         *self.collections_root_item.borrow_mut() = Some(collections_root);
 
         // A fixed "Albums" root, always present, with one leaf per album (id ascending), each
-        // carrying its album id as `lParam` — `collection_tree::classify` tells it from an event
-        // leaf by this parent.
+        // carrying its album id as `lParam` (see `collection_tree::classify`).
         let albums_root = self.insert_tree_node("Albums", Some(root), nwg::TreeInsert::Last, collection_tree::ALBUMS_ROOT_PARAM);
         for album in db.list_albums().unwrap_or_default() {
             let item = self.insert_tree_node(&album.name, Some(&albums_root), nwg::TreeInsert::Last, album.id as isize);
@@ -1958,14 +1660,12 @@ impl App {
 
     /// Selects the tree node matching `node` (which fires `nav_tree_selection_changed`, filling
     /// the Properties pane), or the Project root when that node no longer exists — e.g. a
-    /// deleted collection, or an event merged away by Generate Events.
+    /// deleted collection or album.
     fn reselect_tree_node(&self, node: &SelectedNode) {
         let handle = match node {
             SelectedNode::Project => None,
             SelectedNode::Directory { dir_name, .. } => self.directory_tree_items.borrow().get(dir_name).map(|i| i.handle),
-            SelectedNode::Event(id) => self.event_tree_items.borrow().get(id).map(|i| i.handle),
             SelectedNode::Collection(id) => self.collection_tree_items.borrow().get(id).map(|i| i.handle),
-            SelectedNode::EventsRoot => self.events_root_item.borrow().as_ref().map(|i| i.handle),
             SelectedNode::CollectionsRoot => self.collections_root_item.borrow().as_ref().map(|i| i.handle),
             SelectedNode::Album(id) => self.album_tree_items.borrow().get(id).map(|i| i.handle),
             SelectedNode::AlbumsRoot => self.albums_root_item.borrow().as_ref().map(|i| i.handle),
@@ -2016,8 +1716,6 @@ impl App {
                 Some((dir_name, image_type)) => SelectedNode::Directory { dir_name, image_type },
                 None => SelectedNode::Project,
             },
-            TreeNodeKind::EventsRoot | TreeNodeKind::EventType => SelectedNode::EventsRoot,
-            TreeNodeKind::Event(id) => SelectedNode::Event(id),
             TreeNodeKind::CollectionsRoot => SelectedNode::CollectionsRoot,
             TreeNodeKind::Collection(id) => SelectedNode::Collection(id),
             TreeNodeKind::AlbumsRoot => SelectedNode::AlbumsRoot,
@@ -2026,7 +1724,7 @@ impl App {
     }
 
     /// Fired via `OnTreeItemSelectionChanged` — by a click, by keyboard navigation in the tree,
-    /// and by `select_item` (e.g. an event tab or Previous/Next re-selecting its event). Shows
+    /// and by `select_item` (e.g. `reselect_tree_node` after a rebuild). Shows
     /// the Properties page for the newly selected node. Ignored mid-rebuild; `refresh_nav_tree`
     /// applies the final selection itself once the tree is complete.
     fn nav_tree_selection_changed(&self) {
@@ -2051,9 +1749,7 @@ impl App {
         match &node {
             SelectedNode::Project => self.fill_project_page(),
             SelectedNode::Directory { dir_name, image_type } => self.fill_directory_page(dir_name, image_type.as_deref()),
-            SelectedNode::Event(id) => self.fill_event_page(*id),
             SelectedNode::Collection(id) => self.fill_collection_page(*id),
-            SelectedNode::EventsRoot => self.fill_events_page(),
             SelectedNode::CollectionsRoot => self.fill_collections_page(),
             SelectedNode::Album(id) => self.fill_album_page(*id),
             SelectedNode::AlbumsRoot => self.fill_albums_page(),
@@ -2092,27 +1788,6 @@ impl App {
         set_multiline_text(&self.directory_details, &details);
     }
 
-    /// Fills the Event page for `event_id`. Title/Notes are set with `filling_event_page` raised
-    /// so the `OnTextInput` that `set_text` fires isn't written back as a user edit.
-    fn fill_event_page(&self, event_id: i64) {
-        let loaded = {
-            let db = self.db.borrow();
-            db.as_ref().and_then(|db| {
-                let event = db.get_event(event_id).ok().flatten()?;
-                Some((event, db.event_images(event_id).unwrap_or_default()))
-            })
-        };
-        let Some((event, images)) = loaded else { return };
-
-        self.properties_title.set_text(&event.title);
-        self.filling_event_page.set(true);
-        self.event_title_input.set_text(&event.title);
-        self.event_notes_input.set_text(&event.notes);
-        self.filling_event_page.set(false);
-        set_multiline_text(&self.event_details, &properties_pane::event_details(event.event_type, &images));
-        self.event_view_images_button.set_enabled(!images.is_empty());
-    }
-
     fn fill_collection_page(&self, collection_id: i64) {
         let loaded = {
             let db = self.db.borrow();
@@ -2131,12 +1806,6 @@ impl App {
         self.collection_view_button.set_enabled(count > 0);
         self.collection_export_button.set_enabled(count > 0);
         self.collection_delete_button.set_enabled(!is_default);
-    }
-
-    fn fill_events_page(&self) {
-        self.properties_title.set_text("Events");
-        let events = self.db.borrow().as_ref().and_then(|db| db.list_events().ok()).unwrap_or_default();
-        set_multiline_text(&self.events_summary, &properties_pane::events_summary(&events));
     }
 
     fn fill_album_page(&self, album_id: i64) {
@@ -2165,7 +1834,7 @@ impl App {
         set_multiline_text(&self.collections_summary, &properties_pane::collections_summary(count));
     }
 
-    /// Updates the status bar: the project's photo/event/collection counts, or what's running
+    /// Updates the status bar: the project's photo/collection counts, or what's running
     /// in the background while a scan or metadata read has the database checked out.
     fn refresh_status_bar(&self) {
         // A docked Image Viewer or Album has no status bar of its own; its line shows here.
@@ -2199,9 +1868,8 @@ impl App {
         let activity = activity.as_deref();
         let counts = self.db.borrow().as_ref().map(|db| {
             let photos: i64 = db.directory_type_counts().unwrap_or_default().iter().map(|(_, _, n)| n).sum();
-            let events = db.list_events().map(|e| e.len()).unwrap_or(0);
             let collections = db.list_collections().map(|c| c.len()).unwrap_or(0);
-            (photos, events, collections)
+            (photos, collections)
         });
         self.status_bar.set_text(0, &properties_pane::status_text(counts, activity));
     }
@@ -2210,19 +1878,14 @@ impl App {
     /// right click and has no "item under cursor" query, so the item is found with a
     /// manual `TVM_HITTEST` at the current cursor position. Directory nodes and their
     /// `jpg (n)`/`cr2 (n)`/`gif (n)` File Type children get the directory menu — the directory
-    /// name and (for a leaf) its extension are stashed for the menu items; an event gets its
-    /// one-item View Images menu and a collection its Edit/View/Delete/Export menu. The Project
-    /// and the fixed Events/Collections/event-type nodes have no context menu.
+    /// name and (for a leaf) its extension are stashed for the menu items; a collection gets its
+    /// Edit/View/Delete/Export menu and an album its own menu. The Project and the fixed
+    /// Collections/Albums roots have no context menu.
     fn nav_tree_right_click(&self) {
         let Some(item) = tree_hit_test_at_cursor(&self.nav_tree) else { return };
 
         let kind = self.tree_node_kind(&item);
         match kind {
-            TreeNodeKind::Event(event_id) => {
-                *self.event_context_id.borrow_mut() = Some(event_id);
-                let (x, y) = nwg::GlobalCursor::position();
-                self.event_context_menu.popup(x, y);
-            }
             TreeNodeKind::Collection(collection_id) => self.show_collection_context_menu(collection_id),
             TreeNodeKind::Album(album_id) => {
                 *self.album_context_id.borrow_mut() = Some(album_id);
@@ -2399,9 +2062,9 @@ impl App {
     /// its original `date_taken`, undoing every Set Time Correction alignment made anywhere in
     /// the project — effectively forcing a fresh start. Confirms first (`nwg::modal_message`,
     /// mirroring `delete_selected_collection`), since this touches every row at once and can't
-    /// be undone short of re-running Set Time Correction for every directory again. Re-runs
-    /// Generate Events afterward (`regenerate_events_now`), same as
-    /// `time_correction_dialog_closed`, since `corrected_date_taken` just changed for every photo.
+    /// be undone short of re-running Set Time Correction for every directory again. Refreshes
+    /// the tree afterward, same as `time_correction_dialog_closed`, since
+    /// `corrected_date_taken` just changed for every photo.
     fn clear_all_time_correction(&self) {
         let has_db = self.db.borrow().is_some();
         if !has_db {
@@ -2433,7 +2096,7 @@ impl App {
             }
         }
 
-        self.regenerate_events_now();
+        self.refresh_nav_tree();
     }
 
     /// The collection context menu's Edit item's dialog opener: prefills the dialog with
@@ -2478,28 +2141,6 @@ impl App {
             return;
         }
         self.refresh_nav_tree();
-    }
-
-    /// The `event_context_menu`'s only item: opens the Image Viewer for the event last
-    /// right-clicked in `nav_tree` (recorded by `nav_tree_right_click`), starting at its
-    /// first photo.
-    fn open_event_viewer_from_context_menu(&self) {
-        let Some(event_id) = self.event_context_id.borrow_mut().take() else { return };
-        self.open_image_viewer(event_id, 0);
-    }
-
-    /// Fired via `OnTreeViewClick`. A Win32 tree view sends this `NM_CLICK` *before* it moves
-    /// its selection to the clicked item, so the item is found by hit-testing the cursor (the
-    /// same way `nav_tree_right_click` does) rather than read from `selected_item`, which would
-    /// still be the previous node. Clicking an event additionally opens (or switches to) its
-    /// photo tab; every other node only updates the Properties pane, which
-    /// `nav_tree_selection_changed` does once the selection actually moves. Takes `&Rc<App>`
-    /// (via `RC_SELF`) because opening a tab needs one.
-    fn nav_tree_click(app: &Rc<App>) {
-        let Some(item) = tree_hit_test_at_cursor(&app.nav_tree) else { return };
-        if let TreeNodeKind::Event(event_id) = app.tree_node_kind(&item) {
-            Self::open_event_tab(app, event_id);
-        }
     }
 
     /// Fired via `OnTreeViewDoubleClick`: double-clicking an album leaf opens the album.
@@ -2873,39 +2514,6 @@ impl App {
         }
     }
 
-    /// The selected event's id, if the Library tree's selection is an event.
-    fn selected_event(&self) -> Option<i64> {
-        match *self.selected_node.borrow() {
-            SelectedNode::Event(id) => Some(id),
-            _ => None,
-        }
-    }
-
-    /// Event page: View Images.
-    fn event_page_view_images(&self) {
-        if let Some(event_id) = self.selected_event() {
-            self.open_image_viewer(event_id, 0);
-        }
-    }
-
-    /// Event page: Previous — the previous event of the same type, looping past the start.
-    fn event_page_previous(app: &Rc<App>) {
-        Self::step_selected_event(app, -1);
-    }
-
-    /// Event page: Next — the next event of the same type, looping past the end.
-    fn event_page_next(app: &Rc<App>) {
-        Self::step_selected_event(app, 1);
-    }
-
-    fn step_selected_event(app: &Rc<App>, direction: i32) {
-        let Some(event_id) = app.selected_event() else { return };
-        let event_type = app.event_order.borrow().iter().find(|(_, ids)| ids.contains(&event_id)).map(|(t, _)| *t);
-        if let Some(event_type) = event_type {
-            Self::navigate_event(app, event_id, event_type, direction);
-        }
-    }
-
     /// The selected collection's id, if the Library tree's selection is a collection.
     fn selected_collection(&self) -> Option<i64> {
         match *self.selected_node.borrow() {
@@ -2992,7 +2600,7 @@ impl App {
     /// directory/type last right-clicked in `nav_tree`, starting at its first photo — the same
     /// query `open_image_list_tab` uses to populate its table (`list_images_by_directory`), and
     /// the same title (`context_tabs::tab_title`), so the two entry points agree on which photos
-    /// and in what order. A plain `&self` method like `open_image_viewer`/`open_collection_viewer`:
+    /// and in what order. A plain `&self` method like `open_collection_viewer`:
     /// it only reads the database and hands the session to the (single, reused) Image Viewer.
     fn open_directory_image_viewer(&self) {
         let Some(dir_name) = self.nav_tree_context_dir.borrow_mut().take() else { return };
@@ -3086,106 +2694,7 @@ impl App {
         });
         app.context_tab_event_handlers.borrow_mut().push(handler);
 
-        ContextTabEntry { key: title.to_string(), tab, kind: ContextTabKind::ImageList { list_view }, layout }
-    }
-
-    /// The Events tree node's leaf click (`nav_tree_click`) and the Event page's Previous/Next
-    /// buttons both funnel through here: opens (or switches to) the Context Window tab for
-    /// `event_id`, and — either way — re-selects that event's `nav_tree` node, which is
-    /// what keeps the tree (and so the Properties pane) showing the currently displayed event
-    /// for Previous/Next and tab-strip clicks (a direct tree click already moves the selection
-    /// itself). Silently does nothing if `event_id` no longer exists (e.g. a stale
-    /// Previous/Next target after a "Generate Events" rebuild changed the id space).
-    fn open_event_tab(app: &Rc<App>, event_id: i64) {
-        let key = context_tabs::event_tab_title(event_id);
-
-        if let Some(index) = app.context_tabs.borrow().iter().position(|t| t.key == key) {
-            app.context_tabs_container.set_selected_tab(index);
-            app.sync_context_tab_visibility(&app.context_tabs.borrow());
-            app.select_event_tree_node(event_id);
-            return;
-        }
-
-        let images = {
-            let db = app.db.borrow();
-            let Some(db) = db.as_ref() else { return };
-            if db.get_event(event_id).ok().flatten().is_none() {
-                return;
-            }
-            db.event_images(event_id).unwrap_or_default()
-        };
-
-        let mut tabs = app.context_tabs.borrow_mut();
-        tabs.push(Self::build_event_tab_entry(app, event_id, &images));
-        let new_index = tabs.len() - 1;
-        app.context_tabs_container.set_selected_tab(new_index);
-        app.sync_context_tab_visibility(&tabs);
-        drop(tabs);
-        app.select_event_tree_node(event_id);
-    }
-
-    /// Selects `event_id`'s leaf node in `nav_tree`, if it's currently in the tree
-    /// (`refresh_nav_tree` populates `event_tree_items`; a stale id after a rebuild is a
-    /// harmless no-op).
-    fn select_event_tree_node(&self, event_id: i64) {
-        let handle = self.event_tree_items.borrow().get(&event_id).map(|item| item.handle);
-        if let Some(handle) = handle {
-            select_tree_item(&self.nav_tree, handle);
-        }
-    }
-
-    /// Builds one event tab: the event's photo table, in the same Path/Date taken/.../Altitude
-    /// shape as an Image List tab's — `build_context_tab_entry` builds it, then the entry is
-    /// re-tagged as an event tab so tab-strip clicks re-select the event in the tree. The
-    /// event's editable title and notes live in the Properties pane's Event page instead.
-    /// The tab header text is fixed at `context_tabs::event_tab_title` for the reason that
-    /// function's doc comment gives (never renamed to the live title).
-    fn build_event_tab_entry(app: &Rc<App>, event_id: i64, images: &[db::models::ImageRecord]) -> ContextTabEntry {
-        let entry = Self::build_context_tab_entry(app, &context_tabs::event_tab_title(event_id), images);
-        let ContextTabEntry { key, tab, kind, layout } = entry;
-        let list_view = match kind {
-            ContextTabKind::ImageList { list_view } | ContextTabKind::Event { list_view, .. } => list_view,
-        };
-        ContextTabEntry { key, tab, kind: ContextTabKind::Event { event_id, list_view }, layout }
-    }
-
-
-    /// A Prev/Next button's click: steps to the sibling event of `event_id` within its own
-    /// `event_type` in `event_order` (looping past either end), and opens (or switches to)
-    /// its tab. A type with only one event loops back to itself.
-    fn navigate_event(app: &Rc<App>, event_id: i64, event_type: db::models::EventType, direction: i32) {
-        let order = app.event_order.borrow();
-        let Some(siblings) = order.get(&event_type) else { return };
-        let Some(position) = siblings.iter().position(|&id| id == event_id) else { return };
-        let next_position = (position as i32 + direction).rem_euclid(siblings.len() as i32) as usize;
-        let target = siblings[next_position];
-        drop(order);
-        Self::open_event_tab(app, target);
-    }
-
-    /// Opens the Image Viewer (docked by default, see `open_viewer_with_images`) for
-    /// `event_id`'s photos, starting at `start_index`. The event tab's View Images
-    /// button and the Left Navigation tree's event context menu both funnel through here. Reuses
-    /// the same `get_event`/`event_images` queries `open_event_tab` uses, so no new database
-    /// query is introduced — `event_images` already orders photos the same way the event tab's
-    /// photo table does, keeping `start_index` meaningful between the two.
-    ///
-    /// Also batch-fetches every displayed photo's linked RAW/compressed counterpart in one
-    /// extra query (`list_images_by_keys`), keyed by the *displayed* photo's own key so the
-    /// viewer's Toggle RAW button can look one up in O(1) regardless of which side (RAW or
-    /// compressed) happens to be in `images`.
-    ///
-    /// A plain `&self` method, unlike `open_event_tab`/`build_event_tab_entry` — it only reads
-    /// the database/project and spawns a thread, it never touches `App`'s own controls, so it
-    /// doesn't need `Rc<App>`.
-    fn open_image_viewer(&self, event_id: i64, start_index: usize) {
-        let (title, images) = {
-            let db = self.db.borrow();
-            let Some(db) = db.as_ref() else { return };
-            let Some(event) = db.get_event(event_id).ok().flatten() else { return };
-            (event.title, db.event_images(event_id).unwrap_or_default())
-        };
-        self.open_viewer_with_images(title, images, start_index, None);
+        ContextTabEntry { key: title.to_string(), tab, list_view, layout }
     }
 
     /// The `collection_context_menu`'s View item's opener: the Image Viewer for
@@ -3207,14 +2716,14 @@ impl App {
         self.open_viewer_with_images(title, images, start_index, Some(collection_id));
     }
 
-    /// Shared by `open_image_viewer` and `open_collection_viewer`: batch-fetches every
+    /// Shared by `open_directory_image_viewer` and `open_collection_viewer`: batch-fetches every
     /// displayed photo's linked RAW/compressed counterpart (`list_images_by_keys`) and every
     /// collection each currently belongs to (`collections_for_images`), loads the full list of
     /// collections (for the viewer's per-collection toggle buttons), and loads all of it into the
     /// single Image Viewer as one `ViewerSession`. The viewer docks into the main window by
     /// default; if it is currently floating (popped out) and open, it reloads in place instead.
     /// `viewing_collection` is `Some(collection_id)` for `open_collection_viewer`, `None` for
-    /// `open_image_viewer` — see `image_viewer::ViewerSession`.
+    /// `open_directory_image_viewer` — see `image_viewer::ViewerSession`.
     fn open_viewer_with_images(
         &self,
         title: String,
@@ -3747,28 +3256,6 @@ impl App {
         }
     }
 
-    /// The Event page's Title input or Notes box firing `OnTextInput`: writes both controls'
-    /// current text straight to the database (title/notes have no separate Save control — see
-    /// `db::events::update_event`'s doc comment), and keeps the tree node's label and the pane's
-    /// title live so an edited title shows up immediately. Ignored while `fill_event_page` is
-    /// loading the boxes (`filling_event_page`), which fires the same event.
-    fn persist_event_page_text(&self) {
-        if self.filling_event_page.get() {
-            return;
-        }
-        let Some(event_id) = self.selected_event() else { return };
-        let title = self.event_title_input.text();
-        let notes = self.event_notes_input.text();
-
-        if let Some(db) = self.db.borrow().as_ref() {
-            let _ = db.update_event(event_id, &title, &notes);
-        }
-        if let Some(item) = self.event_tree_items.borrow().get(&event_id) {
-            self.nav_tree.set_item_text(item, &title);
-        }
-        self.properties_title.set_text(&title);
-    }
-
     /// Corrects `context_tabs_container`'s per-tab visibility ourselves: the underlying
     /// Win32 tab control's built-in show/hide bookkeeping (native-windows-gui 1.0.13) is
     /// off-by-one, so every call site that selects a tab (including here, in response to
@@ -3784,19 +3271,10 @@ impl App {
     /// Fired via `TabsContainerChanged` — i.e. only for a genuine user click on the tab
     /// strip (programmatic `set_selected_tab` calls do NOT raise this event, which is why
     /// every code path that calls `set_selected_tab` also calls
-    /// `sync_context_tab_visibility` directly). Also re-selects `nav_tree`'s matching node
-    /// when the newly active tab is an event — `open_event_tab` already does this for its
-    /// own tab-selecting code paths, but a tab-strip click bypasses it entirely.
+    /// `sync_context_tab_visibility` directly).
     fn context_tab_selection_changed(&self) {
         let tabs = self.context_tabs.borrow();
         self.sync_context_tab_visibility(&tabs);
-        if let Some(ContextTabEntry { kind: ContextTabKind::Event { event_id, .. }, .. }) =
-            tabs.get(self.context_tabs_container.selected_tab())
-        {
-            let event_id = *event_id;
-            drop(tabs);
-            self.select_event_tree_node(event_id);
-        }
     }
 
     /// Closes the Context Window tab currently active (Ctrl+W's target — there's no
@@ -4065,40 +3543,6 @@ impl App {
         self.link_raw_images_checkbox.set_check_state(state);
     }
 
-    /// Writes the Event Gaps inputs' current values into `self.project`, read at the point
-    /// Generate Events runs (the same pull-based pattern `sync_source_directory_from_input`
-    /// uses at `start_scan`, rather than syncing on every keystroke). A box that doesn't
-    /// parse as a whole number simply leaves the previously-synced value in place.
-    fn sync_event_thresholds_from_inputs(&self) {
-        let mut thresholds = self.project.borrow().event_thresholds.clone();
-        if let Ok(value) = self.burst_gap_input.text().trim().parse() {
-            thresholds.burst_gap_seconds = value;
-        }
-        if let Ok(value) = self.session_gap_input.text().trim().parse() {
-            thresholds.session_gap_minutes = value;
-        }
-        if let Ok(value) = self.multi_hour_gap_input.text().trim().parse() {
-            thresholds.multi_hour_gap_hours = value;
-        }
-        if let Ok(value) = self.session_distance_input.text().trim().parse() {
-            thresholds.session_max_distance_km = value;
-        }
-        if let Ok(value) = self.multi_hour_distance_input.text().trim().parse() {
-            thresholds.multi_hour_max_distance_km = value;
-        }
-        self.project.borrow_mut().event_thresholds = thresholds;
-    }
-
-    /// Sets the Event Gaps/Event Distance inputs to reflect `thresholds` — used when starting a
-    /// new project or loading one, the reverse direction of `sync_event_thresholds_from_inputs`.
-    fn set_event_threshold_inputs(&self, thresholds: &EventThresholds) {
-        self.burst_gap_input.set_text(&thresholds.burst_gap_seconds.to_string());
-        self.session_gap_input.set_text(&thresholds.session_gap_minutes.to_string());
-        self.multi_hour_gap_input.set_text(&thresholds.multi_hour_gap_hours.to_string());
-        self.session_distance_input.set_text(&thresholds.session_max_distance_km.to_string());
-        self.multi_hour_distance_input.set_text(&thresholds.multi_hour_max_distance_km.to_string());
-    }
-
     /// Directory of the most recently loaded/saved project, if that directory
     /// still exists — used to default the Load and Save As dialogs.
     fn recent_dir(&self) -> Option<PathBuf> {
@@ -4316,7 +3760,6 @@ impl App {
             self.refresh_nav_tree();
         }
         self.refresh_metadata_button_enabled();
-        self.refresh_events_button_enabled();
         self.refresh_status_bar();
     }
 
@@ -4438,101 +3881,8 @@ impl App {
         set_menu_item_text(&self.project_metadata, ui_labels::metadata_menu_label(default_collection_exists));
     }
 
-    /// Enables `events_button` under the same "has a scan run" condition as
-    /// `refresh_metadata_button_enabled`, rather than requiring Generate MetaData to have
-    /// completed first — clicking before any `date_taken` values exist just produces zero
-    /// events (see `start_generate_events`), which is harmless.
-    fn refresh_events_button_enabled(&self) {
-        let enabled = self
-            .db
-            .borrow()
-            .as_ref()
-            .and_then(|db| db.project_settings().ok())
-            .map(|settings| settings.last_scan.is_some())
-            .unwrap_or(false);
-        self.events_button.set_enabled(enabled);
-        self.project_events.set_enabled(enabled);
-        self.events_page_generate_button.set_enabled(enabled);
-    }
-
-    /// Clusters every image in the project by `date_taken` at all three tiers (Tight Burst,
-    /// Session, Multi-hour) and writes the result into the `events`/`event_images` tables,
-    /// replacing whatever was there from a previous run. Runs synchronously on the UI thread
-    /// (unlike Generate MetaData): it only reads already-cached `date_taken` values and
-    /// writes locally to SQLite, no per-file disk/EXIF reads, so it doesn't need a
-    /// background thread.
-    fn start_generate_events(&self) {
-        self.sync_event_thresholds_from_inputs();
-        self.regenerate_events_now();
-    }
-
-    /// The actual regenerate-events work `start_generate_events` does, factored out so
-    /// `time_correction_dialog_closed` and `clear_all_time_correction` can also call it — a
-    /// time correction changes `corrected_date_taken`, which is exactly what event clustering
-    /// is keyed on, so applying one needs events re-clustered too. Unlike the old
-    /// wipe-and-rebuild behavior, this only ever touches events whose membership actually
-    /// changed (see `db::events::plan`'s doc comment) — an event nothing here affects keeps
-    /// its id, title, and notes untouched, with no confirmation needed. Asks for confirmation
-    /// first (and returns without changing anything) only when the plan would actually discard
-    /// a title/notes edit on one of the events it's about to merge away or delete. Refreshes
-    /// `nav_tree`'s Events node on completion either way (matching `start_generate_events`'s
-    /// original behavior of refreshing even after a failed regeneration).
-    fn regenerate_events_now(&self) {
-        {
-            let mut db = self.db.borrow_mut();
-            let Some(db) = db.as_mut() else { return };
-
-            let images = db.list_images_for_event_generation().unwrap_or_default();
-            let thresholds = self.project.borrow().event_thresholds.clone();
-            let db_thresholds = db::EventThresholds {
-                burst: chrono::Duration::seconds(thresholds.burst_gap_seconds as i64),
-                session: chrono::Duration::minutes(thresholds.session_gap_minutes as i64),
-                multi_hour: chrono::Duration::hours(thresholds.multi_hour_gap_hours as i64),
-                session_max_distance_km: thresholds.session_max_distance_km,
-                multi_hour_max_distance_km: thresholds.multi_hour_max_distance_km,
-            };
-
-            let plan = match db.plan_event_regeneration(&images, &db_thresholds) {
-                Ok(plan) => plan,
-                Err(err) => {
-                    nwg::simple_message("PhotoMatic", &format!("Failed to generate events: {err}"));
-                    return;
-                }
-            };
-
-            if plan.is_destructive() {
-                let choice = nwg::modal_message(
-                    &self.window,
-                    &nwg::MessageParams {
-                        title: "PhotoMatic",
-                        content: &format!(
-                            "Regenerating events will erase the title/notes on {} event(s) that no longer cluster the \
-                             same way ({}). Continue?",
-                            plan.discarded_edited_titles.len(),
-                            plan.discarded_edited_titles.join(", "),
-                        ),
-                        buttons: nwg::MessageButtons::YesNo,
-                        icons: nwg::MessageIcons::Warning,
-                    },
-                );
-                if choice != nwg::MessageChoice::Yes {
-                    return;
-                }
-            }
-
-            if let Err(err) = db.apply_event_regeneration(plan) {
-                nwg::simple_message("PhotoMatic", &format!("Failed to generate events: {err}"));
-            }
-        }
-
-        // Regenerating wrote new `events`/`event_images` rows directly to the database, so
-        // `nav_tree`'s Events node (and `event_order`/`event_tree_items`) needs rebuilding
-        // to reflect them — nothing else does this automatically after Generate Events.
-        self.refresh_nav_tree();
-    }
-
-    /// Opens Set Time Correction's circle view (`time_links_modal`) with the event-eligible,
-    /// undeleted photos and the project's stored camera links and master. Disallows a second
+    /// Opens Set Time Correction's circle view (`time_links_modal`) with the primary (no linked
+    /// RAW), undeleted photos and the project's stored camera links and master. Disallows a second
     /// concurrent dialog, same guard as `open_add_collection`.
     fn open_time_correction(&self) {
         if self.time_correction_thread.borrow().is_some() {
@@ -4561,8 +3911,7 @@ impl App {
     /// Fired via `OnNotice` once the Set Time Correction dialog thread finishes. `None`
     /// (Cancel, or the dialog's own close button) does nothing. `Some((links, master))` stores the
     /// camera links and master, recalculates every photo's corrected time from them
-    /// (`ProjectDb::apply_camera_links`), then re-runs Generate Events (`regenerate_events_now`)
-    /// — events were clustered on the previous corrected times, which just changed.
+    /// (`ProjectDb::apply_camera_links`), then refreshes the tree and Properties pane.
     fn time_correction_dialog_closed(&self) {
         let Some(handle) = self.time_correction_thread.borrow_mut().take() else { return };
         let Ok(Some((links, master))) = handle.join() else { return };
@@ -4577,7 +3926,7 @@ impl App {
             }
         }
 
-        self.regenerate_events_now();
+        self.refresh_nav_tree();
     }
 
     /// Extracts EXIF metadata for every image that doesn't have it yet, on a small
@@ -4780,7 +4129,6 @@ impl App {
         self.refresh_nav_tree();
         self.refresh_metadata_button_enabled();
         self.refresh_metadata_button_label();
-        self.refresh_events_button_enabled();
     }
 }
 

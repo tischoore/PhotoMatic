@@ -2,7 +2,6 @@ mod albums;
 mod collections;
 mod designs;
 mod directories;
-mod events;
 mod images;
 mod migrations;
 pub mod models;
@@ -12,7 +11,6 @@ mod time_links;
 
 pub use albums::new_guid;
 pub use collections::DEFAULT_COLLECTION_DESCRIPTION;
-pub use events::{EventThresholds, MergePlan};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -167,13 +165,7 @@ impl ProjectDb {
         collections::restore_all_images_to_default_collection(&self.conn)
     }
 
-    /// The event-eligible image list (excludes a RAW image currently linked to a compressed
-    /// sibling) — backs Generate Events instead of `list_images` when RAW linking is in play.
-    pub fn list_images_for_event_generation(&self) -> Result<Vec<models::ImageRecord>, DbError> {
-        images::list_event_eligible_images(&self.conn)
-    }
-
-    /// Set Time Correction's photos: the event-eligible ones that haven't been deleted (see
+    /// Set Time Correction's photos: the primary ones (no linked RAW) that haven't been deleted (see
     /// `images::list_time_correction_images`).
     pub fn list_images_for_time_correction(&self) -> Result<Vec<models::ImageRecord>, DbError> {
         images::list_time_correction_images(&self.conn)
@@ -239,7 +231,7 @@ impl ProjectDb {
     /// Recalculates every photo's corrected time from the stored camera links and master: each
     /// camera's `date_taken` plus its correction along the links from the master
     /// (`time_correction::camera_offsets`), its own clock when no link reaches it. The master is
-    /// the chosen one, else the camera with the most (undeleted, event-eligible) photos.
+    /// the chosen one, else the camera with the most (undeleted, primary) photos.
     pub fn apply_camera_links(&mut self) -> Result<(), DbError> {
         use crate::time_correction::{camera_offsets, effective_master, group_lanes, Camera};
         let links = self.camera_links()?;
@@ -287,44 +279,6 @@ impl ProjectDb {
         image_type: Option<&str>,
     ) -> Result<Vec<models::ImageRecord>, DbError> {
         images::list_images_by_directory(&self.conn, toplevel_dir, image_type)
-    }
-
-    /// Diffs a fresh clustering of `images` at all three tiers (Tight Burst, Session,
-    /// Multi-hour) against the events already in the database, without writing anything yet —
-    /// backs the "Generate Events" button. Pass the result to `apply_event_regeneration` once
-    /// any destructive part of it (`MergePlan.discarded_edited_titles`) has been confirmed.
-    pub fn plan_event_regeneration(
-        &self,
-        images: &[models::ImageRecord],
-        thresholds: &EventThresholds,
-    ) -> Result<MergePlan, DbError> {
-        events::plan_regeneration(&self.conn, images, thresholds)
-    }
-
-    /// Writes a previously computed `MergePlan` to the `events`/`event_images` tables.
-    pub fn apply_event_regeneration(&mut self, plan: MergePlan) -> Result<(), DbError> {
-        events::apply_plan(&mut self.conn, plan)
-    }
-
-    /// Every generated event with its photo count, chronologically ordered — backs the
-    /// Left Navigation tree's Events node.
-    pub fn list_events(&self) -> Result<Vec<models::EventSummary>, DbError> {
-        events::list_events(&self.conn)
-    }
-
-    /// The photos belonging to one event, chronologically ordered — an event tab's photo table.
-    pub fn event_images(&self, event_id: i64) -> Result<Vec<models::ImageRecord>, DbError> {
-        events::event_images(&self.conn, event_id)
-    }
-
-    /// One event's id/type/title/notes, for populating a newly opened event tab.
-    pub fn get_event(&self, event_id: i64) -> Result<Option<models::EventRecord>, DbError> {
-        events::get_event(&self.conn, event_id)
-    }
-
-    /// Writes a user-edited title/notes back to one event.
-    pub fn update_event(&self, event_id: i64, title: &str, notes: &str) -> Result<(), DbError> {
-        events::update_event(&self.conn, event_id, title, notes)
     }
 
     /// Ensures the project's default collection exists (named `name`) and links every
@@ -616,11 +570,6 @@ impl ProjectDb {
     pub fn remove_image_from_all_collections(&self, image_key: &str) -> Result<(), DbError> {
         collections::remove_image_from_all_collections(&self.conn, image_key)
     }
-
-    /// Removes one image from every event it belongs to — backs the Image Viewer's Delete button.
-    pub fn remove_image_from_all_events(&self, image_key: &str) -> Result<(), DbError> {
-        events::remove_image_from_all_events(&self.conn, image_key)
-    }
 }
 
 /// Normalizes a relative path to forward-slash (POSIX) separators, regardless of the
@@ -691,7 +640,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 28);
+        assert_eq!(db.schema_version().unwrap(), 29);
     }
 
     #[test]

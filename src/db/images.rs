@@ -33,9 +33,8 @@ pub fn upsert_images(conn: &mut Connection, images: &[ImageRecord]) -> Result<()
     Ok(())
 }
 
-/// Visible to the rest of `db` (in particular `db::events`'s `event_images` query) so an
-/// event's photo table can be built with the same column set/order as every other
-/// `ImageRecord` query, without duplicating it.
+/// Visible to the rest of `db` so other modules can build `ImageRecord` queries with the
+/// same column set/order, without duplicating it.
 pub(super) const IMAGE_COLUMNS: &str = "key, path, image_type, toplevel_dir, date_taken, corrected_date_taken, \
      width, height, exposure_time, iso, focal_length, gps_latitude, gps_longitude, gps_altitude, metadata_read_at, \
      linked_key, rotation, color_black_r, color_black_g, color_black_b, color_white_r, color_white_g, color_white_b, \
@@ -257,11 +256,10 @@ pub fn clear_all_time_corrections(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Every image except a RAW image that's currently linked to a compressed sibling — the
-/// event-eligible image list Generate Events clusters, so a linked RAW never forms or joins
-/// its own event; only its compressed sibling participates. An unlinked RAW (no counterpart
+/// Every image except a RAW image that's currently linked to a compressed sibling — a linked
+/// RAW is represented by its compressed sibling instead. An unlinked RAW (no counterpart
 /// found, or "Link RAW and compressed images" disabled) is included as normal.
-pub fn list_event_eligible_images(conn: &Connection) -> Result<Vec<ImageRecord>, DbError> {
+pub fn list_primary_images(conn: &Connection) -> Result<Vec<ImageRecord>, DbError> {
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {IMAGE_COLUMNS} FROM images \
@@ -272,13 +270,13 @@ pub fn list_event_eligible_images(conn: &Connection) -> Result<Vec<ImageRecord>,
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::Sqlite)
 }
 
-/// The photos Set Time Correction shows: the event-eligible ones (`list_event_eligible_images`)
+/// The photos Set Time Correction shows: the primary ones (`list_primary_images`)
 /// that haven't been deleted. The Image Viewer's Delete takes a photo out of every collection,
 /// the default one included, so a deleted photo is one the default collection no longer holds.
 /// Before a default collection exists (Generate MetaData never run) nothing has been deleted.
 pub fn list_time_correction_images(conn: &Connection) -> Result<Vec<ImageRecord>, DbError> {
     let Some(default_id) = super::collections::default_collection_id(conn)? else {
-        return list_event_eligible_images(conn);
+        return list_primary_images(conn);
     };
     let mut stmt = conn
         .prepare(&format!(
@@ -433,7 +431,7 @@ mod tests {
         .unwrap();
         relink_raw_images(&mut conn).unwrap();
 
-        let eligible = list_event_eligible_images(&conn).unwrap();
+        let eligible = list_primary_images(&conn).unwrap();
         let keys: Vec<&str> = eligible.iter().map(|i| i.key.as_str()).collect();
         assert!(keys.contains(&"jpg"));
         assert!(!keys.contains(&"raw"));

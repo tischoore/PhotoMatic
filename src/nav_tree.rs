@@ -60,7 +60,7 @@ pub fn project_label(project_name: Option<&str>) -> String {
 }
 
 /// A directory node's label: its name followed by its total photo count across every enabled
-/// File Type (e.g. `"50D (412)"`), the same `name (n)` convention File Type and event-type nodes
+/// File Type (e.g. `"50D (412)"`), the same `name (n)` convention File Type nodes
 /// already use.
 pub fn directory_label(node: &NavDirNode) -> String {
     let total: i64 = node.type_counts.iter().map(|(_, count)| count).sum();
@@ -90,8 +90,6 @@ pub enum NodeIcon {
     Camera,
     Folder,
     Document,
-    Stack,
-    Files,
     StuffedFolder,
     Pictures,
 }
@@ -99,12 +97,10 @@ pub enum NodeIcon {
 impl NodeIcon {
     /// Every variant, in image-list order — `tree_icons::install` adds one icon per entry, so a
     /// variant's position here is its image-list index (`index`).
-    pub const ALL: [NodeIcon; 7] = [
+    pub const ALL: [NodeIcon; 5] = [
         NodeIcon::Camera,
         NodeIcon::Folder,
         NodeIcon::Document,
-        NodeIcon::Stack,
-        NodeIcon::Files,
         NodeIcon::StuffedFolder,
         NodeIcon::Pictures,
     ];
@@ -121,8 +117,6 @@ impl NodeIcon {
             NodeIcon::Camera => 100,       // SIID_DEVICECAMERA
             NodeIcon::Folder => 3,         // SIID_FOLDER
             NodeIcon::Document => 1,       // SIID_DOCASSOC
-            NodeIcon::Stack => 55,         // SIID_STACK
-            NodeIcon::Files => 74,         // SIID_MIXEDFILES
             NodeIcon::StuffedFolder => 57, // SIID_STUFFEDFOLDER
             NodeIcon::Pictures => 72,      // SIID_IMAGEFILES
         }
@@ -130,15 +124,13 @@ impl NodeIcon {
 }
 
 /// The icon each kind of tree node shows: a camera for the project, folders for directories, a
-/// document for a File Type leaf, stacks for the event grouping nodes, a mixed-files icon for one
-/// event, and picture icons for collections (albums).
+/// document for a File Type leaf and an album, stuffed folders for the Collections and Albums
+/// roots, and a pictures icon for a collection.
 pub fn node_icon(kind: TreeNodeKind) -> NodeIcon {
     match kind {
         TreeNodeKind::Project => NodeIcon::Camera,
         TreeNodeKind::Directory => NodeIcon::Folder,
         TreeNodeKind::FileType => NodeIcon::Document,
-        TreeNodeKind::EventsRoot | TreeNodeKind::EventType => NodeIcon::Stack,
-        TreeNodeKind::Event(_) => NodeIcon::Files,
         TreeNodeKind::CollectionsRoot => NodeIcon::StuffedFolder,
         TreeNodeKind::Collection(_) => NodeIcon::Pictures,
         TreeNodeKind::AlbumsRoot => NodeIcon::StuffedFolder,
@@ -240,9 +232,6 @@ mod tests {
         assert_eq!(node_icon(TreeNodeKind::Project), NodeIcon::Camera);
         assert_eq!(node_icon(TreeNodeKind::Directory), NodeIcon::Folder);
         assert_eq!(node_icon(TreeNodeKind::FileType), NodeIcon::Document);
-        assert_eq!(node_icon(TreeNodeKind::EventsRoot), NodeIcon::Stack);
-        assert_eq!(node_icon(TreeNodeKind::EventType), NodeIcon::Stack);
-        assert_eq!(node_icon(TreeNodeKind::Event(4)), NodeIcon::Files);
         assert_eq!(node_icon(TreeNodeKind::CollectionsRoot), NodeIcon::StuffedFolder);
         assert_eq!(node_icon(TreeNodeKind::Collection(2)), NodeIcon::Pictures);
         assert_eq!(node_icon(TreeNodeKind::AlbumsRoot), NodeIcon::StuffedFolder);

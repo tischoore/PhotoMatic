@@ -206,7 +206,7 @@ pub struct ImageViewer {
     /// this viewer touches the database.
     db_path: RefCell<PathBuf>,
     /// `Some(collection_id)` when this session was opened on one particular collection
-    /// (`App::open_collection_viewer`), `None` for an event-scoped session. Gates
+    /// (`App::open_collection_viewer`), `None` for a directory-scoped session. Gates
     /// `persist_current_image`, since `collections.current_img` only applies to a
     /// collection-scoped session.
     viewing_collection: RefCell<Option<i64>>,
@@ -397,7 +397,7 @@ pub struct ImageViewer {
     rotate_button: nwg::Button,
 
     /// Removes the current photo (and its linked RAW/compressed counterpart, if any) from
-    /// every collection and event via `delete_current_image` — the underlying `images` row
+    /// every collection via `delete_current_image` — the underlying `images` row
     /// and file on disk are untouched. Mnemonic is `L` (`De&lete`), not `D` — `&Delete` would
     /// collide with the default collection's fixed `"d"` shortcut, which every project's
     /// collection checkbox renders as its own `&d`-style mnemonic. Also reachable via the
@@ -952,7 +952,7 @@ impl ImageViewer {
         }
     }
 
-    /// No wraparound, unlike an event tab's looping Prev/Next — a no-op on the first image.
+    /// No wraparound — a no-op on the first image.
     /// The button being disabled already prevents a click here, but the Left-arrow path needs
     /// the same guard.
     pub fn prev(&self) {
@@ -1063,7 +1063,7 @@ impl ImageViewer {
     }
 
     /// Persists which photo to resume on next time this collection is viewed
-    /// (`collections.current_img`) — a no-op for an event-scoped session (`viewing_collection`
+    /// (`collections.current_img`) — a no-op for a directory-scoped session (`viewing_collection`
     /// is `None`). Called every time `show_current_image` successfully displays a photo, so
     /// this covers initial open, Prev/Next, and the redisplay after a delete alike. Errors are
     /// swallowed rather than shown via `nwg::simple_message`: this is background bookkeeping on
@@ -1553,9 +1553,8 @@ impl ImageViewer {
 
     /// The Delete button / Delete key: removes the current photo — and, if it has a linked
     /// RAW/compressed counterpart (`linked_images`), that counterpart too — from every
-    /// collection (including the default one) and every event. The `images` row and the file
-    /// on disk are left untouched, so a later Generate/Update MetaData + Generate Events run
-    /// naturally re-adds it. Confirms first (`nwg::modal_message`, mirroring
+    /// collection (including the default one). The `images` row and the file on disk are left
+    /// untouched, so a later Generate/Update MetaData run naturally re-adds it. Confirms first (`nwg::modal_message`, mirroring
     /// `App::delete_selected_collection`), since this can't be undone within the session
     /// without closing and reopening the viewer. Acts on the *native* record at
     /// `current_index` regardless of whether Toggle RAW is currently showing the counterpart,
@@ -1573,10 +1572,9 @@ impl ImageViewer {
             &self.window,
             &nwg::MessageParams {
                 title: "PhotoMatic",
-                content: "Remove this photo from every collection and event? The image file \
-                          itself and its database record are not deleted, and it will \
-                          reappear after the next Generate/Update MetaData and Generate \
-                          Events run.",
+                content: "Remove this photo from every collection? The image file itself \
+                          and its database record are not deleted, and it will reappear \
+                          after the next Generate/Update MetaData run.",
                 buttons: nwg::MessageButtons::YesNo,
                 icons: nwg::MessageIcons::Warning,
             },
@@ -1595,10 +1593,8 @@ impl ImageViewer {
         };
         let result = (|| -> Result<(), db::DbError> {
             db.remove_image_from_all_collections(&native_key)?;
-            db.remove_image_from_all_events(&native_key)?;
             if let Some(key) = &counterpart_key {
                 db.remove_image_from_all_collections(key)?;
-                db.remove_image_from_all_events(key)?;
             }
             Ok(())
         })();

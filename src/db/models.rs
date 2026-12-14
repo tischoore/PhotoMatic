@@ -20,7 +20,7 @@ pub struct ImageRecord {
     /// `None` if the image sits directly in the project root.
     pub toplevel_dir: Option<String>,
     pub date_taken: Option<NaiveDateTime>,
-    /// The date/time actually used for ordering, Generate Events clustering, and display —
+    /// The date/time actually used for ordering and display —
     /// seeded from `date_taken` by Generate MetaData (see `db::images::update_metadata`) and,
     /// unlike `date_taken`, independently correctable later without losing the original EXIF
     /// value.
@@ -69,67 +69,6 @@ pub struct DirectoryRecord {
     pub dir_name: String,
     pub author: String,
     pub camera_type: String,
-}
-
-/// The clustering granularity an `events` row was generated at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EventType {
-    TightBurst,
-    Session,
-    MultiHour,
-}
-
-impl std::fmt::Display for EventType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            EventType::TightBurst => "Tight Burst",
-            EventType::Session => "Session",
-            EventType::MultiHour => "Multi-hour",
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseEventTypeError(String);
-
-impl std::fmt::Display for ParseEventTypeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "not a valid EventType: {:?}", self.0)
-    }
-}
-
-impl std::str::FromStr for EventType {
-    type Err = ParseEventTypeError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "Tight Burst" => Ok(EventType::TightBurst),
-            "Session" => Ok(EventType::Session),
-            "Multi-hour" => Ok(EventType::MultiHour),
-            other => Err(ParseEventTypeError(other.to_string())),
-        }
-    }
-}
-
-/// A row in the `events` table, as loaded for the events-browsing UI (an event tab's
-/// title input, notes box, and photo table).
-#[derive(Debug, Clone, PartialEq)]
-pub struct EventRecord {
-    pub id: i64,
-    pub event_type: EventType,
-    pub title: String,
-    pub notes: String,
-}
-
-/// One `events` row plus its photo count, as listed for the Left Navigation tree's
-/// Events node — grouping into per-type tree nodes happens in `crate::event_tree`,
-/// not here.
-#[derive(Debug, Clone, PartialEq)]
-pub struct EventSummary {
-    pub id: i64,
-    pub event_type: EventType,
-    pub title: String,
-    pub image_count: i64,
 }
 
 /// A row in the `collections` table, as listed for the Left Navigation tree's
@@ -275,21 +214,4 @@ pub struct AreaPhotoRecord {
     pub crop_zoom: f64,
     pub crop_x: f64,
     pub crop_y: f64,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn event_type_round_trips_through_its_string_form() {
-        for event_type in [EventType::TightBurst, EventType::Session, EventType::MultiHour] {
-            assert_eq!(event_type.to_string().parse::<EventType>().unwrap(), event_type);
-        }
-    }
-
-    #[test]
-    fn event_type_rejects_an_unknown_string() {
-        assert!("Nonsense".parse::<EventType>().is_err());
-    }
 }

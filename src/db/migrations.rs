@@ -34,7 +34,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0026_add_album_custom_paper.sql")),
             M::up(include_str!("migrations/0027_album_paper_snapshot.sql")),
             M::up(include_str!("migrations/0028_camera_time_links.sql")),
-            // M::up(include_str!("migrations/0029_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0029_drop_events.sql")),
+            // M::up(include_str!("migrations/0030_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -462,5 +463,25 @@ mod tests {
         // Migration 0025: existing albums keep drawing borderless, square-cornered areas.
         let album = crate::db::albums::get_album(&conn, 1).unwrap().unwrap();
         assert_eq!((album.default_border_width_mm, album.default_corner_radius_mm), (0.0, 0.0));
+    }
+
+    /// Migration 0029: a database that still has the (removed) Events tables, with rows in
+    /// them, loses both tables on upgrade.
+    #[test]
+    fn upgrading_drops_the_events_tables() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations_through_0009().to_latest(&mut conn).unwrap();
+        conn.execute("INSERT INTO images (key, path, image_type) VALUES ('a', 'a.jpg', 'jpg')", []).unwrap();
+        conn.execute("INSERT INTO events (id, event_type, notes, title) VALUES (1, 'Session', '', '1')", []).unwrap();
+        conn.execute("INSERT INTO event_images (event_id, image_key) VALUES (1, 'a')", []).unwrap();
+
+        apply(&mut conn).unwrap();
+
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('events', 'event_images')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+        let images: i64 = conn.query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap();
+        assert_eq!(images, 1);
     }
 }

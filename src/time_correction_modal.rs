@@ -307,9 +307,9 @@ struct ThumbnailCell {
 /// selected (`current_index`), and the controls displaying it — a bold/larger directory-name
 /// header, a virtual strip of a few clickable `ThumbnailCell`s showing the
 /// photos `strip_scrollbar` (counting photos) has scrolled to, and a status label. Built at runtime by `build_card` (the number of lanes
-/// — one per top-level directory with at least one event-eligible photo — is only known once the
+/// — one per top-level directory with at least one photo — is only known once the
 /// project's images are grouped), so these can't be static `#[nwg_control]` fields on
-/// `TimeCorrectionDialog`; see `App::build_event_tab_entry` in `app.rs` for the same
+/// `TimeCorrectionDialog`; see `App::build_context_tab_entry` in `app.rs` for the same
 /// runtime-controls-in-a-placeholder-frame technique this mirrors.
 struct Lane {
     toplevel_dir: Option<String>,
