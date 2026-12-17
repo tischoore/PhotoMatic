@@ -35,7 +35,8 @@ fn migrations() -> &'static Migrations<'static> {
             M::up(include_str!("migrations/0027_album_paper_snapshot.sql")),
             M::up(include_str!("migrations/0028_camera_time_links.sql")),
             M::up(include_str!("migrations/0029_drop_events.sql")),
-            // M::up(include_str!("migrations/0030_....sql")),  <- next migration goes here
+            M::up(include_str!("migrations/0030_add_text_area_background.sql")),
+            // M::up(include_str!("migrations/0031_....sql")),  <- next migration goes here
         ])
     })
 }
@@ -483,5 +484,26 @@ mod tests {
         assert_eq!(remaining, 0);
         let images: i64 = conn.query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap();
         assert_eq!(images, 1);
+    }
+
+    #[test]
+    fn upgrading_gives_existing_text_areas_no_background_and_no_margin() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 29).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute(
+            "INSERT INTO album_text_areas (guid, album_id, first_page, center_x_mm, center_y_mm, width_mm, height_mm, \
+             rotation_deg, layer, text, font_face, font_size_pt, created_at) \
+             VALUES ('t', 1, 1, 10, 10, 20, 10, 0, 1, 'Hi', 'Segoe UI', 12, '2026-01-01')",
+            [],
+        )
+        .unwrap();
+
+        apply(&mut conn).unwrap();
+
+        let (color, alpha, margin): (u32, u8, f64) = conn
+            .query_row("SELECT background_color, background_alpha, margin_mm FROM album_text_areas", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!((color, alpha, margin), (0xFFFFFF, 0, 0.0));
     }
 }

@@ -45,6 +45,7 @@ mod scan;
 mod settings;
 mod settings_modal;
 mod shortcuts;
+mod text_background_modal;
 mod thumbnails;
 mod time_correction;
 mod time_correction_modal;

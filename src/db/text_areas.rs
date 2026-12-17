@@ -9,7 +9,7 @@ use super::models::TextAreaRecord;
 use super::DbError;
 
 const TEXT_COLUMNS: &str = "id, guid, album_id, first_page, center_x_mm, center_y_mm, width_mm, height_mm, rotation_deg, \
-     layer, text, font_face, font_size_pt, bold, italic, underline, color, align";
+     layer, text, font_face, font_size_pt, bold, italic, underline, color, align, background_color, background_alpha, margin_mm";
 
 fn map_text_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TextAreaRecord> {
     Ok(TextAreaRecord {
@@ -31,6 +31,9 @@ fn map_text_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TextAreaRecord> {
         underline: row.get(15)?,
         color: row.get(16)?,
         align: row.get(17)?,
+        background_color: row.get(18)?,
+        background_alpha: row.get(19)?,
+        margin_mm: row.get(20)?,
     })
 }
 
@@ -39,8 +42,9 @@ fn map_text_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TextAreaRecord> {
 pub fn create_text_area(conn: &Connection, area: &TextAreaRecord) -> Result<i64, DbError> {
     conn.execute(
         "INSERT INTO album_text_areas (guid, album_id, first_page, center_x_mm, center_y_mm, width_mm, height_mm, \
-         rotation_deg, layer, text, font_face, font_size_pt, bold, italic, underline, color, align, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+         rotation_deg, layer, text, font_face, font_size_pt, bold, italic, underline, color, align, \
+         background_color, background_alpha, margin_mm, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         rusqlite::params![
             new_guid(),
             area.album_id,
@@ -59,6 +63,9 @@ pub fn create_text_area(conn: &Connection, area: &TextAreaRecord) -> Result<i64,
             area.underline,
             area.color,
             area.align,
+            area.background_color,
+            area.background_alpha,
+            area.margin_mm,
             chrono::Utc::now(),
         ],
     )
@@ -79,7 +86,8 @@ fn write_text_area(conn: &Connection, area: &TextAreaRecord) -> Result<(), DbErr
     conn.execute(
         "UPDATE album_text_areas SET first_page = ?2, center_x_mm = ?3, center_y_mm = ?4, width_mm = ?5, height_mm = ?6, \
          rotation_deg = ?7, layer = ?8, text = ?9, font_face = ?10, font_size_pt = ?11, bold = ?12, italic = ?13, \
-         underline = ?14, color = ?15, align = ?16 WHERE id = ?1",
+         underline = ?14, color = ?15, align = ?16, \
+         background_color = ?17, background_alpha = ?18, margin_mm = ?19 WHERE id = ?1",
         rusqlite::params![
             area.id,
             area.first_page,
@@ -97,6 +105,9 @@ fn write_text_area(conn: &Connection, area: &TextAreaRecord) -> Result<(), DbErr
             area.underline,
             area.color,
             area.align,
+            area.background_color,
+            area.background_alpha,
+            area.margin_mm,
         ],
     )
     .map_err(DbError::Sqlite)?;
@@ -155,6 +166,9 @@ mod tests {
             underline: false,
             color: 0,
             align: "left".to_string(),
+            background_color: 0xFFFFFF,
+            background_alpha: 0,
+            margin_mm: 0.0,
         }
     }
 
@@ -191,6 +205,9 @@ mod tests {
             underline: true,
             color: 0xFF8000,
             align: "right".to_string(),
+            background_color: 0x336699,
+            background_alpha: 128,
+            margin_mm: 2.5,
             ..saved
         };
 

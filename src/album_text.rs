@@ -45,6 +45,9 @@ impl TextAlign {
 pub const DEFAULT_FONT_FACE: &str = "Segoe UI";
 pub const DEFAULT_FONT_SIZE_PT: f64 = 12.0;
 
+/// The colour a text area's background starts as (shown once its opacity is raised above 0).
+pub const DEFAULT_BACKGROUND_COLOR: u32 = 0xFF_FF_FF;
+
 /// The Size submenu's sizes in points — the standard list Windows' font dialogs offer.
 pub const FONT_SIZES: [f64; 16] = [8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0];
 
@@ -119,6 +122,9 @@ pub fn new_text_area(album_id: i64, first_page: i64, g: Geom, others: &[TextArea
         underline: false,
         color: 0,
         align: TextAlign::Left.key().to_string(),
+        background_color: DEFAULT_BACKGROUND_COLOR,
+        background_alpha: 0,
+        margin_mm: 0.0,
     };
     with_text_geom(&blank, g)
 }
@@ -139,6 +145,67 @@ pub fn rescale_text(area: &TextAreaRecord, kind: DesignKind, old_page_mm: (f64, 
     with_text_geom(area, album_designs::fit_into(&scaled, album_designs::design_extent(kind, new_page_mm)))
 }
 
+// ---- Background and margin ----
+
+/// `area`'s margin as it is laid out: never below 0, and never more than half the area's
+/// smaller side, so the text box never turns inside out.
+pub fn effective_margin_mm(area: &TextAreaRecord) -> f64 {
+    let limit = (area.width_mm.min(area.height_mm) / 2.0).max(0.0);
+    area.margin_mm.clamp(0.0, limit)
+}
+
+/// The rectangle `area`'s text is laid out in, in the area's own (unrotated) frame: mm from its
+/// top-left as `(left, top, width, height)` — the area inset by its margin on every side.
+pub fn text_box_mm(area: &TextAreaRecord) -> (f64, f64, f64, f64) {
+    let m = effective_margin_mm(area);
+    (m, m, (area.width_mm - 2.0 * m).max(0.0), (area.height_mm - 2.0 * m).max(0.0))
+}
+
+/// Whether `area` has a background to draw (its opacity is above 0).
+pub fn has_background(area: &TextAreaRecord) -> bool {
+    area.background_alpha > 0
+}
+
+/// An opacity in percent (0–100, more is capped) as an alpha byte (0–255).
+pub fn alpha_from_percent(percent: u32) -> u8 {
+    ((percent.min(100) as f64) * 255.0 / 100.0).round() as u8
+}
+
+/// An alpha byte as the opacity in percent the Background dialog shows.
+pub fn percent_from_alpha(alpha: u8) -> u32 {
+    ((alpha as f64) * 100.0 / 255.0).round() as u32
+}
+
+/// `rgb` (0xRRGGBB) at opacity `alpha` laid over `under` — the solid colour a see-through
+/// background shows on it.
+pub fn blend_over(rgb: u32, alpha: u8, under: u32) -> u32 {
+    let a = alpha as u32;
+    let channel = |shift: u32| {
+        let (top, bottom) = ((rgb >> shift) & 0xFF, (under >> shift) & 0xFF);
+        ((top * a + bottom * (255 - a) + 127) / 255) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+/// Checks the Background dialog's Opacity (%) and Margin (mm) for a text area of
+/// `area_size_mm`: the opacity a whole number from 0 to 100, the margin a number from 0 up to
+/// (not including) half the area's smaller side. Returns the alpha byte and the margin.
+pub fn parse_background_inputs(opacity: &str, margin: &str, area_size_mm: (f64, f64)) -> Result<(u8, f64), String> {
+    let percent: u32 = match opacity.trim().parse() {
+        Ok(p) if p <= 100 => p,
+        _ => return Err("Please enter an opacity from 0 to 100 %.".to_string()),
+    };
+    let margin_mm: f64 = match margin.trim().replace(',', ".").parse::<f64>() {
+        Ok(m) if m.is_finite() && m >= 0.0 => m,
+        _ => return Err("Please enter a margin of 0 mm or more.".to_string()),
+    };
+    let limit = area_size_mm.0.min(area_size_mm.1) / 2.0;
+    if margin_mm > 0.0 && margin_mm >= limit {
+        return Err(format!("The margin must be less than {} mm for this text area.", album_designs::format_mm(limit)));
+    }
+    Ok((alpha_from_percent(percent), margin_mm))
+}
+
 /// Where the in-place edit box goes while text area `g` is edited: its unrotated rectangle in
 /// canvas pixels, centred where the area is (a turned area is edited upright).
 pub fn edit_rect_px(g: &Geom, origin: Point, scale: f64) -> PxRect {
@@ -147,6 +214,20 @@ pub fn edit_rect_px(g: &Geom, origin: Point, scale: f64) -> PxRect {
     let left = (cx - w / 2.0).round() as i32;
     let top = (cy - h / 2.0).round() as i32;
     PxRect { left, top, right: left + w.round() as i32, bottom: top + h.round() as i32 }
+}
+
+/// The geometry of the part of `area` its text is laid out in: the area inset by its margin,
+/// with the same centre and turn.
+pub fn text_inner_geom(area: &TextAreaRecord) -> Geom {
+    let g = text_geom(area);
+    let m = effective_margin_mm(area);
+    Geom { size: ((g.size.0 - 2.0 * m).max(0.0), (g.size.1 - 2.0 * m).max(0.0)), ..g }
+}
+
+/// The edit box's rectangle for `area` drawn as `g` (as `edit_rect_px`), inset by its margin
+/// so the text is typed where it is drawn.
+pub fn text_edit_rect_px(area: &TextAreaRecord, g: &Geom, origin: Point, scale: f64) -> PxRect {
+    edit_rect_px(&text_inner_geom(&with_text_geom(area, *g)), origin, scale)
 }
 
 /// The `DrawTextW` flags that lay text out the way the multi-line edit box does: wrapped at
@@ -219,6 +300,8 @@ pub enum TextCommand {
     Underline,
     /// Text Color... — the standard Color dialog.
     Color,
+    /// Background... — the Background dialog (colour, opacity and margin).
+    Background,
     Cut,
     Copy,
     Paste,
@@ -247,6 +330,7 @@ pub fn menu_id(command: TextCommand) -> u32 {
         TextCommand::Paste => FIRST_ID + 10,
         TextCommand::SelectAll => FIRST_ID + 11,
         TextCommand::Delete => FIRST_ID + 12,
+        TextCommand::Background => FIRST_ID + 13,
         TextCommand::Size(i) => SIZE_BASE + i as u32,
     }
 }
@@ -270,6 +354,7 @@ pub fn command_for_id(id: u32) -> Option<TextCommand> {
         TextCommand::Paste,
         TextCommand::SelectAll,
         TextCommand::Delete,
+        TextCommand::Background,
     ]
     .into_iter()
     .find(|c| menu_id(*c) == id)
@@ -371,6 +456,8 @@ mod tests {
         assert_eq!((area.font_face.as_str(), area.font_size_pt), (DEFAULT_FONT_FACE, DEFAULT_FONT_SIZE_PT));
         assert_eq!(TextAlign::from_key(&area.align), TextAlign::Left);
         assert_eq!(area.layer, 5, "in front of the other text on page 2 only");
+        assert!(!has_background(&area), "no background");
+        assert_eq!(area.margin_mm, 0.0);
         assert_eq!(new_text_area(7, 1, g, &others).layer, 1);
     }
 
@@ -442,6 +529,7 @@ mod tests {
             TextCommand::Paste,
             TextCommand::SelectAll,
             TextCommand::Delete,
+            TextCommand::Background,
         ];
         commands.extend(TextAlign::ALL.map(TextCommand::Align));
         commands.extend((0..FONT_SIZES.len()).map(TextCommand::Size));
@@ -485,6 +573,64 @@ mod tests {
             assert!(!swallows_char(kept), "{kept:#x}");
         }
         assert!(!swallows_char('a' as u32));
+    }
+
+    #[test]
+    fn the_margin_insets_the_text_box_but_never_past_the_middle() {
+        let area = TextAreaRecord { margin_mm: 2.0, ..text(1, 1, 1) }; // 40 x 10 mm
+        assert_eq!(text_box_mm(&area), (2.0, 2.0, 36.0, 6.0));
+        let wide = TextAreaRecord { margin_mm: 8.0, ..area.clone() };
+        assert_eq!(effective_margin_mm(&wide), 5.0, "half the 10 mm height");
+        assert_eq!(text_box_mm(&wide), (5.0, 5.0, 30.0, 0.0));
+        assert_eq!(effective_margin_mm(&TextAreaRecord { margin_mm: -1.0, ..area }), 0.0);
+    }
+
+    #[test]
+    fn the_edit_box_sits_inside_the_margin() {
+        let g = Geom { center: (20.0, 10.0), size: (30.0, 8.0), rotation_deg: 0.0 };
+        let area = TextAreaRecord { margin_mm: 1.0, ..with_text_geom(&text(1, 1, 1), g) };
+        assert_eq!(text_edit_rect_px(&area, &g, (100.0, 50.0), 2.0), PxRect { left: 112, top: 64, right: 168, bottom: 76 });
+    }
+
+    #[test]
+    fn opacity_percent_round_trips_through_alpha() {
+        assert_eq!(alpha_from_percent(0), 0);
+        assert_eq!(alpha_from_percent(100), 255);
+        assert_eq!(alpha_from_percent(150), 255);
+        assert_eq!(alpha_from_percent(50), 128);
+        for p in 0..=100 {
+            assert_eq!(percent_from_alpha(alpha_from_percent(p)), p);
+        }
+    }
+
+    #[test]
+    fn only_a_background_above_zero_opacity_is_drawn() {
+        let area = text(1, 1, 1);
+        assert!(!has_background(&area));
+        assert!(has_background(&TextAreaRecord { background_alpha: 1, ..area }));
+    }
+
+    #[test]
+    fn a_background_blends_over_what_is_under_it() {
+        assert_eq!(blend_over(0x000000, 0, 0xFFFFFF), 0xFFFFFF);
+        assert_eq!(blend_over(0x123456, 255, 0xFFFFFF), 0x123456);
+        assert_eq!(blend_over(0x000000, 128, 0xFFFFFF), 0x7F7F7F);
+        assert_eq!(blend_over(0xFF0000, 128, 0x0000FF), 0x80007F);
+    }
+
+    #[test]
+    fn background_inputs_are_checked() {
+        let size = (40.0, 10.0);
+        assert_eq!(parse_background_inputs("50", "2", size), Ok((128, 2.0)));
+        assert_eq!(parse_background_inputs(" 0 ", "0", size), Ok((0, 0.0)));
+        assert_eq!(parse_background_inputs("100", "1,5", size), Ok((255, 1.5)));
+        assert!(parse_background_inputs("101", "0", size).is_err());
+        assert!(parse_background_inputs("-1", "0", size).is_err());
+        assert!(parse_background_inputs("half", "0", size).is_err());
+        assert!(parse_background_inputs("50", "-1", size).is_err());
+        assert!(parse_background_inputs("50", "wide", size).is_err());
+        assert!(parse_background_inputs("50", "5", size).is_err(), "half the 10 mm height");
+        assert!(parse_background_inputs("50", "4.9", size).is_ok());
     }
 
     #[test]

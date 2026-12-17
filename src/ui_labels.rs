@@ -328,11 +328,23 @@ pub const TEXT_MENU_BOLD: &str = "&Bold	Ctrl+B";
 pub const TEXT_MENU_ITALIC: &str = "&Italic	Ctrl+I";
 pub const TEXT_MENU_UNDERLINE: &str = "&Underline	Ctrl+U";
 pub const TEXT_MENU_COLOR: &str = "Text C&olor...";
+pub const TEXT_MENU_BACKGROUND: &str = "Back&ground...";
 pub const TEXT_MENU_CUT: &str = "Cu&t	Ctrl+X";
 pub const TEXT_MENU_COPY: &str = "Cop&y	Ctrl+C";
 pub const TEXT_MENU_PASTE: &str = "&Paste	Ctrl+V";
 pub const TEXT_MENU_SELECT_ALL: &str = "Select &All	Ctrl+A";
 pub const TEXT_MENU_DELETE: &str = "&Delete Text Area	Del";
+
+// ---- Album window: a text area's Background dialog ----
+// OK and Cancel are the dialog's Enter and Esc keys, as in every Windows dialog.
+pub const TEXT_BACKGROUND_TITLE: &str = "Text Area Background";
+pub const TEXT_BACKGROUND_COLOR_CAPTION: &str = "Background color:";
+pub const TEXT_BACKGROUND_COLOR: &str = "&Color...";
+pub const TEXT_BACKGROUND_OPACITY: &str = "&Opacity (%):";
+pub const TEXT_BACKGROUND_MARGIN: &str = "&Margin (mm):";
+pub const TEXT_BACKGROUND_HINT: &str = "0 % = no background, 100 % = solid.";
+pub const TEXT_BACKGROUND_OK: &str = "OK";
+pub const TEXT_BACKGROUND_CANCEL: &str = "Cancel";
 
 // ---- Image Viewer: toolbar and Properties pane controls ----
 // Not "&Prev": while docked, the viewer's controls share Alt+letters with the main window's
@@ -611,6 +623,7 @@ mod tests {
                 TEXT_MENU_ITALIC,
                 TEXT_MENU_UNDERLINE,
                 TEXT_MENU_COLOR,
+                TEXT_MENU_BACKGROUND,
                 TEXT_MENU_CUT,
                 TEXT_MENU_COPY,
                 TEXT_MENU_PASTE,
@@ -635,6 +648,8 @@ mod tests {
             ][..],
             // The photo-area popup is a window of its own, with its own access keys.
             &[ALBUM_POPUP_DELETE, ALBUM_POPUP_BORDER_COLOR][..],
+            // The text area's Background dialog.
+            &[TEXT_BACKGROUND_COLOR, TEXT_BACKGROUND_OPACITY, TEXT_BACKGROUND_MARGIN][..],
         ] {
             assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");
         }

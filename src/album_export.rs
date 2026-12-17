@@ -456,7 +456,8 @@ const TEXT_UNITS_PER_MM: f64 = 50.0;
 /// `area`'s text as vector outlines in its own frame (mm from its unrotated top-left), laid
 /// out exactly as the canvas lays it out (`DrawTextW` with the same flags, in the same font).
 /// Done with a GDI path, so any installed outline font and any character works, and nothing
-/// needs embedding in the PDF. An underlined font's underline comes with the path.
+/// needs embedding in the PDF. An underlined font's underline comes with the path. The text is
+/// laid out inside the area's margin (`album_text::text_box_mm`).
 pub fn text_outline(area: &TextAreaRecord) -> Vec<PathOp> {
     use winapi::um::wingdi::{BeginPath, CreateCompatibleDC, DeleteDC, DeleteObject, EndPath, GetPath, SelectObject, SetBkMode, TRANSPARENT};
     if area.text.is_empty() {
@@ -473,12 +474,9 @@ pub fn text_outline(area: &TextAreaRecord) -> Vec<PathOp> {
         let font = album_text::create_font(area, TEXT_UNITS_PER_MM);
         let old_font = SelectObject(dc, font as _);
         SetBkMode(dc, TRANSPARENT as i32);
-        let mut rect = winapi::shared::windef::RECT {
-            left: 0,
-            top: 0,
-            right: (g.size.0 * TEXT_UNITS_PER_MM).round() as i32,
-            bottom: (g.size.1 * TEXT_UNITS_PER_MM).round() as i32,
-        };
+        let (left, top, width, height) = album_text::text_box_mm(&album_text::with_text_geom(area, g));
+        let units = |mm: f64| (mm * TEXT_UNITS_PER_MM).round() as i32;
+        let mut rect = winapi::shared::windef::RECT { left: units(left), top: units(top), right: units(left + width), bottom: units(top + height) };
         BeginPath(dc);
         winapi::um::winuser::DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut rect, flags);
         EndPath(dc);
@@ -503,15 +501,31 @@ pub fn text_outline(area: &TextAreaRecord) -> Vec<PathOp> {
 // ---- The export run ----
 
 /// Draws text area `area` (its outline already made by `text_outline`) onto a page whose
-/// content is in design mm: turned with the area, clipped to it (as the canvas clips it), in
-/// its colour.
+/// content is in design mm: turned with the area, its background (if any) filling the whole
+/// area at its opacity, then the text clipped to the area (as the canvas clips it), in its
+/// colour.
 fn draw_text(c: &mut ContentBuilder, area: &TextAreaRecord, outline: &[PathOp]) {
-    if outline.is_empty() {
+    let background = album_text::has_background(area);
+    if outline.is_empty() && !background {
         return;
     }
     let g = album_text::text_geom(area);
     c.save();
     c.transform(text_matrix(&g));
+    if background {
+        c.save();
+        if area.background_alpha < 255 {
+            c.set_fill_alpha(area.background_alpha);
+        }
+        c.fill_rgb(area.background_color);
+        c.rect(0.0, 0.0, g.size.0, g.size.1);
+        c.fill();
+        c.restore();
+    }
+    if outline.is_empty() {
+        c.restore();
+        return;
+    }
     c.rect(0.0, 0.0, g.size.0, g.size.1);
     c.clip();
     c.fill_rgb(area.color);
@@ -1041,6 +1055,43 @@ mod tests {
         let y = lowest_y(&ops);
         assert!(y > 3.0 && y < 12.0, "one line of 24 pt text, lowest point {y} mm");
         assert!(text_outline(&text_area("", false)).is_empty());
+    }
+
+    fn highest_point(ops: &[PathOp]) -> (f64, f64) {
+        ops.iter()
+            .flat_map(|op| match *op {
+                PathOp::Move(p) | PathOp::Line(p) => vec![p],
+                PathOp::Curve(a, b, p) => vec![a, b, p],
+                PathOp::Close => vec![],
+            })
+            .fold((f64::INFINITY, f64::INFINITY), |m, p| (m.0.min(p.0), m.1.min(p.1)))
+    }
+
+    #[test]
+    fn the_margin_moves_the_text_outline_in() {
+        let plain = highest_point(&text_outline(&text_area("ace", false)));
+        let inset = highest_point(&text_outline(&TextAreaRecord { margin_mm: 5.0, ..text_area("ace", false) }));
+        assert!((inset.0 - plain.0 - 5.0).abs() < 0.1, "left {plain:?} -> {inset:?}");
+        assert!((inset.1 - plain.1 - 5.0).abs() < 0.1, "top {plain:?} -> {inset:?}");
+    }
+
+    #[test]
+    fn a_see_through_background_fills_the_area_even_without_text() {
+        let area = TextAreaRecord { background_color: 0xFF0000, background_alpha: 128, ..text_area("", false) };
+        let mut c = ContentBuilder::new();
+        draw_text(&mut c, &area, &[]);
+        let ops = String::from_utf8(c.bytes().to_vec()).unwrap();
+        assert!(ops.contains("/GA128 gs\n1 0 0 rg\n0 0 80 40 re\nf\n"), "{ops}");
+        assert!(c.ext_gstate_resources().contains("/ca 0.502"));
+
+        let opaque = TextAreaRecord { background_alpha: 255, ..area.clone() };
+        let mut c = ContentBuilder::new();
+        draw_text(&mut c, &opaque, &[]);
+        assert!(!String::from_utf8(c.bytes().to_vec()).unwrap().contains("gs"), "a solid background needs no opacity");
+
+        let mut c = ContentBuilder::new();
+        draw_text(&mut c, &TextAreaRecord { background_alpha: 0, ..area }, &[]);
+        assert!(c.bytes().is_empty(), "no background, no text: nothing drawn");
     }
 
     #[test]

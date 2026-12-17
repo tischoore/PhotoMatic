@@ -640,7 +640,7 @@ mod tests {
         let db = ProjectDb::open(&path).unwrap();
 
         assert!(path.exists());
-        assert_eq!(db.schema_version().unwrap(), 29);
+        assert_eq!(db.schema_version().unwrap(), 30);
     }
 
     #[test]

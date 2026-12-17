@@ -26,6 +26,7 @@ use crate::album_pages_modal;
 use crate::album_layout::{self, CanvasLayout, Forward, Orientation, PxRect, Spread, TickKind};
 use crate::album_shortcuts::{self, AlbumAction};
 use crate::album_text::{self, TextAlign, TextCommand};
+use crate::text_background_modal;
 use crate::db;
 use crate::db::models::{AlbumRecord, AreaPhotoRecord, DesignAreaRecord, DesignRecord, ImageRecord, TextAreaRecord};
 use crate::keyboard;
@@ -284,6 +285,11 @@ pub struct AlbumView {
     edit_font: Cell<usize>,
     /// Set while the Font or Color dialog is open over the text, so the edit stays open.
     text_dialog_open: Cell<bool>,
+    /// The brush the open edit box's background is painted with (a text area with a
+    /// background), with the 0xRRGGBB colour it was made for.
+    edit_bk_brush: Cell<Option<(u32, winapi::shared::windef::HBRUSH)>>,
+    /// The Background dialog's thread and the text area it is for, while it's open.
+    background_dialog: RefCell<Option<(std::thread::JoinHandle<text_background_modal::Outcome>, i64)>>,
 
     /// Export: the Export dialog's thread and the album as it was when the dialog opened, then
     /// the export's own thread (with its progress window) — at most one export at a time.
@@ -632,6 +638,11 @@ pub struct AlbumView {
     #[nwg_control]
     #[nwg_events(OnNotice: [AlbumView::pages_dialog_closed])]
     pages_notice: nwg::Notice,
+
+    /// Fired when a text area's Background dialog closes.
+    #[nwg_control]
+    #[nwg_events(OnNotice: [AlbumView::text_background_closed])]
+    background_notice: nwg::Notice,
 
     // ---- The photo-area popup: a small tool window shown beside a clicked area ----
     #[nwg_control(
@@ -2467,18 +2478,30 @@ impl AlbumView {
                     None
                 }
             }
-            // The in-place edit box: the text area's colour on the page's white.
+            // The in-place edit box: the text area's colour on the page's white, or on its
+            // background as it shows over the page.
             winapi::um::winuser::WM_CTLCOLOREDIT => {
                 let album = weak.upgrade()?;
                 if !album.text_edits.get().contains(&(l as usize)) {
                     return None;
                 }
-                let rgb = album.editing_text.get().and_then(|id| album.text_area(id)).map_or(0, |a| a.color);
+                let area = album.editing_text.get().and_then(|id| album.text_area(id));
+                let rgb = area.as_ref().map_or(0, |a| a.color);
                 unsafe {
                     use winapi::um::winuser::{GetSysColor, GetSysColorBrush, COLOR_WINDOW};
                     winapi::um::wingdi::SetTextColor(w as HDC, album_designs::rgb_to_colorref(rgb));
-                    winapi::um::wingdi::SetBkColor(w as HDC, GetSysColor(COLOR_WINDOW));
-                    Some(GetSysColorBrush(COLOR_WINDOW) as isize)
+                    let page = GetSysColor(COLOR_WINDOW);
+                    match area.filter(album_text::has_background) {
+                        Some(area) => {
+                            let shown = album_text::blend_over(area.background_color, area.background_alpha, album_designs::colorref_to_rgb(page));
+                            winapi::um::wingdi::SetBkColor(w as HDC, album_designs::rgb_to_colorref(shown));
+                            Some(album.edit_background_brush(shown) as isize)
+                        }
+                        None => {
+                            winapi::um::wingdi::SetBkColor(w as HDC, page);
+                            Some(GetSysColorBrush(COLOR_WINDOW) as isize)
+                        }
+                    }
                 }
             }
             WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_SETCURSOR | WM_KEYDOWN => {
@@ -3922,7 +3945,7 @@ impl AlbumView {
         use winapi::um::winuser::{SendMessageW, SetWindowPos, ShowWindow, EC_LEFTMARGIN, EC_RIGHTMARGIN, EM_SETMARGINS, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_SETFONT};
         let (layout, _) = self.canvas_geometry()?;
         let edit = self.edit_for(TextAlign::from_key(&area.align))?;
-        let r = album_text::edit_rect_px(&album_text::text_geom(area), album_designs::design_origin_px(&layout), layout.scale);
+        let r = album_text::text_edit_rect_px(area, &album_text::text_geom(area), album_designs::design_origin_px(&layout), layout.scale);
         let font = album_text::create_font(area, layout.scale);
         unsafe {
             SendMessageW(edit, WM_SETFONT, font as usize, 1);
@@ -3947,7 +3970,7 @@ impl AlbumView {
         use winapi::um::winuser::{SendMessageW, EM_CHARFROMPOS};
         let (layout, _) = self.canvas_geometry()?;
         let origin = album_designs::design_origin_px(&layout);
-        let g = album_text::text_geom(area);
+        let g = album_text::text_inner_geom(area);
         let (u, v) = album_designs::area_uv(&g, album_designs::px_to_mm(origin, layout.scale, (x as f64, y as f64)));
         let r = album_text::edit_rect_px(&g, origin, layout.scale);
         let ex = (u.clamp(0.0, 1.0) * (r.right - r.left) as f64).round() as u16;
@@ -4079,6 +4102,7 @@ impl AlbumView {
             item(menu, checked(area.italic), TextCommand::Italic, ui_labels::TEXT_MENU_ITALIC);
             item(menu, checked(area.underline), TextCommand::Underline, ui_labels::TEXT_MENU_UNDERLINE);
             item(menu, 0, TextCommand::Color, ui_labels::TEXT_MENU_COLOR);
+            item(menu, 0, TextCommand::Background, ui_labels::TEXT_MENU_BACKGROUND);
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             item(menu, enabled(has_selection), TextCommand::Cut, ui_labels::TEXT_MENU_CUT);
             item(menu, enabled(has_selection), TextCommand::Copy, ui_labels::TEXT_MENU_COPY);
@@ -4122,6 +4146,7 @@ impl AlbumView {
         match command {
             TextCommand::Font => self.choose_text_font(id),
             TextCommand::Color => self.choose_text_color(id),
+            TextCommand::Background => self.choose_text_background(id),
             TextCommand::Cut => send(WM_CUT, 0, 0),
             TextCommand::Copy => send(WM_COPY, 0, 0),
             TextCommand::Paste => send(WM_PASTE, 0, 0),
@@ -4203,6 +4228,48 @@ impl AlbumView {
         self.refocus_text_edit();
     }
 
+    /// Background...: the Background dialog (colour, opacity and margin) for text area `id`,
+    /// centred on the album window. Typing ends first, as for Export; one dialog at a time.
+    fn choose_text_background(&self, id: i64) {
+        if self.background_dialog.borrow().is_some() {
+            return;
+        }
+        self.end_text_edit();
+        let Some(area) = self.text_area(id) else { return };
+        let initial = text_background_modal::TextBackground { color: area.background_color, alpha: area.background_alpha, margin_mm: area.margin_mm };
+        let (x, y) = self.window.position();
+        let (w, h) = self.window.size();
+        let center = (x + w as i32 / 2, y + h as i32 / 2);
+        let handle = text_background_modal::open(initial, (area.width_mm, area.height_mm), *self.custom_colors.borrow(), center, self.background_notice.sender());
+        *self.background_dialog.borrow_mut() = Some((handle, id));
+    }
+
+    /// The Background dialog closed: OK saves the background and margin on the text area (as
+    /// it is now); either way the Color dialog's custom colours are kept.
+    fn text_background_closed(&self) {
+        let Some((handle, id)) = self.background_dialog.borrow_mut().take() else { return };
+        let Ok((choice, custom)) = handle.join() else { return };
+        *self.custom_colors.borrow_mut() = custom;
+        let Some(choice) = choice else { return };
+        let Some(area) = self.text_area(id) else { return };
+        self.save_text_area(TextAreaRecord { background_color: choice.color, background_alpha: choice.alpha, margin_mm: choice.margin_mm, ..area });
+    }
+
+    /// A brush of `rgb` for the open edit box's background, made once per colour.
+    fn edit_background_brush(&self, rgb: u32) -> winapi::shared::windef::HBRUSH {
+        if let Some((made_for, brush)) = self.edit_bk_brush.get() {
+            if made_for == rgb {
+                return brush;
+            }
+            unsafe {
+                winapi::um::wingdi::DeleteObject(brush as _);
+            }
+        }
+        let brush = unsafe { winapi::um::wingdi::CreateSolidBrush(album_designs::rgb_to_colorref(rgb)) };
+        self.edit_bk_brush.set(Some((rgb, brush)));
+        brush
+    }
+
     /// The shown page/spread's text areas, furthest back first: each one's text in its font,
     /// turned with the area, inside a dotted guide outline (solid while selected); the one being
     /// typed in is left to its edit box. While Add Text Area draws, the rubber band; while
@@ -4221,13 +4288,18 @@ impl AlbumView {
         };
         let areas = self.text_areas.borrow();
         for area in album_text::text_on_page(&areas, first_page) {
-            if self.editing_text.get() == Some(area.id) {
-                continue;
-            }
             let g = match live {
                 Some((id, current)) if id == area.id => current,
                 _ => album_text::text_geom(area),
             };
+            if album_text::has_background(area) {
+                let corners: Vec<(i32, i32)> = g.corners().into_iter().map(to_px).collect();
+                fill_polygon_alpha(dc, &corners, area.background_color, area.background_alpha);
+            }
+            // The one being typed in shows its text in the edit box.
+            if self.editing_text.get() == Some(area.id) {
+                continue;
+            }
             if !area.text.is_empty() {
                 draw_turned_text(dc, area, &g, origin, layout.scale);
             }
@@ -4251,8 +4323,52 @@ impl AlbumView {
     }
 }
 
+/// Fills the polygon `points` (canvas pixels) with `rgb` at opacity `alpha` (0–255). GDI fills
+/// are opaque, so a see-through fill copies the part of `dc` under the polygon to a bitmap,
+/// fills the polygon there, and blends the bitmap back at `alpha`: outside the polygon the
+/// copy is what is already there, so only the polygon changes. Needs a memory DC (the canvas
+/// paints into one).
+fn fill_polygon_alpha(dc: HDC, points: &[(i32, i32)], rgb: u32, alpha: u8) {
+    use winapi::um::wingdi::{AlphaBlend, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePolygonRgn, CreateSolidBrush, DeleteDC, DeleteObject, FillRgn, SelectObject, ALTERNATE, BLENDFUNCTION, SRCCOPY};
+    if alpha == 0 || points.len() < 3 {
+        return;
+    }
+    let left = points.iter().map(|p| p.0).min().unwrap_or(0);
+    let top = points.iter().map(|p| p.1).min().unwrap_or(0);
+    let right = points.iter().map(|p| p.0).max().unwrap_or(0) + 1;
+    let bottom = points.iter().map(|p| p.1).max().unwrap_or(0) + 1;
+    let (w, h) = (right - left, bottom - top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    unsafe {
+        let brush = CreateSolidBrush(album_designs::rgb_to_colorref(rgb));
+        if alpha == 255 {
+            let pts: Vec<winapi::shared::windef::POINT> = points.iter().map(|p| winapi::shared::windef::POINT { x: p.0, y: p.1 }).collect();
+            let region = CreatePolygonRgn(pts.as_ptr(), pts.len() as i32, ALTERNATE as i32);
+            FillRgn(dc, region, brush);
+            DeleteObject(region as _);
+        } else {
+            let mem = CreateCompatibleDC(dc);
+            let bitmap = CreateCompatibleBitmap(dc, w, h);
+            let old = SelectObject(mem, bitmap as _);
+            BitBlt(mem, 0, 0, w, h, dc, left, top, SRCCOPY);
+            let pts: Vec<winapi::shared::windef::POINT> = points.iter().map(|p| winapi::shared::windef::POINT { x: p.0 - left, y: p.1 - top }).collect();
+            let region = CreatePolygonRgn(pts.as_ptr(), pts.len() as i32, ALTERNATE as i32);
+            FillRgn(mem, region, brush);
+            DeleteObject(region as _);
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0 };
+            AlphaBlend(dc, left, top, w, h, mem, 0, 0, w, h, blend);
+            SelectObject(mem, old);
+            DeleteObject(bitmap as _);
+            DeleteDC(mem);
+        }
+        DeleteObject(brush as _);
+    }
+}
+
 /// Draws `area`'s text inside its geometry `g` (turned with it), laid out as the edit box lays
-/// it out, in its font and colour.
+/// it out — inside its margin — in its font and colour.
 fn draw_turned_text(dc: HDC, area: &TextAreaRecord, g: &Geom, origin: album_designs::Point, scale: f64) {
     use winapi::um::wingdi::{DeleteObject, ModifyWorldTransform, SelectObject, SetBkMode, SetGraphicsMode, SetTextColor, SetWorldTransform, GM_ADVANCED, MWT_IDENTITY, TRANSPARENT, XFORM};
     let (cx, cy) = album_designs::mm_to_px(origin, scale, g.center);
@@ -4275,9 +4391,10 @@ fn draw_turned_text(dc: HDC, area: &TextAreaRecord, g: &Geom, origin: album_desi
         let old_font = SelectObject(dc, font as _);
         SetBkMode(dc, TRANSPARENT as i32);
         SetTextColor(dc, album_designs::rgb_to_colorref(area.color));
-        let left = (cx - w / 2.0).round() as i32;
-        let top = (cy - h / 2.0).round() as i32;
-        let mut rect = winapi::shared::windef::RECT { left, top, right: left + w.round() as i32, bottom: top + h.round() as i32 };
+        let (bx, by, bw, bh) = album_text::text_box_mm(&album_text::with_text_geom(area, *g));
+        let left = (cx - w / 2.0 + bx * scale).round() as i32;
+        let top = (cy - h / 2.0 + by * scale).round() as i32;
+        let mut rect = winapi::shared::windef::RECT { left, top, right: left + (bw * scale).round() as i32, bottom: top + (bh * scale).round() as i32 };
         winapi::um::winuser::DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut rect, album_text::draw_text_flags(TextAlign::from_key(&area.align)));
         SelectObject(dc, old_font);
         DeleteObject(font as _);

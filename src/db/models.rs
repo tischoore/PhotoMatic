@@ -200,6 +200,13 @@ pub struct TextAreaRecord {
     pub color: u32,
     /// `"left"`, `"center"` or `"right"` (`crate::album_text::TextAlign`).
     pub align: String,
+    /// The background colour as 0xRRGGBB, drawn with `background_alpha`.
+    pub background_color: u32,
+    /// The background's opacity, 0–255; 0 = no background.
+    pub background_alpha: u8,
+    /// The even inset between the area's edge and its text, in mm (a print size, like the
+    /// font size).
+    pub margin_mm: f64,
 }
 
 /// A photo placed in a photo area on one page/spread (`album_area_photos`): the page/spread's

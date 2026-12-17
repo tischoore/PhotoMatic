@@ -152,6 +152,8 @@ pub type Matrix = [f64; 6];
 pub struct ContentBuilder {
     ops: String,
     images: Vec<ImageRef>,
+    /// The fill opacities (alpha bytes) the page uses, each a graphics state in its resources.
+    fill_alphas: Vec<u8>,
 }
 
 impl ContentBuilder {
@@ -238,6 +240,26 @@ impl ContentBuilder {
         let channel = |shift: u32| num(((rgb >> shift) & 0xFF) as f64 / 255.0);
         let text = format!("{} {} {} rg", channel(16), channel(8), channel(0));
         self.op(&text);
+    }
+
+    /// Sets the fill opacity to `alpha` / 255 (`gs` with a graphics state whose `/ca` is it);
+    /// it lasts until the graphics state is restored.
+    pub fn set_fill_alpha(&mut self, alpha: u8) {
+        if !self.fill_alphas.contains(&alpha) {
+            self.fill_alphas.push(alpha);
+        }
+        let text = format!("/GA{alpha} gs");
+        self.op(&text);
+    }
+
+    /// The page's graphics-state resources (`/ExtGState`), empty when it uses none.
+    pub fn ext_gstate_resources(&self) -> String {
+        if self.fill_alphas.is_empty() {
+            return String::new();
+        }
+        let states: String =
+            self.fill_alphas.iter().map(|a| format!(" /GA{a} << /Type /ExtGState /ca {} >>", num(*a as f64 / 255.0))).collect();
+        format!(" /ExtGState <<{states} >>")
     }
 
     /// Paints `image` into the unit square of the current transform (`Do`).
@@ -350,9 +372,10 @@ impl<W: Write> PdfWriter<W> {
         self.begin_object(page_id)?;
         write!(
             self.out,
-            "<< /Type /Page /Parent {PAGES_ID} 0 R /MediaBox [0 0 {} {}] /Resources << /XObject <<{images} >> >> /Contents {content_id} 0 R >>\nendobj\n",
+            "<< /Type /Page /Parent {PAGES_ID} 0 R /MediaBox [0 0 {} {}] /Resources << /XObject <<{images} >>{} >> /Contents {content_id} 0 R >>\nendobj\n",
             num(size_pt.0),
-            num(size_pt.1)
+            num(size_pt.1),
+            content.ext_gstate_resources()
         )?;
         self.pages.push(page_id);
         Ok(())
@@ -495,6 +518,28 @@ mod tests {
             assert!(entry.ends_with(" n "), "object {} is written", i + 1);
             assert!(bytes[offset..].starts_with(format!("{} 0 obj", i + 1).as_bytes()), "object {} offset", i + 1);
         }
+    }
+
+    #[test]
+    fn fill_opacity_is_a_graphics_state_in_the_page_resources() {
+        let mut c = ContentBuilder::new();
+        c.set_fill_alpha(128);
+        c.set_fill_alpha(128);
+        assert_eq!(String::from_utf8(c.bytes().to_vec()).unwrap(), "/GA128 gs\n/GA128 gs\n");
+        assert_eq!(c.ext_gstate_resources(), " /ExtGState << /GA128 << /Type /ExtGState /ca 0.502 >> >>");
+
+        let mut pdf = PdfWriter::new(Vec::new()).unwrap();
+        pdf.add_page((595.0, 842.0), &c).unwrap();
+        let text = String::from_utf8_lossy(&pdf.finish().unwrap()).to_string();
+        assert!(text.contains("/Resources << /XObject << >> /ExtGState << /GA128 << /Type /ExtGState /ca 0.502 >> >> >>"));
+    }
+
+    #[test]
+    fn a_page_without_opacity_has_no_graphics_states() {
+        assert_eq!(ContentBuilder::new().ext_gstate_resources(), "");
+        let mut pdf = PdfWriter::new(Vec::new()).unwrap();
+        pdf.add_page((595.0, 842.0), &ContentBuilder::new()).unwrap();
+        assert!(!String::from_utf8_lossy(&pdf.finish().unwrap()).contains("ExtGState"));
     }
 
     #[test]
