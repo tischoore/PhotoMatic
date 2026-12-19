@@ -2529,7 +2529,7 @@ impl AlbumView {
                             Some(AlbumAction::Cancel) => album.cancel(),
                             Some(AlbumAction::DeleteArea) => album.delete_popup_area(),
                             Some(AlbumAction::RenameDesign) => album.rename_shown_design(),
-                            None if ctrl => album.emit(AlbumEvent::UnhandledKey(w as u32)),
+                            None if ctrl || w as u32 == nwg::keys::F1 => album.emit(AlbumEvent::UnhandledKey(w as u32)),
                             None => return None,
                         }
                     }
@@ -2609,7 +2609,7 @@ impl AlbumView {
             // F2 renames the design shown (Design mode), as in Explorer.
             Some(AlbumAction::RenameDesign) if text_box.is_none() => self.rename_shown_design(),
             Some(AlbumAction::RenameDesign) => {}
-            None if ctrl => self.emit(AlbumEvent::UnhandledKey(key)),
+            None if ctrl || key == nwg::keys::F1 => self.emit(AlbumEvent::UnhandledKey(key)),
             None => {}
         }
     }

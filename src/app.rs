@@ -685,6 +685,13 @@ pub struct App {
     #[nwg_control(parent: window, text: ui_labels::HELP_MENU)]
     help_menu: nwg::Menu,
 
+    #[nwg_control(parent: help_menu, text: ui_labels::HELP_HOW_IT_WORKS)]
+    #[nwg_events(OnMenuItemSelected: [App::show_how_it_works])]
+    help_how_it_works: nwg::MenuItem,
+
+    #[nwg_control(parent: help_menu)]
+    help_separator: nwg::MenuSeparator,
+
     #[nwg_control(parent: help_menu, text: ui_labels::HELP_ABOUT)]
     #[nwg_events(OnMenuItemSelected: [App::show_about])]
     help_about: nwg::MenuItem,
@@ -1457,6 +1464,7 @@ impl App {
             Some(ShortcutAction::CloseTab) if self.docked_shown.get() == Some(DockedDoc::Viewer) => self.image_menu_close(),
             Some(ShortcutAction::CloseTab) if self.docked_shown.get() == Some(DockedDoc::Album) => self.album_menu_close(),
             Some(ShortcutAction::CloseTab) => self.close_active_tab(),
+            Some(ShortcutAction::Help) => self.show_how_it_works(),
             None => {}
         }
     }
@@ -3636,6 +3644,13 @@ impl App {
             return;
         }
         self.load_project_from(&path);
+    }
+
+    /// Help > How PhotoMatic Works (F1): opens the guide in the default web browser.
+    fn show_how_it_works(&self) {
+        if let Err(err) = crate::help::open_guide() {
+            nwg::simple_message("How PhotoMatic Works", &format!("Could not open the guide:\n{err}"));
+        }
     }
 
     fn show_about(&self) {

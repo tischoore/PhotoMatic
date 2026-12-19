@@ -946,8 +946,8 @@ impl ImageViewer {
             .collect();
         if let Some(collection_id) = image_viewer_shortcuts::resolve_collection_shortcut(key, ctrl, &shortcuts) {
             self.toggle_collection(collection_id);
-        } else if ctrl {
-            // e.g. Ctrl+S: the main window's accelerators keep working while the viewer has focus.
+        } else if ctrl || key == nwg::keys::F1 {
+            // e.g. Ctrl+S or F1: the main window's accelerators keep working while the viewer has focus.
             self.emit(ViewerEvent::UnhandledKey(key));
         }
     }

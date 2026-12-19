@@ -143,6 +143,8 @@ pub const ALBUM_POP_OUT: &str = "Pop &Out";
 pub const ALBUM_CLOSE: &str = "Clos&e Album\tCtrl+W";
 
 // ---- Main window: Help menu ----
+// F1 is wired in `shortcuts::resolve` (the standard Windows key for an app's help).
+pub const HELP_HOW_IT_WORKS: &str = "&How PhotoMatic Works\tF1";
 pub const HELP_ABOUT: &str = "&About";
 
 // ---- Main window: toolbar ----
@@ -469,7 +471,7 @@ mod tests {
                 PROJECT_SET_TIME_CORRECTION,
                 PROJECT_CLEAR_ALL_TIME_CORRECTION,
             ][..],
-            &[HELP_ABOUT][..],
+            &[HELP_HOW_IT_WORKS, HELP_ABOUT][..],
         ] {
             assert!(duplicates(items).is_empty(), "duplicate mnemonic in {items:?}");
         }

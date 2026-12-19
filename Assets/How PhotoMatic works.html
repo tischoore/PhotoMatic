@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How PhotoMatic works</title>
+<meta name="claude:search" content="An animated walkthrough of the PhotoMatic photo-book workflow in ten steps, from copying each camera into its own folder to exporting a finished album as PDF. Each step plays as a short scene inside a drawn Windows application window, with play, pause and step controls. A tutorial, explainer or product tour animation.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0e0e0e);--ink:light-dark(#111,#f2f2f2);--mut:light-dark(#5c5c5c,#a8a8a8);--rule:light-dark(#111,#f2f2f2);--red:#e4002b}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Archivo,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(24px,3.5vw,48px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+header{border-top:10px solid var(--red)}
+h1{font-size:clamp(34px,5vw,52px);line-height:1.05;font-weight:800;font-stretch:112%;margin:0 0 10px}
+header p{margin:0;color:var(--mut);max-width:62ch}
+main.band{padding-top:0}
+.play{display:grid;grid-template-columns:minmax(0,1fr);gap:24px;align-items:start}
+@media(min-width:1000px){.play{grid-template-columns:minmax(0,2fr) minmax(0,1fr)}}
+.view{position:relative;aspect-ratio:8/5;overflow:hidden;background:#1c1f24;border-radius:4px}
+.side{border-top:3px solid var(--rule);padding-top:12px}
+.num{font-weight:800;font-stretch:112%;font-size:clamp(84px,11vw,132px);line-height:.85;color:var(--red);font-variant-numeric:tabular-nums}
+.side h2{font-size:clamp(24px,2.6vw,32px);line-height:1.1;margin:14px 0 8px;font-weight:700}
+.side p{margin:0 0 18px;max-width:60ch}
+.ctl{display:flex;flex-wrap:wrap;gap:8px}
+button{font:600 15px Archivo,system-ui,sans-serif;color:var(--ink);background:transparent;border:2px solid var(--ink);min-height:44px;padding:0 18px;border-radius:0;cursor:pointer}
+button:hover{background:light-dark(#f0f0f0,#1f1f1f)}
+button:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+#pp{background:var(--ink);color:var(--bg);min-width:96px}
+#bar{height:4px;background:light-dark(#e2e2e2,#2a2a2a);margin-top:18px}
+#bar i{display:block;height:100%;background:var(--red);transform-origin:left;transform:scaleX(0)}
+#bar.run i{animation:prog var(--D,5600ms) linear forwards}
+.paused #bar i{animation-play-state:paused}
+@keyframes prog{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+#steps{list-style:none;margin:32px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));border-top:3px solid var(--rule)}
+#steps button{width:100%;height:100%;border:0;border-bottom:1px solid light-dark(#d4d4d4,#333);text-align:left;display:flex;gap:12px;align-items:baseline;padding:12px 10px 12px 0;font-weight:500}
+#steps button span{font-weight:800;font-stretch:112%;font-size:22px;min-width:1.6em;color:var(--mut)}
+#steps .d{display:none}
+#steps li.on button{font-weight:700}
+#steps li.on button span{color:var(--red)}
+.note{color:var(--mut);font-size:14px;margin:18px 0 0}
+
+/* ---------- stage ---------- */
+.st{position:absolute;left:0;top:0;width:800px;height:500px;transform-origin:0 0;font:12px/1.3 "Segoe UI",system-ui,sans-serif;color:#000}
+.st [hidden]{display:none!important}
+.ab{position:absolute}
+.still{animation:none!important}
+.fd{animation:fade .4s var(--d,0s) both}
+.pp{animation:pop .3s var(--d,0s) both}
+.pg{animation:pop .3s var(--d,0s) both,out .25s var(--o,99s) forwards}
+.fg{animation:fade .3s var(--d,0s) both,out .2s var(--o,99s) forwards}
+.gr{animation:grow .45s var(--d,0s) both;transform-origin:0 0}
+.ty{display:inline-block;white-space:nowrap;animation:ty .8s var(--d,0s) steps(16) both}
+.hb{animation:hit 1s var(--d,0s) both}
+.hl{position:absolute;border:1px solid #0078d4;background:rgba(0,120,212,.22);animation:hl 1.1s var(--d,0s) both;pointer-events:none}
+.fl{animation:fly .7s var(--d,0s) cubic-bezier(.3,.7,.3,1) both}
+.dr{stroke-dasharray:1;animation:draw .6s var(--d,0s) both}
+@keyframes fade{from{opacity:0}}
+@keyframes pop{from{opacity:0;transform:scale(.9)}}
+@keyframes out{to{opacity:0;visibility:hidden}}
+@keyframes grow{from{transform:scale(0)}}
+@keyframes ty{from{clip-path:inset(0 100% 0 0)}to{clip-path:inset(0 0 0 0)}}
+@keyframes hit{20%,75%{background:#cce4f7;border-color:#0078d4}}
+@keyframes hl{0%,100%{opacity:0}15%,80%{opacity:1}}
+@keyframes fly{from{opacity:0;transform:translate(var(--x),var(--y)) scale(.5)}}
+@keyframes draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes fill{from{width:0}}
+@keyframes mq{from{left:-40%}to{left:100%}}
+@keyframes drop{to{transform:translateY(560px) rotate(720deg)}}
+@media(prefers-reduced-motion:reduce){.st *{animation-duration:1ms!important;animation-delay:0s!important;animation-iteration-count:1!important}}
+
+/* scene 1 */
+.lb{color:#fff;font:600 14px Archivo,system-ui,sans-serif}
+.cam{width:110px;height:70px;background:linear-gradient(#3a3a3a,#1e1e1e);border-radius:10px;box-shadow:0 6px 0 rgba(0,0,0,.35)}
+.cam::before{content:"";position:absolute;left:33px;top:13px;width:44px;height:44px;border-radius:50%;background:radial-gradient(circle at 40% 35%,#4f86b8,#0d2236 60%);border:6px solid #5a5a5a;box-sizing:border-box}
+.cam::after{content:"";position:absolute;left:12px;top:-8px;width:28px;height:10px;background:#2e2e2e;border-radius:3px 3px 0 0}
+.phn{width:52px;height:92px;border-radius:11px;background:#222;border:3px solid #6a6a6a;box-shadow:0 6px 0 rgba(0,0,0,.35)}
+.phn::before{content:"";position:absolute;inset:6px 4px;border-radius:4px;background:linear-gradient(#6fb7e8,#f4d58d 60%,#2a7ab0)}
+.gop{width:76px;height:58px;border-radius:9px;background:linear-gradient(#4a4a4a,#2a2a2a);box-shadow:0 6px 0 rgba(0,0,0,.35)}
+.gop::before{content:"";position:absolute;left:8px;top:12px;width:34px;height:34px;border-radius:50%;background:radial-gradient(circle at 40% 35%,#4f86b8,#0d2236 60%);border:5px solid #666;box-sizing:border-box}
+.exp{left:400px;top:40px;width:360px;height:420px;background:#fff;box-shadow:0 12px 30px rgba(0,0,0,.45)}
+.exp .tt{height:30px;line-height:30px;padding-left:10px;border-bottom:1px solid #e5e5e5}
+.exp .adr{margin:8px 10px;border:1px solid #c8c8c8;padding:3px 8px;color:#333}
+.frow{left:0;right:0;height:60px;padding:0 0 0 70px;display:flex;flex-direction:column;justify-content:center}
+.frow b{font-size:15px}
+.fold{left:20px;top:16px;width:38px;height:28px;background:#f3c03c;border-radius:2px 4px 4px 4px}
+.fold::before{content:"";position:absolute;left:0;top:-5px;width:16px;height:6px;background:#e2ac25;border-radius:2px 2px 0 0}
+.tile{width:30px;height:21px;border:2px solid #fff;box-shadow:0 1px 3px rgba(0,0,0,.4)}
+.p1{background:linear-gradient(#6fb7e8,#cfe8f5 55%,#f2d58f 56%,#e3b860)}
+.p2{background:linear-gradient(#ff8a5b,#ffd27a 55%,#5b3a6b 56%,#3b2547)}
+.p3{background:linear-gradient(#9ad0f5,#e9f2f7 45%,#6f8f6a 46%,#3f6b45)}
+.p4{background:linear-gradient(#20334f,#7a4a6b 60%,#e07a3f 61%,#b85a2c)}
+.p5{background:linear-gradient(#b7e1f2,#3a8fb7 58%,#e8d9a8 59%,#d6c08a)}
+.p6{background:linear-gradient(135deg,#f6d365,#fda085)}
+
+/* window */
+.win{left:20px;top:16px;width:760px;height:468px;background:#f0f0f0;border:1px solid #7a7a7a;box-shadow:0 14px 36px rgba(0,0,0,.5);overflow:hidden}
+.ttl{left:0;top:0;right:0;height:30px;background:#fff;line-height:30px}
+.ttl .tx{left:30px}
+.wc{right:0;top:0;letter-spacing:18px;padding-right:2px;color:#333}
+.ico{left:8px;top:8px;width:14px;height:14px;background:linear-gradient(135deg,#e4002b,#ff7a59);border-radius:3px}
+.mb{left:0;top:30px;right:0;height:20px;background:#fff;display:flex}
+.mb span{padding:0 8px;line-height:20px}
+.tb{left:0;top:50px;right:0;height:30px;border-bottom:1px solid #dcdcdc;display:flex;gap:2px;padding:4px 6px}
+.tb span{height:22px;line-height:20px;text-align:center;border:1px solid transparent;color:#222}
+.pane{top:80px;height:366px}
+.cap{left:8px;top:4px;font:700 10px "Segoe UI",system-ui,sans-serif;color:#333}
+.tree{left:4px;top:20px;width:142px;height:340px;background:#fff;border:1px solid #bcbcbc;padding:4px 2px;font-size:11.5px}
+.r{height:20px;line-height:20px;white-space:nowrap;overflow:hidden;padding-left:2px}
+.l1{padding-left:14px}.l2{padding-left:28px}
+.ic{display:inline-block;width:12px;height:9px;margin-right:5px;vertical-align:-1px;border-radius:1px}
+.ic.fo{background:#f3c03c}.ic.cl{background:#4a90d9}.ic.cm{background:#444}.ic.al{background:#fff;border:1px solid #777;width:9px;height:11px}
+.sb{left:0;right:0;top:446px;height:22px;border-top:1px solid #d6d6d6;background:#f0f0f0}
+.sb span{position:absolute;left:8px;top:3px;color:#222}
+.ctx{left:150px;width:440px;background:#fafafa;border-left:1px solid #cfcfcf;border-right:1px solid #cfcfcf}
+.prp{left:590px;width:170px}
+.in{background:#fff;border:1px solid #7a7a7a;height:21px;padding:0 4px;line-height:19px;overflow:hidden;white-space:nowrap}
+.btn{display:inline-block;border:1px solid #adadad;background:#e1e1e1;padding:0 10px;height:22px;line-height:20px;text-align:center}
+.btn.def{border-color:#0078d4}
+.ck{display:flex;align-items:center;gap:6px;height:19px}
+.ck::before{content:"";width:11px;height:11px;border:1px solid #333;background:#fff;font-size:10px;line-height:11px;text-align:center}
+.ck.on::before{content:"✓"}
+.lab{font-size:11px;color:#333;margin-top:8px;margin-bottom:2px}
+.menu{background:#f2f2f2;border:1px solid #979797;box-shadow:2px 3px 8px rgba(0,0,0,.3);padding:2px;min-width:170px;z-index:5}
+.menu div{padding:2px 14px 2px 22px;display:flex;justify-content:space-between;gap:24px;line-height:18px}
+.menu .hi{background:#91c9f7}
+.menu hr{border:0;border-top:1px solid #d0d0d0;margin:2px 4px}
+.dlg{background:#f0f0f0;border:1px solid #5f5f5f;box-shadow:0 10px 28px rgba(0,0,0,.45);z-index:4}
+.dlg>h6{margin:0;height:28px;line-height:28px;background:#fff;font:400 12px "Segoe UI",system-ui,sans-serif;padding:0 10px;display:flex;justify-content:space-between}
+.dlg .bd{padding:10px}
+.lv{background:#fff;border:1px solid #828790;font-size:11.5px}
+.lv div{display:grid;grid-template-columns:1fr 64px 64px;padding:1px 6px}
+.lv .h{border-bottom:1px solid #e5e5e5;color:#444}
+.lv .sel{background:#cce8ff}
+.flds{display:flex;gap:8px;align-items:end;margin-top:10px}
+.flds>div{flex:1}
+.brow{display:flex;justify-content:flex-end;gap:6px;margin-top:10px}
+table.il{border-collapse:collapse;width:100%;background:#fff;font-size:11px}
+.il th{font-weight:400;color:#444;text-align:left;border-bottom:1px solid #e5e5e5;padding:2px 6px}
+.il td{padding:2px 6px;white-space:nowrap}
+.tab{display:inline-block;background:#fff;border:1px solid #cfcfcf;border-bottom:0;padding:2px 12px;margin:6px 0 0 6px}
+.strip{display:flex;gap:6px;margin:6px 0}
+.strip i{width:70px;height:48px;flex:none;box-sizing:border-box}
+.strip i.pk{outline:3px solid #0078d4;outline-offset:-1px}
+.row{position:absolute;left:8px;right:8px;height:22px;display:flex;align-items:center;gap:6px;font-size:11.5px}
+.row>em{font-style:normal;width:70px;white-space:nowrap;flex:none;color:#222}
+.row .in,.row .cb{flex:1}
+.cb{background:#fff;border:1px solid #7a7a7a;height:21px;padding:0 4px;line-height:19px;position:relative}
+.cb::after{content:"▾";position:absolute;right:4px;color:#444}
+.rd{width:11px;height:11px;border:1px solid #333;border-radius:50%;background:#fff;flex:none}
+.rd.on{background:radial-gradient(#111 32%,#fff 38%)}
+.ws{background:#8d8d8d}
+.atb{left:0;top:0;right:0;height:28px;background:#f0f0f0;border-bottom:1px solid #cfcfcf}
+.atb span{position:absolute;white-space:nowrap;overflow:hidden;top:3px;height:22px;line-height:20px;text-align:center;border:1px solid #adadad;background:#e1e1e1;font-size:11px}
+.atb .lbl{border:0;background:none;text-align:left}
+.dn{position:absolute;top:3px;height:22px;background:rgba(0,120,212,.25);border:1px solid #0078d4}
+.spr{width:380px;height:134px}
+.pw{position:absolute;top:0;width:190px;height:134px;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.35)}
+.pw::after{content:"";position:absolute;inset:8px;border:1px solid rgba(228,0,43,.55)}
+.ar{position:absolute;border:1.5px solid #1a9b45;font:600 10px "Segoe UI",system-ui,sans-serif;color:#1a9b45;padding:0 3px}
+.ar.th{border-width:1px}
+.ta{position:absolute;border:1px dotted #888;display:flex;align-items:center;justify-content:center;font:italic 15px Georgia,serif;color:#222}
+.thumb{position:absolute;top:268px;width:46px;height:34px;background:#ddd;border:1px solid #aaa}
+.thumb+b{font-weight:400}
+.tn{position:absolute;top:304px;width:52px;font-size:9.5px;text-align:center;color:#333}
+.pb{height:14px;border:1px solid #bcbcbc;background:#e6e6e6;margin:4px 0 10px;position:relative;overflow:hidden}
+.pb i{position:absolute;left:0;top:0;bottom:0;width:100%;background:#06b025}
+.mq i{width:40%;animation:mq 1.1s linear infinite}
+.kc{width:70px;height:70px;border-radius:12px;background:#fff;color:#111;font:800 40px/70px Archivo,system-ui,sans-serif;text-align:center;box-shadow:0 6px 0 #9a9a9a}
+.fin{inset:0;background:#e4002b;overflow:hidden;z-index:9}
+.fin h3{position:absolute;left:0;right:0;top:34px;margin:0;text-align:center;color:#fff;font:800 64px/1 Archivo,system-ui,sans-serif;font-stretch:112%}
+.fin p{position:absolute;left:0;right:0;top:392px;margin:0;text-align:center;color:#fff;font:500 18px Archivo,system-ui,sans-serif}
+.cf i{position:absolute;top:-24px;width:8px;height:14px;animation:drop 2.6s linear infinite}
+</style>
+</head>
+<body>
+<header class="band"><div class="wrap">
+<h1>How PhotoMatic works</h1>
+<p>From memory cards to a print-ready photo book in ten steps. Each scene below plays one step in the app; click any step to jump to it.</p>
+</div></header>
+
+<main class="band"><div class="wrap">
+<div class="play">
+<div class="view" id="vw" aria-label="Animated scene of the current step" role="img">
+<div class="st" id="st">
+
+<!-- ===== Scene 1: cameras into folders ===== -->
+<div class="ab" data-f="1" data-t="1" style="inset:0">
+  <div class="ab lb" style="left:60px;top:22px">Each camera's card…</div>
+  <div class="ab cam" style="left:70px;top:62px"></div><div class="ab lb" style="left:80px;top:140px">Canon 50D</div>
+  <div class="ab phn" style="left:102px;top:180px"></div><div class="ab lb" style="left:106px;top:280px">iPhone</div>
+  <div class="ab gop" style="left:88px;top:340px"></div><div class="ab lb" style="left:96px;top:408px">GoPro</div>
+  <div class="ab exp">
+    <div class="tt"><b>Holiday 2026</b></div>
+    <div class="adr">D:\Photos\Holiday 2026</div>
+    <div class="ab frow" style="top:90px"><i class="ab fold"></i><b>50D</b><span class="fd" style="--d:1.4s;color:#555">412 photos</span></div>
+    <div class="ab frow" style="top:200px"><i class="ab fold"></i><b>iPhone</b><span class="fd" style="--d:2.5s;color:#555">288 photos</span></div>
+    <div class="ab frow" style="top:310px"><i class="ab fold"></i><b>GoPro</b><span class="fd" style="--d:3.6s;color:#555">95 photos</span></div>
+  </div>
+  <div class="ab lb" style="left:470px;top:16px">…goes in its own folder</div>
+  <i class="ab tile p1 fl" style="left:424px;top:150px;--x:-300px;--y:-60px;--d:.3s"></i>
+  <i class="ab tile p3 fl" style="left:428px;top:146px;--x:-304px;--y:-56px;--d:.6s"></i>
+  <i class="ab tile p5 fl" style="left:432px;top:142px;--x:-308px;--y:-52px;--d:.9s"></i>
+  <i class="ab tile p2 fl" style="left:424px;top:260px;--x:-296px;--y:-40px;--d:1.4s"></i>
+  <i class="ab tile p6 fl" style="left:428px;top:256px;--x:-300px;--y:-36px;--d:1.7s"></i>
+  <i class="ab tile p1 fl" style="left:432px;top:252px;--x:-304px;--y:-32px;--d:2s"></i>
+  <i class="ab tile p5 fl" style="left:424px;top:370px;--x:-300px;--y:-8px;--d:2.5s"></i>
+  <i class="ab tile p4 fl" style="left:428px;top:366px;--x:-304px;--y:-4px;--d:2.8s"></i>
+  <i class="ab tile p3 fl" style="left:432px;top:362px;--x:-308px;--y:0px;--d:3.1s"></i>
+</div>
+
+<!-- ===== Main window (steps 2–10) ===== -->
+<div class="ab win pp" data-f="2">
+  <div class="ab ttl"><i class="ab ico"></i>
+    <span class="ab tx fg" data-f="2" data-t="2" style="--o:3.3s">Untitled project - PhotoMatic</span>
+    <span class="ab tx fd" data-f="2" style="--d:3.3s">Holiday - PhotoMatic</span>
+    <span class="ab wc">─ ☐ ✕</span></div>
+  <div class="ab mb"><span><u>F</u>ile</span><span><u>E</u>dit</span><span><u>V</u>iew</span><span><u>P</u>roject</span><span><u>H</u>elp</span></div>
+  <div class="ab tb"><span style="width:40px">New</span><span style="width:44px">Open</span><span style="width:40px">Save</span><span style="width:96px;margin-left:14px">Scan Directory</span><span style="width:118px">Generate MetaData</span><span style="width:104px">Time Correction</span></div>
+
+  <!-- library -->
+  <div class="ab pane" style="left:0;width:150px">
+    <div class="ab cap">LIBRARY</div>
+    <div class="ab tree">
+      <div class="r fd" data-f="2" style="--d:3.3s"><i class="ic cm"></i>Holiday</div>
+      <div class="r l1 fd" data-f="3" style="--d:1s"><i class="ic fo"></i>50D (412)</div>
+      <div class="r l1 fd" data-f="3" style="--d:1.25s"><i class="ic fo"></i>iPhone (288)</div>
+      <div class="r l1 fd" data-f="3" style="--d:1.5s"><i class="ic fo"></i>GoPro (95)</div>
+      <div class="r l1 fd" data-f="3" style="--d:3.3s"><i class="ic fo"></i>Collections</div>
+      <div class="r l2 fd" data-f="3" style="--d:3.4s"><i class="ic cl"></i>Holiday (795) · d</div>
+      <div class="r l2 fd" data-f="6" style="--d:2.4s"><i class="ic cl"></i>Best of (64) · B</div>
+      <div class="r l1 fd" data-f="3" style="--d:3.3s"><i class="ic fo"></i>Albums</div>
+      <div class="r l2 fd" data-f="7" style="--d:1.8s"><i class="ic al"></i>Best of Album</div>
+      <div class="ab fd" data-f="7" data-t="7" style="left:2px;top:124px;width:136px;height:20px;background:rgba(0,120,212,.2);border:1px solid #0078d4;--d:.2s"></div>
+    </div>
+  </div>
+
+  <!-- context window -->
+  <div class="ab pane ctx"></div>
+  <div class="ab pane fd" data-f="3" data-t="5" style="left:151px;width:438px;--d:3.5s">
+    <span class="tab">50D</span>
+    <table class="il"><thead><tr><th>Path</th><th>Date taken</th><th>Corrected date taken</th><th>Width</th><th>Height</th></tr></thead>
+    <tbody>
+    <tr><td>IMG_5801.jpg</td><td>2026-07-12 09:02</td><td>2026-07-12 09:02</td><td>5184</td><td>3456</td></tr>
+    <tr><td>IMG_5802.jpg</td><td>2026-07-12 09:03</td><td>2026-07-12 09:03</td><td>5184</td><td>3456</td></tr>
+    <tr><td>IMG_5806.jpg</td><td>2026-07-12 09:41</td><td>2026-07-12 09:41</td><td>5184</td><td>3456</td></tr>
+    <tr><td>IMG_5810.jpg</td><td>2026-07-12 10:15</td><td>2026-07-12 10:15</td><td>3456</td><td>5184</td></tr>
+    <tr><td>IMG_5817.jpg</td><td>2026-07-12 11:58</td><td>2026-07-12 11:58</td><td>5184</td><td>3456</td></tr>
+    <tr><td>IMG_5823.jpg</td><td>2026-07-12 14:20</td><td>2026-07-12 14:20</td><td>5184</td><td>3456</td></tr>
+    <tr><td>IMG_5861.jpg</td><td>2026-07-13 08:47</td><td>2026-07-13 08:47</td><td>5184</td><td>3456</td></tr>
+    <tr><td>IMG_5862.jpg</td><td>2026-07-13 08:47</td><td>2026-07-13 08:47</td><td>5184</td><td>3456</td></tr>
+    </tbody></table>
+  </div>
+
+  <!-- properties: project page -->
+  <div class="ab pane prp">
+    <div class="ab cap">PROPERTIES</div>
+    <div class="ab" data-f="2" data-t="6" style="left:8px;top:22px;right:8px">
+      <b>Holiday</b>
+      <div class="lab">Source Directory</div>
+      <div class="in"><span class="ty" data-f="2" style="--d:1.8s">D:\Photos\Holiday 2026</span></div>
+      <div style="margin-top:4px"><span class="btn">Browse...</span></div>
+      <div class="lab">File Types</div>
+      <div class="ck on">*.jpg</div><div class="ck on">*.CR2</div><div class="ck on">*.gif</div>
+      <div class="ck" style="margin-top:6px">Link RAW+JPG</div>
+    </div>
+    <div class="hl" data-f="2" data-t="2" style="left:8px;top:86px;width:68px;height:22px;--d:1.3s"></div>
+  </div>
+
+  <!-- album workspace (7–9) -->
+  <div class="ab pane ctx ws fd" data-f="7" data-t="10" style="--d:2s">
+    <div class="ab atb">
+      <span style="left:6px;width:70px;color:#8a8a8a">◀ Previous</span>
+      <span style="left:78px;width:80px">+ Add Pages</span>
+      <span class="fd" data-f="8" data-t="8" style="left:78px;width:80px">+ New Design</span>
+      <span class="lbl" data-f="7" data-t="7" style="left:164px;width:120px">Page 1 of 1</span>
+      <span class="lbl fd" data-f="8" data-t="8" style="left:164px;width:124px;--d:2s">Design 3 of 3 (spread)</span>
+      <span class="lbl fd" data-f="9" style="left:164px;width:120px;--d:.6s">Pages 2–3 of 3</span>
+      <span style="left:290px;width:72px">Design Mode</span>
+      <span style="left:364px;width:70px" class="txtA">Add Photo Area</span>
+      <span class="fd" data-f="9" style="left:364px;width:70px">Add Text Area</span>
+      <i class="dn fd" data-f="8" data-t="8" style="left:290px;width:72px;--d:1.9s"></i>
+      <i class="dn fd" data-f="8" data-t="8" style="left:364px;width:70px;--d:2.3s"></i>
+    </div>
+    <!-- step 7: front page -->
+    <div class="ab pw" data-f="7" data-t="7" style="left:220px;top:130px;width:95px;height:134px"></div>
+    <div class="ab" data-f="7" data-t="7" style="left:322px;top:250px;color:#fff;font-size:11px">1</div>
+    <!-- step 8: spread design -->
+    <div class="ab spr fd" data-f="8" data-t="8" style="left:30px;top:130px;--d:2s">
+      <div class="pw" style="left:0"></div><div class="pw" style="left:190px"></div>
+      <div class="ar gr" style="left:10px;top:10px;width:170px;height:114px;--d:2.5s">A</div>
+      <div class="ar gr" style="left:200px;top:10px;width:82px;height:72px;--d:3.1s">B</div>
+      <div class="ar gr" style="left:288px;top:10px;width:82px;height:72px;--d:3.6s">C</div>
+    </div>
+    <!-- step 9 & 10: filled pages -->
+    <div class="ab spr fd" data-f="9" style="left:30px;top:130px;--d:.6s">
+      <div class="pw" style="left:0"></div><div class="pw" style="left:190px"></div>
+      <div class="ar th fd" data-f="9" style="left:10px;top:10px;width:170px;height:114px;--d:1.4s">A</div>
+      <div class="ar th fd" data-f="9" style="left:200px;top:10px;width:82px;height:72px;--d:1.4s">B</div>
+      <div class="ar th fd" data-f="9" style="left:288px;top:10px;width:82px;height:72px;--d:1.4s">C</div>
+      <i class="ab p3 pp" data-f="9" style="left:10px;top:10px;width:170px;height:114px;--d:2s"></i>
+      <i class="ab p1 pp" data-f="9" style="left:200px;top:10px;width:82px;height:72px;--d:2.6s"></i>
+      <i class="ab p2 pp" data-f="9" style="left:288px;top:10px;width:82px;height:72px;--d:3.2s"></i>
+      <div class="ta fd" data-f="9" style="left:200px;top:88px;width:170px;height:36px;--d:3.8s"><span class="ty" data-f="9" style="--d:4s">Summer by the sea</span></div>
+    </div>
+    <div class="ab" data-f="9" style="left:18px;top:250px;color:#fff;font-size:11px">2</div>
+    <div class="ab" data-f="9" style="left:416px;top:250px;color:#fff;font-size:11px">3</div>
+  </div>
+  <div class="hl" data-f="8" data-t="8" style="left:440px;top:83px;width:72px;height:22px;--d:1.6s"></div>
+  <div class="hl" data-f="8" data-t="8" style="left:514px;top:83px;width:70px;height:22px;--d:2.1s"></div>
+  <div class="hl" data-f="9" data-t="9" style="left:228px;top:83px;width:80px;height:22px;--d:.1s"></div>
+  <div class="hl" data-f="9" data-t="9" style="left:190px;top:220px;width:170px;height:114px;--d:1.8s"></div>
+  <div class="hl" data-f="9" data-t="9" style="left:380px;top:220px;width:82px;height:72px;--d:2.4s"></div>
+  <div class="hl" data-f="9" data-t="9" style="left:468px;top:220px;width:82px;height:72px;--d:3s"></div>
+
+  <!-- album properties (7–10) -->
+  <div class="ab pane prp fd" data-f="7" data-t="10" style="background:#f0f0f0;--d:2s">
+    <div class="ab cap">PROPERTIES</div>
+    <div class="ab" style="left:8px;top:24px;font-weight:700">ALBUM</div>
+    <div class="row" style="top:44px"><em>Name</em><span class="in">Best of Album</span></div>
+    <div class="row" style="top:68px"><em>Paper size</em><span class="cb">A4</span></div>
+    <div class="row" style="top:92px"><em>Orientation</em><i class="rd"></i>Portrait</div>
+    <div class="row" style="top:112px"><em></em><i class="rd"></i>Landscape</div>
+    <i class="ab rd on" data-f="7" data-t="7" style="left:84px;top:97px"></i>
+    <i class="ab rd on fg" data-f="8" data-t="8" style="left:84px;top:97px;--o:1.2s"></i>
+    <i class="ab rd on fd" data-f="8" style="left:84px;top:117px;--d:1.2s"></i>
+    <div class="row" style="top:136px"><em>Safe margin</em><span class="in">10</span></div>
+    <div class="row" style="top:160px"><em>Pages</em><span class="in">*</span></div>
+    <div class="row" style="top:184px"><em>Double-sided</em><span class="ck on"></span></div>
+    <div class="ab" style="left:8px;top:212px;font-size:11px;color:#333">Collection: Best of</div>
+    <div class="ab" data-f="7" data-t="8" style="left:8px;top:228px;font-size:11px;color:#333">Pages: 1</div>
+    <div class="ab fd" data-f="9" style="left:8px;top:228px;font-size:11px;color:#333;--d:.6s">Pages: 3</div>
+    <div class="ab cap" style="top:250px">DESIGNS</div>
+    <div class="thumb" style="left:8px"><i class="ab" style="left:24px;top:4px;width:18px;height:26px;background:#fff"></i></div><div class="tn" style="left:5px">Default Page</div>
+    <div class="thumb" style="left:62px"><i class="ab" style="left:4px;top:7px;width:38px;height:20px;background:#fff"></i></div><div class="tn" style="left:59px">Default Spread</div>
+    <div class="thumb fd" data-f="8" style="left:116px;--d:3.9s"><i class="ab" style="left:4px;top:7px;width:38px;height:20px;background:#fff"></i><i class="ab" style="left:5px;top:8px;width:17px;height:12px;border:1px solid #1a9b45"></i><i class="ab" style="left:24px;top:8px;width:8px;height:8px;border:1px solid #1a9b45"></i><i class="ab" style="left:33px;top:8px;width:8px;height:8px;border:1px solid #1a9b45"></i></div>
+    <div class="tn fd" data-f="8" style="left:113px;--d:3.9s">Design 1</div>
+    <i class="ab fd" data-f="9" style="left:114px;top:266px;width:50px;height:38px;border:2px solid #0078d4;--d:1.2s"></i>
+    <!-- paper size drop-down (8) -->
+    <div class="ab menu pg" data-f="8" data-t="8" style="left:72px;top:90px;min-width:90px;--d:.3s;--o:1.1s"><div>A3</div><div class="hi">A4</div><div>A5</div><div>Letter</div></div>
+    <div class="hl" data-f="8" data-t="8" style="left:76px;top:113px;width:80px;height:20px;--d:1s"></div>
+    <div class="hl" data-f="9" data-t="9" style="left:114px;top:266px;width:50px;height:38px;--d:.9s"></div>
+  </div>
+
+  <!-- status bar -->
+  <div class="ab sb">
+    <span data-f="2" data-t="2">Ready</span>
+    <span class="fg" data-f="3" data-t="3" style="--d:.6s;--o:2.1s">Scanning…</span>
+    <span class="fg" data-f="3" data-t="3" style="--d:2.2s;--o:3.3s">Generating metadata…</span>
+    <span class="fd" data-f="3" data-t="5" style="--d:3.3s">795 photos · 1 collection</span>
+    <span class="fd" data-f="6" style="--d:2.4s">795 photos · 2 collections</span>
+  </div>
+
+  <!-- step 2: File menu, Save As -->
+  <div class="ab menu pg" data-f="2" data-t="2" style="left:0;top:50px;--d:.4s;--o:1.2s"><div class="hi"><span><u>N</u>ew</span><span>Ctrl+N</span></div><div><span><u>O</u>pen...</span><span>Ctrl+O</span></div><div><span><u>S</u>ave</span><span>Ctrl+S</span></div><div><span>Save <u>A</u>s...</span><span>Ctrl+Shift+S</span></div><hr><div><span>E<u>x</u>it</span><span>Alt+F4</span></div></div>
+  <div class="ab menu pg" data-f="2" data-t="2" style="left:0;top:50px;--d:2.5s;--o:3.2s"><div><span><u>N</u>ew</span><span>Ctrl+N</span></div><div><span><u>O</u>pen...</span><span>Ctrl+O</span></div><div><span><u>S</u>ave</span><span>Ctrl+S</span></div><div class="hi"><span>Save <u>A</u>s...</span><span>Ctrl+Shift+S</span></div><hr><div><span>E<u>x</u>it</span><span>Alt+F4</span></div></div>
+
+  <!-- step 3: scan + metadata -->
+  <div class="hl" data-f="3" data-t="3" style="left:150px;top:54px;width:96px;height:22px;--d:.3s"></div>
+  <div class="hl" data-f="3" data-t="3" style="left:248px;top:54px;width:118px;height:22px;--d:2s"></div>
+  <div class="ab pb mq fg" data-f="3" data-t="3" style="left:620px;top:54px;width:130px;margin:0;--d:.6s;--o:3.3s"><i></i></div>
+
+  <!-- step 4: paper sizes -->
+  <div class="ab menu pg" data-f="4" data-t="4" style="left:38px;top:50px;--d:.3s;--o:1.1s"><div><span><u>S</u>ettings...</span></div><div><span><u>A</u>dd Collection...</span></div><div><span>Generate <u>T</u>humbnails</span></div><div class="hi"><span><u>P</u>aper Sizes...</span></div></div>
+  <div class="ab dlg pp" data-f="4" data-t="4" style="left:180px;top:84px;width:400px;--d:1.1s">
+    <h6>Paper Sizes<span>✕</span></h6>
+    <div class="bd">
+      <div class="lv"><div class="h"><span>Name</span><span>Width</span><span>Height</span></div>
+        <div><span>A3</span><span>297</span><span>420</span></div>
+        <div><span>A4</span><span>210</span><span>297</span></div>
+        <div><span>A5</span><span>148</span><span>210</span></div>
+        <div><span>B5</span><span>176</span><span>250</span></div>
+        <div><span>Letter</span><span>215.9</span><span>279.4</span></div>
+        <div><span>Legal</span><span>215.9</span><span>355.6</span></div>
+        <div class="sel fd" style="--d:3.7s"><span>Square 30</span><span>300</span><span>300</span></div>
+      </div>
+      <div class="flds">
+        <div><div class="lab"><u>N</u>ame</div><div class="in"><span class="ty" style="--d:1.8s">Square 30</span></div></div>
+        <div><div class="lab"><u>W</u>idth</div><div class="in"><span class="ty" style="--d:2.5s">300</span></div></div>
+        <div><div class="lab">H<u>e</u>ight</div><div class="in"><span class="ty" style="--d:2.9s">300</span></div></div>
+        <span class="btn hb" style="--d:3.3s"><u>A</u>dd</span>
+      </div>
+      <div class="brow"><span class="btn"><u>D</u>elete</span><span class="btn">Restore <u>S</u>tandard Sizes</span><span class="btn def">Close</span></div>
+    </div>
+  </div>
+
+  <!-- step 5: time correction -->
+  <div class="hl" data-f="5" data-t="5" style="left:368px;top:54px;width:104px;height:22px;--d:.1s"></div>
+  <div class="ab dlg pp" data-f="5" data-t="5" style="left:150px;top:82px;width:440px;height:362px;--d:.6s">
+    <h6>Set Time Correction<span>✕</span></h6>
+    <svg class="ab" style="left:0;top:28px" width="440" height="290" viewBox="0 0 440 290" font-family="Segoe UI, system-ui, sans-serif" text-anchor="middle">
+      <line class="dr" pathLength="1" x1="220" y1="150" x2="90" y2="72" stroke="#111" stroke-width="2" style="--d:3s"/>
+      <line class="dr" pathLength="1" x1="220" y1="150" x2="356" y2="226" stroke="#111" stroke-width="2" style="--d:3.6s"/>
+      <circle cx="220" cy="150" r="48" fill="#fff" stroke="#111" stroke-width="5"/>
+      <text x="220" y="146" font-size="14" font-weight="700">50D</text><text x="220" y="163" font-size="11">412 photos</text><text x="220" y="177" font-size="10" fill="#555">master</text>
+      <circle cx="90" cy="72" r="40" fill="#fff" stroke="#555" stroke-width="1.5"/>
+      <text x="90" y="70" font-size="13" font-weight="700">iPhone</text><text x="90" y="86" font-size="11">288 photos</text>
+      <circle cx="356" cy="226" r="40" fill="#fff" stroke="#555" stroke-width="1.5"/>
+      <text x="356" y="224" font-size="13" font-weight="700">GoPro</text><text x="356" y="240" font-size="11">95 photos</text>
+      <g class="fd" style="--d:3.3s"><rect x="128" y="100" width="70" height="18" fill="#fff8d6" stroke="#c9b458"/><text x="163" y="113" font-size="11">+00:42:10</text></g>
+      <g class="fd" style="--d:3.9s"><rect x="256" y="178" width="70" height="18" fill="#fff8d6" stroke="#c9b458"/><text x="291" y="191" font-size="11">−01:03:55</text></g>
+    </svg>
+    <div class="ab" style="right:10px;bottom:10px;display:flex;gap:6px"><span class="btn hb" style="--d:.9s">Align Selected</span><span class="btn def hb" style="--d:4.5s">OK</span><span class="btn">Cancel</span></div>
+    <div class="ab dlg pg" style="left:10px;top:36px;width:420px;--d:1.2s;--o:2.8s">
+      <h6>Align 50D with iPhone<span class="fd" style="--d:2s">Offset +00:42:10</span></h6>
+      <div class="bd" style="padding:6px 10px">
+        <b>50D</b><div class="strip"><i class="p1"></i><i class="p5 pk fd" style="--d:1.7s"></i><i class="p3"></i><i class="p6"></i><i class="p1"></i></div>
+        <b>iPhone</b><div class="strip"><i class="p6"></i><i class="p2"></i><i class="p3"></i><i class="p5 pk fd" style="--d:2s"></i><i class="p4"></i></div>
+        <div class="brow" style="margin-top:4px"><span class="btn def hb" style="--d:2.3s">Accept</span><span class="btn">Cancel</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- step 6: collection + image viewer -->
+  <div class="ab menu pg" data-f="6" data-t="6" style="left:38px;top:50px;--d:.2s;--o:.9s"><div><span><u>S</u>ettings...</span></div><div class="hi"><span><u>A</u>dd Collection...</span></div><div><span>Generate <u>T</u>humbnails</span></div><div><span><u>P</u>aper Sizes...</span></div></div>
+  <div class="ab dlg pg" data-f="6" data-t="6" style="left:230px;top:130px;width:300px;--d:.9s;--o:2.5s">
+    <h6>Add Collection<span>✕</span></h6>
+    <div class="bd">
+      <div class="lab" style="margin-top:0"><u>T</u>itle</div><div class="in"><span class="ty" style="--d:1.2s">Best of</span></div>
+      <div class="lab"><u>N</u>otes</div><div class="in"><span class="ty" style="--d:1.5s">Only the keepers</span></div>
+      <div class="lab"><u>S</u>hortcut key</div><div class="in" style="width:40px"><span class="ty" style="--d:1.9s">B</span></div>
+      <div class="brow"><span class="btn def hb" style="--d:2.1s"><u>A</u>ccept</span><span class="btn"><u>C</u>ancel</span></div>
+    </div>
+  </div>
+  <div class="ab fd" data-f="6" data-t="6" style="left:150px;top:80px;width:610px;height:366px;background:#f0f0f0;--d:2.5s">
+    <div class="ab" style="left:0;right:170px;top:0;height:30px;display:flex;gap:4px;align-items:center;padding:0 6px;font-size:11px">
+      <span class="btn" style="padding:0 6px">◀ Previous</span><span class="btn hb" style="padding:0 6px;--d:3.9s">Next ▶</span><span>Image Nr:</span><span class="in" style="width:40px">12</span><span class="btn" style="padding:0 6px">Rotate</span><span class="btn" style="padding:0 6px">Delete</span>
+    </div>
+    <div class="ab" style="left:0;top:30px;width:440px;height:336px;background:#000">
+      <i class="ab p5" style="left:30px;top:38px;width:380px;height:260px"></i>
+      <i class="ab p2 fd" style="left:30px;top:38px;width:380px;height:260px;--d:4.1s"></i>
+      <div class="ab kc pg" style="left:185px;top:133px;--d:3s;--o:3.6s">B</div>
+      <div class="ab kc pg" style="left:185px;top:133px;--d:4.6s;--o:5.2s">B</div>
+    </div>
+    <div class="ab" style="left:448px;top:6px;right:6px;font-size:11px">
+      <div class="cap" style="position:static">PHOTO</div>
+      <div class="fg" style="--o:4.1s">IMG_5823.jpg<br>2026-07-12 14:20<br>5184 × 3456</div>
+      <div class="ab fd" style="top:14px;--d:4.1s;background:#f0f0f0">IMG_5861.jpg<br>2026-07-13 08:47<br>5184 × 3456</div>
+      <div class="cap" style="position:static;margin-top:12px">ADJUST</div>
+      <span class="btn" style="margin-top:4px">Auto Correct</span>
+      <div class="cap" style="position:static;margin-top:14px">COLLECTIONS</div>
+      <div class="ck on" style="margin-top:4px">Holiday (d)</div>
+      <div style="position:relative"><div class="ck">Best of (B)</div>
+        <span class="ab fg" style="left:2px;top:3px;font-size:10px;--d:3.3s;--o:4.1s">✓</span>
+        <span class="ab fd" style="left:2px;top:3px;font-size:10px;--d:4.8s">✓</span></div>
+    </div>
+  </div>
+
+  <!-- step 7: create album -->
+  <div class="ab menu pg" data-f="7" data-t="7" style="left:96px;top:238px;min-width:130px;--d:.5s;--o:1.7s"><div><u>E</u>dit</div><div><u>V</u>iew</div><div><u>D</u>elete</div><div>E<u>x</u>port...</div><hr><div class="hi">Create <u>A</u>lbum</div></div>
+
+  <!-- step 10: export -->
+  <div class="ab menu pg" data-f="10" data-t="10" style="left:330px;top:250px;min-width:150px;--d:.2s;--o:.9s"><div>Remove <u>P</u>hoto</div><div><u>R</u>emove Page...</div><div><u>I</u>nsert Page</div><hr><div class="hi">E<u>x</u>port...</div></div>
+  <div class="ab dlg pg" data-f="10" data-t="10" style="left:200px;top:110px;width:370px;--d:.9s;--o:2.5s">
+    <h6>Export Album<span>✕</span></h6>
+    <div class="bd">
+      <div class="lab" style="margin-top:0">Output file</div>
+      <div style="display:flex;gap:6px"><span class="in" style="flex:1">D:\Books\Best of.pdf</span><span class="btn">Browse...</span></div>
+      <div class="lab">Paper size</div><div class="cb">A4 — album size</div>
+      <div class="lab">Resolution</div>
+      <div style="display:flex;gap:14px;align-items:center"><span class="ck" style="gap:4px"><i class="rd on"></i>High</span><span class="ck" style="gap:4px"><i class="rd"></i>Medium</span><span class="ck" style="gap:4px"><i class="rd"></i>Low</span></div>
+      <div class="brow"><span class="btn def hb" style="--d:2s">Export</span><span class="btn">Cancel</span></div>
+    </div>
+  </div>
+  <div class="ab dlg pg" data-f="10" data-t="10" style="left:230px;top:170px;width:300px;--d:2.5s;--o:4.1s">
+    <h6>Exporting Album<span>✕</span></h6>
+    <div class="bd">
+      <div>Page 3 of 3</div><div class="pb"><i style="animation:fill 1.3s 2.6s linear both"></i></div>
+      <div>Picture 3 of 3</div><div class="pb"><i style="animation:fill .45s 2.6s linear 3 both"></i></div>
+      <div class="brow" style="margin-top:0"><span class="btn">Cancel</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== Finale ===== -->
+<div class="ab fin fd" data-f="10" data-t="10" style="--d:4.1s">
+  <div class="ab cf" id="cf" style="inset:0"></div>
+  <h3>You win!</h3>
+  <div class="ab" style="left:180px;top:142px;width:440px;height:155px;transform:scale(1.158);transform-origin:0 0">
+    <div class="ab spr" style="left:0;top:0">
+      <div class="pw" style="left:0;box-shadow:0 8px 18px rgba(0,0,0,.35)"></div><div class="pw" style="left:190px;box-shadow:0 8px 18px rgba(0,0,0,.35)"></div>
+      <i class="ab p3" style="left:10px;top:10px;width:170px;height:114px"></i>
+      <i class="ab p1" style="left:200px;top:10px;width:82px;height:72px"></i>
+      <i class="ab p2" style="left:288px;top:10px;width:82px;height:72px"></i>
+      <div class="ta" style="left:200px;top:88px;width:170px;height:36px;border:0">Summer by the sea</div>
+    </div>
+  </div>
+  <p>Best of.pdf · 3 pages · ready to print</p>
+</div>
+
+</div>
+</div>
+
+<div class="side">
+  <div class="num" id="num">1</div>
+  <h2 id="ttl">Copy each camera into a folder</h2>
+  <p id="dsc"></p>
+  <div class="ctl"><button id="prev" type="button">Previous</button><button id="pp" type="button" aria-pressed="false">Pause</button><button id="next" type="button">Next</button></div>
+  <div id="bar"><i></i></div>
+</div>
+</div>
+
+<ol id="steps">
+<li><button type="button"><span>1</span><b>Copy each camera into a folder</b></button><i class="d">Give every camera, phone and action cam its own folder inside one source folder. Each top-level folder becomes one camera in PhotoMatic.</i></li>
+<li><button type="button"><span>2</span><b>Open PhotoMatic and create a project</b></button><i class="d">File › New (Ctrl+N), pick the Source Directory with Browse..., then save the project with File › Save As (Ctrl+Shift+S).</i></li>
+<li><button type="button"><span>3</span><b>Scan</b></button><i class="d">Project › Scan Directory finds every photo, one camera per folder. Generate MetaData then reads dates, sizes and GPS and fills the default collection.</i></li>
+<li><button type="button"><span>4</span><b>Set up paper sizes</b></button><i class="d">Edit › Paper Sizes... holds every paper an album can use: the standard A, B, C and US sizes, plus your own.</i></li>
+<li><button type="button"><span>5</span><b>Correct the time</b></button><i class="d">Project › Set Time Correction...: pick the same moment in two cameras and Accept. Every camera is lined up with the master camera's clock.</i></li>
+<li><button type="button"><span>6</span><b>Create a collection</b></button><i class="d">Edit › Add Collection... with a title and a shortcut key, then browse the Image Viewer and press the key on every keeper.</i></li>
+<li><button type="button"><span>7</span><b>Create an album</b></button><i class="d">Right-click the collection and choose Create Album. The new album opens docked in the main window.</i></li>
+<li data-ms="6000"><button type="button"><span>8</span><b>Album size and designs</b></button><i class="d">Choose paper size, orientation and double-sided in Properties, then turn on Design Mode and draw photo areas with Add Photo Area.</i></li>
+<li data-ms="6400"><button type="button"><span>9</span><b>Create the pages</b></button><i class="d">Back in Album mode: + Add Pages, give each spread a design, click an area to Select a photo for it, and add a text area for captions.</i></li>
+<li data-ms="8500"><button type="button"><span>10</span><b>Export and win</b></button><i class="d">Right-click the album and choose Export... to write a print-ready PDF. Your photo book is done.</i></li>
+</ol>
+<p class="note">Camera names, file names and photo counts in the scenes are examples.</p>
+</div></main>
+
+<script>{
+const st=document.getElementById('st'),vw=document.getElementById('vw'),bar=document.getElementById('bar'),pp=document.getElementById('pp');
+const num=document.getElementById('num'),ttl=document.getElementById('ttl'),dsc=document.getElementById('dsc');
+const list=[...document.querySelectorAll('#steps li')],els=[...st.querySelectorAll('[data-f]')];
+const calm=matchMedia('(prefers-reduced-motion: reduce)').matches;
+let s=1,play=!calm;
+
+const fit=new ResizeObserver(()=>{st.style.transform=`scale(${vw.clientWidth/800})`});
+fit.observe(vw);
+
+const cols=['#fff','#ffd400','#111','#7fd3ff'];
+document.getElementById('cf').innerHTML=Array.from({length:40},(_,i)=>`<i style="left:${(i*37)%100}%;background:${cols[i%4]};animation-delay:${(4.1+(i%10)*.22).toFixed(2)}s"></i>`).join('');
+
+function show(n){
+  s=(n+9)%10+1;
+  for(const e of els)e.hidden=true;
+  void st.offsetWidth;
+  for(const e of els){const f=+e.dataset.f,t=+(e.dataset.t||99);e.hidden=!(f<=s&&s<=t);e.classList.toggle('still',s!==f)}
+  const li=list[s-1];
+  list.forEach((l,i)=>{l.classList.toggle('on',i===s-1);l.querySelector('button').setAttribute('aria-current',i===s-1?'step':'false')});
+  num.textContent=s;ttl.textContent=li.querySelector('b').textContent;dsc.textContent=li.querySelector('.d').textContent;
+  bar.style.setProperty('--D',(li.dataset.ms||5600)+'ms');
+  bar.classList.remove('run');void bar.offsetWidth;bar.classList.add('run');
+}
+function setPlay(p){play=p;document.body.classList.toggle('paused',!p);pp.textContent=p?'Pause':'Play';pp.setAttribute('aria-pressed',String(!p))}
+
+bar.addEventListener('animationend',()=>show(s+1));
+pp.addEventListener('click',()=>setPlay(!play));
+document.getElementById('prev').addEventListener('click',()=>show(s-1));
+document.getElementById('next').addEventListener('click',()=>show(s+1));
+list.forEach((l,i)=>l.querySelector('button').addEventListener('click',()=>show(i+1)));
+addEventListener('keydown',e=>{
+  if(e.key==='ArrowRight')show(s+1);
+  else if(e.key==='ArrowLeft')show(s-1);
+  else if(e.key===' '&&!e.target.closest('button')){e.preventDefault();setPlay(!play)}
+});
+
+const h=window.claude?.hot;
+h?.snapshot?.(()=>({s}));
+const start=d=>{setPlay(play);show(d?.s||1)};
+h?.ready?h.ready(start):start(h?.data??{});
+}</script>
+</body>
+</html>

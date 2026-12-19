@@ -8,14 +8,19 @@ pub enum ShortcutAction {
     Save,
     SaveAs,
     CloseTab,
+    /// Help > How PhotoMatic Works (F1, Windows' standard help key).
+    Help,
 }
 
 /// Maps a virtual-key code and modifier state to the shortcut it represents, following the
-/// standard Windows accelerators (Ctrl+N/O/S, Ctrl+Shift+S). Kept independent of NWG's event
+/// standard Windows accelerators (Ctrl+N/O/S, Ctrl+Shift+S, F1). Kept independent of NWG's event
 /// system so it can be unit-tested without a window or message loop.
 pub fn resolve(key: u32, ctrl: bool, shift: bool) -> Option<ShortcutAction> {
     if !ctrl {
-        return None;
+        return match key {
+            nwg::keys::F1 if !shift => Some(ShortcutAction::Help),
+            _ => None,
+        };
     }
 
     match key {
@@ -60,6 +65,13 @@ mod tests {
     #[test]
     fn ctrl_w_is_close_tab() {
         assert_eq!(resolve(nwg::keys::_W, true, false), Some(ShortcutAction::CloseTab));
+    }
+
+    #[test]
+    fn f1_is_help() {
+        assert_eq!(resolve(nwg::keys::F1, false, false), Some(ShortcutAction::Help));
+        assert_eq!(resolve(nwg::keys::F1, true, false), None);
+        assert_eq!(resolve(nwg::keys::F1, false, true), None);
     }
 
     #[test]

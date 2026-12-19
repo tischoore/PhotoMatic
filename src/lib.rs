@@ -26,6 +26,7 @@ mod explorer;
 mod export;
 mod export_modal;
 mod export_progress_modal;
+mod help;
 mod image_cache;
 mod image_viewer;
 mod image_viewer_shortcuts;
