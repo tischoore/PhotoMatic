@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  PhotoMatic's Windows Installer package (WiX Toolset v5).
+
+  Build (see .github/workflows/release.yml):
+    wix build installer/PhotoMatic.wxs -arch x64 -d Version=1.2.3 -d ExePath=target/release/photomatic.exe -o photomatic.msi
+
+  Per-user install into %LOCALAPPDATA%\Programs\PhotoMatic (no admin rights, no UAC prompt).
+  RemoveFolder on %LOCALAPPDATA%\Programs only removes it if it is empty.
+  The UpgradeCode below must NEVER change: it is what lets a newer MSI find and replace the
+  installed version in place (MajorUpgrade). tests/installer.rs guards it.
+  User data in %APPDATA%\Tischer\PhotoMatic is never touched by install, upgrade or uninstall.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="PhotoMatic"
+           Manufacturer="Tischer"
+           Version="$(Version)"
+           UpgradeCode="FEE774C4-B641-4443-8070-E99C248034C0"
+           Scope="perUser"
+           Compressed="yes">
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of PhotoMatic is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="PhotoMaticIcon" SourceFile="Assets\PhotoMatic.ico" />
+    <Property Id="ARPPRODUCTICON" Value="PhotoMaticIcon" />
+
+    <!-- %LOCALAPPDATA%\Programs\PhotoMatic. Named explicitly: a pure per-user package does not
+         redirect ProgramFilesFolder, which would still point at C:\Program Files. -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="PhotoMatic" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main">
+      <Component Id="PhotoMaticExe" Directory="INSTALLFOLDER" Guid="8D1EC923-0187-484E-8AB0-4E53B05E0473">
+        <File Id="PhotoMaticExeFile" Source="$(ExePath)" Name="photomatic.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Tischer\PhotoMatic\Installer"
+                       Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveLocalProgramsFolder" Directory="LocalProgramsFolder" On="uninstall" />
+      </Component>
+
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+        <Shortcut Id="PhotoMaticShortcut"
+                  Name="PhotoMatic"
+                  Description="PhotoMatic"
+                  Target="[INSTALLFOLDER]photomatic.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="PhotoMaticIcon" />
+        <RegistryValue Root="HKCU" Key="Software\Tischer\PhotoMatic\Installer"
+                       Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

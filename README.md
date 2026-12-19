@@ -4,6 +4,7 @@ A native Windows desktop application written in Rust, using [native-windows-gui]
 
 ## Features
 
+- **Windows installer** — each release ships a per-user MSI (`photomatic-<version>-x64.msi`) that installs PhotoMatic into `%LOCALAPPDATA%\Programs\PhotoMatic` with a Start menu shortcut, without admin rights or a UAC prompt. Running a newer MSI upgrades the installed version in place (one entry in Add/Remove Programs, never two copies side by side); an older MSI refuses to downgrade. Install, upgrade and uninstall never touch your data in `%APPDATA%\Tischer\PhotoMatic`. See [Installing](#installing).
 - **Application icon** — `photomatic.exe` carries the PhotoMatic icon (`Assets/PhotoMatic.ico`, all of its image sizes), so Explorer, the taskbar, Alt+Tab and shortcuts show it.
 - **Windowed or full-screen** startup mode, based on a saved user preference (Edit > Settings...).
 - **Open last project at startup** — an option in Edit > Settings..., next to the window mode (off by default): when on, PhotoMatic reopens the most recent project (the top entry of File > Recent Projects) as it starts. If that file no longer exists, it starts with an empty project instead, without a message.
@@ -79,7 +80,13 @@ Open this folder in VS Code and press **F5** to build and launch under the debug
 
 ### Continuous integration and releases
 
-`.github/workflows/ci.yml` builds and runs `cargo test` on `windows-latest` for every push and pull request. `.github/workflows/release.yml` triggers on pushing a tag matching `v*` (e.g. `v1.0.0`): it builds `cargo build --release`, zips `photomatic.exe`, and publishes it to the repo's GitHub Releases page automatically — no separate portal setup is needed, since both workflows are defined entirely by these committed YAML files.
+`.github/workflows/ci.yml` builds and runs `cargo test` on `windows-latest` for every push and pull request. `.github/workflows/release.yml` publishes a GitHub release tagged `v<version>` containing the MSI installer and a zip of `photomatic.exe`. It runs when a push to `main` changes `version` in `Cargo.toml` (bump major, minor or patch to release; a `Cargo.toml` change that leaves the version alone, or a version whose tag already exists, releases nothing), or when started by hand from Actions > Release > Run workflow, which rebuilds the current version and replaces the files on its release. It runs `cargo test`, `cargo build --release`, then builds `installer/PhotoMatic.wxs` with the WiX Toolset v5 (`wix` .NET tool). The version must be a valid MSI version — plain `major.minor.patch`, major and minor at most 255, patch at most 65535, no `-beta` suffix — which `tests/installer.rs` checks.
+
+## Installing
+
+Download `photomatic-<version>-x64.msi` from the repo's GitHub Releases page and run it. It installs for the current user only, into `%LOCALAPPDATA%\Programs\PhotoMatic`, and adds PhotoMatic to the Start menu. To update, run the newer MSI: it replaces the installed version in place and keeps your library, settings and projects. Uninstall from Settings > Apps (Add/Remove Programs).
+
+The MSI is not code-signed, so Windows SmartScreen may warn the first time you run a downloaded copy: choose **More info** > **Run anyway**.
 
 ## Testing
 
@@ -165,3 +172,5 @@ See `CLAUDE.md` for this project's testing convention (every feature must ship w
 | `Assets/PhotoMatic.ico` | The application icon. |
 | `Assets/PhotoMatic.rc` | Win32 resource script that embeds `PhotoMatic.ico` as icon resource 1, the executable's icon. |
 | `tests/app_icon.rs` | Reads the icon resource back out of the built `photomatic.exe` and checks it carries every image from `Assets/PhotoMatic.ico`. |
+| `installer/PhotoMatic.wxs` | The WiX v5 source of the MSI installer: per-user scope, the fixed UpgradeCode and `MajorUpgrade` (in-place upgrade, no downgrade), `photomatic.exe`, a Start menu shortcut and the Add/Remove Programs icon. Version and exe path are passed in by `release.yml` (`-d Version=… -d ExePath=…`). |
+| `tests/installer.rs` | Checks the crate version is a valid MSI ProductVersion (`msi_product_version`) and that `PhotoMatic.wxs` keeps its UpgradeCode, `MajorUpgrade`, per-user scope and `%LOCALAPPDATA%\Programs` install folder. |
