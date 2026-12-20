@@ -64,6 +64,15 @@ mod tests {
     }
 
     #[test]
+    fn the_guide_explains_the_album_mouse_controls() {
+        assert!(GUIDE_HTML.contains("Mouse in Album mode"));
+        assert!(GUIDE_HTML.contains("<kbd>Alt</kbd>+click"));
+        assert!(GUIDE_HTML.contains("<kbd>Ctrl</kbd>+drag"));
+        assert!(GUIDE_HTML.contains("<kbd>Ctrl</kbd>+mouse wheel"));
+        assert!(GUIDE_HTML.contains("<th>Right-click</th>"));
+    }
+
+    #[test]
     fn the_guide_goes_in_a_photomatic_temp_folder() {
         let path = guide_path(Path::new(r"C:\Temp"));
         assert_eq!(path, PathBuf::from(r"C:\Temp\PhotoMatic\How PhotoMatic works.html"));

@@ -1238,6 +1238,29 @@ pub fn fill_press(areas: &[DesignAreaRecord], p: Point) -> Option<i64> {
     hit_test(areas, p)
 }
 
+/// What a left-button press on a photo area does in Album mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlbumClick {
+    /// Ctrl+press on a filled area: drag its photo inside the area.
+    PanPhoto,
+    /// Alt+press on an area: choose its photo in the Image Viewer.
+    PickPhoto,
+    /// Anything else: nothing happens, so a stray click never starts a pick.
+    Nothing,
+}
+
+/// Album mode's press on a photo area, from the modifier keys held and whether the area
+/// already holds a photo. Ctrl wins when both Ctrl and Alt are held.
+pub fn album_click(ctrl: bool, alt: bool, filled: bool) -> AlbumClick {
+    if ctrl {
+        if filled { AlbumClick::PanPhoto } else { AlbumClick::Nothing }
+    } else if alt {
+        AlbumClick::PickPhoto
+    } else {
+        AlbumClick::Nothing
+    }
+}
+
 /// How far a placed photo can be zoomed in, relative to just covering its area.
 pub const MAX_ZOOM: f64 = 10.0;
 
@@ -2514,6 +2537,21 @@ mod tests {
         assert_eq!(fill_press(&areas, (65.0, 65.0)), Some(2));
         assert_eq!(fill_press(&areas, (35.0, 35.0)), Some(1));
         assert_eq!(fill_press(&areas, (150.0, 150.0)), None);
+    }
+
+    #[test]
+    fn only_alt_click_picks_a_photo_in_album_mode() {
+        // A plain click does nothing, empty or filled.
+        assert_eq!(album_click(false, false, false), AlbumClick::Nothing);
+        assert_eq!(album_click(false, false, true), AlbumClick::Nothing);
+        // Alt+click picks, empty or filled (replacing the photo).
+        assert_eq!(album_click(false, true, false), AlbumClick::PickPhoto);
+        assert_eq!(album_click(false, true, true), AlbumClick::PickPhoto);
+        // Ctrl+click pans a filled area's photo and does nothing on an empty one, Alt or not.
+        assert_eq!(album_click(true, false, true), AlbumClick::PanPhoto);
+        assert_eq!(album_click(true, true, true), AlbumClick::PanPhoto);
+        assert_eq!(album_click(true, false, false), AlbumClick::Nothing);
+        assert_eq!(album_click(true, true, false), AlbumClick::Nothing);
     }
 
     #[test]

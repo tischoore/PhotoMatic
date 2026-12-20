@@ -256,6 +256,8 @@ pub struct AlbumView {
     /// Album mode: the photo area (and page/spread, by first page) waiting for a photo from the
     /// Image Viewer's Select.
     pending_pick: Cell<Option<(i64, i64)>>,
+    /// Set by an Alt+click on the canvas, so releasing Alt afterwards doesn't open the menu bar.
+    alt_clicked: Cell<bool>,
     /// The filled photo area the canvas's context menu (Remove Photo) was opened on.
     area_context: Cell<Option<i64>>,
     /// Set while the popup's colour dialog is open, so the popup stays open behind it.
@@ -1268,7 +1270,7 @@ impl AlbumView {
         self.apply_effect(effect);
     }
 
-    fn canvas_mouse_down(&self, hwnd: HWND, x: i32, y: i32, ctrl: bool, shift: bool) {
+    fn canvas_mouse_down(&self, hwnd: HWND, x: i32, y: i32, ctrl: bool, shift: bool, alt: bool) {
         unsafe {
             winapi::um::winuser::SetFocus(hwnd);
         }
@@ -1280,22 +1282,28 @@ impl AlbumView {
                 return;
             }
             self.select_text(None);
-            if ctrl {
-                // Ctrl+press on a filled area moves its photo; on an empty one it does nothing.
-                if let Some((area, here)) = self.filled_area_at(x, y) {
-                    let crop = album_designs::photo_crop(&self.photo_on(area, here.first_page).expect("filled"));
-                    self.photo_pan.set(Some(PhotoPan { area, first_page: here.first_page, start_px: (x, y), start: crop }));
+            if alt {
+                self.alt_clicked.set(true);
+            }
+            let Some((id, here)) = self.area_at(x, y) else { return };
+            let filled = self.photo_on(id, here.first_page).is_some();
+            match album_designs::album_click(ctrl, alt, filled) {
+                // Ctrl+press on a filled area moves its photo.
+                album_designs::AlbumClick::PanPhoto => {
+                    let crop = album_designs::photo_crop(&self.photo_on(id, here.first_page).expect("filled"));
+                    self.photo_pan.set(Some(PhotoPan { area: id, first_page: here.first_page, start_px: (x, y), start: crop }));
                     unsafe {
                         winapi::um::winuser::SetCapture(hwnd);
                     }
                 }
-                return;
-            }
-            if let Some((id, here)) = self.area_at(x, y) {
-                self.pending_pick.set(Some((id, here.first_page)));
-                self.invalidate_canvas();
-                self.refresh_toolbar();
-                self.emit(AlbumEvent::PickPhoto);
+                // Alt+press on an area chooses its photo in the Image Viewer.
+                album_designs::AlbumClick::PickPhoto => {
+                    self.pending_pick.set(Some((id, here.first_page)));
+                    self.invalidate_canvas();
+                    self.refresh_toolbar();
+                    self.emit(AlbumEvent::PickPhoto);
+                }
+                album_designs::AlbumClick::Nothing => {}
             }
             return;
         }
@@ -1407,7 +1415,7 @@ impl AlbumView {
                 winapi::um::winuser::IDC_IBEAM
             } else if self.photo_pan.get().is_some() || (ctrl && self.filled_area_at(pt.x, pt.y).is_some()) {
                 IDC_SIZEALL
-            } else if self.area_at(pt.x, pt.y).is_some() {
+            } else if keyboard::key_down(winapi::um::winuser::VK_MENU) && self.area_at(pt.x, pt.y).is_some() {
                 winapi::um::winuser::IDC_HAND
             } else {
                 return false;
@@ -2240,7 +2248,13 @@ impl AlbumView {
             let areas = self.areas.borrow();
             let filled = album_designs::filled_count(&areas, &self.photos.borrow(), here.first_page);
             let text = album_designs::fill_status_text(label.as_deref(), areas.len(), filled);
-            return if filled > 0 { format!("{text} \u{2014} Ctrl+drag moves a photo, Ctrl+wheel zooms it") } else { text };
+            return if filled > 0 {
+                format!("{text} \u{2014} Alt+click chooses a photo, Ctrl+drag moves it, Ctrl+wheel zooms it")
+            } else if areas.is_empty() {
+                text
+            } else {
+                format!("{text} \u{2014} Alt+click an area to choose its photo")
+            };
         }
         match here.design {
             None => "Click \u{201C}+ New Design\u{201D} to add a design".to_string(),
@@ -2508,7 +2522,10 @@ impl AlbumView {
                 let album = weak.upgrade()?;
                 let (x, y) = ((l & 0xFFFF) as u16 as i16 as i32, ((l >> 16) & 0xFFFF) as u16 as i16 as i32);
                 match msg {
-                    WM_LBUTTONDOWN => album.canvas_mouse_down(hwnd, x, y, w & MK_CONTROL != 0, w & MK_SHIFT != 0),
+                    WM_LBUTTONDOWN => {
+                        let alt = keyboard::key_down(winapi::um::winuser::VK_MENU);
+                        album.canvas_mouse_down(hwnd, x, y, w & MK_CONTROL != 0, w & MK_SHIFT != 0, alt)
+                    }
                     WM_MOUSEMOVE => album.canvas_mouse_move(x, y),
                     WM_LBUTTONUP => album.canvas_mouse_up(),
                     WM_RBUTTONUP => album.canvas_context_menu(x, y),
@@ -2535,6 +2552,12 @@ impl AlbumView {
                     }
                 }
                 Some(0)
+            }
+            // Releasing Alt after an Alt+click picked a photo: swallowed, so the menu bar doesn't
+            // take the keyboard as it would after a lone press of Alt.
+            winapi::um::winuser::WM_SYSKEYUP if w as i32 == winapi::um::winuser::VK_MENU => {
+                let album = weak.upgrade()?;
+                album.alt_clicked.replace(false).then_some(0)
             }
             // Ctrl+wheel zooms the photo under the pointer (Album mode); anything else scrolls on.
             WM_MOUSEWHEEL => {
