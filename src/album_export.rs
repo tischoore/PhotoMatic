@@ -7,7 +7,7 @@
 //! writer (`pdf`).
 //!
 //! Every page is drawn as the Album canvas draws it in Album mode — photos cropped into their
-//! (rotated, rounded) areas, borders over them, text areas on top — without the on-screen guides
+//! (rotated, rounded) areas, each area's border over its own photo, text areas on top — without the on-screen guides
 //! (safe margins, area outlines and letters, page numbers). A spread design is drawn whole on
 //! both of its pages, shifted by a page width on the right-hand one; the page box cuts it.
 
@@ -659,11 +659,8 @@ fn write_pdf(
                 state.picture += 1;
                 progress(state);
             }
-        }
-        // Borders over every photo: each is centred on its area's edge, so its outside half
-        // lies over a touching neighbour's photo.
-        for area in &areas {
-            draw_border(&mut c, area, area_radii(&areas, area));
+            // The border right over its own photo, so an area on a higher layer covers it.
+            draw_border(&mut c, area, radii);
         }
         for text in album_text::text_on_page(&snapshot.text_areas, plan.first_page) {
             draw_text(&mut c, text, &text_outline(text));

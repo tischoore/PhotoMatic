@@ -845,9 +845,9 @@ mod tests {
     }
 
     #[test]
-    fn borders_are_drawn_over_every_photo_on_the_page() {
+    fn each_border_is_drawn_at_its_areas_layer() {
         init_com();
-        let dir = temp_dir("borders_on_top");
+        let dir = temp_dir("borders_layered");
         write_test_jpeg(&dir.join("a.jpg"), (64, 48));
         let mut snapshot = snapshot(&dir);
         // Two bordered areas side by side, each holding the photo, on a one-page album.
@@ -862,9 +862,12 @@ mod tests {
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
         let bytes = std::fs::read(&output).unwrap();
         let text = String::from_utf8_lossy(&bytes);
-        let last_image = text.rfind(" Do").expect("the photos are drawn");
-        let first_border = text.find("f*").expect("the borders are drawn");
-        assert!(last_image < first_border, "a border was drawn before a photo");
+        // Photo, its border, then the higher layer's photo over it and that one's border.
+        let (first_image, last_image) = (text.find(" Do").expect("the photos are drawn"), text.rfind(" Do").unwrap());
+        let (first_border, last_border) = (text.find("f*").expect("the borders are drawn"), text.rfind("f*").unwrap());
+        assert!(first_image < first_border, "the lower area's border comes after its photo");
+        assert!(first_border < last_image, "the higher area's photo covers the lower area's border");
+        assert!(last_image < last_border, "the higher area's border comes after its photo");
         assert_eq!(text.matches("f*").count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }

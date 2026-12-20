@@ -2874,17 +2874,14 @@ impl AlbumView {
                 (area, g, editing, design_radii(&geoms, area, &g))
             })
             .collect();
-        // Photos first, then every border over them all (a border is centred on its area's
-        // edge, so its outside half lies over a touching neighbour's photo), then the green
-        // outlines and letters on top.
-        if let Some(page) = fill_page {
-            for (area, g, _, radii) in &drawn {
+        // Each area's photo and then its border, furthest back first, so an area on a higher
+        // layer covers a lower one's border; then the green outlines and letters on top.
+        for (area, g, _, radii) in &drawn {
+            if let Some(page) = fill_page {
                 if let Some(photo) = album_designs::photo_for(&self.photos.borrow(), page, area.id).cloned() {
                     self.draw_photo(dc, &photo, g, *radii, origin, layout.scale);
                 }
             }
-        }
-        for (area, g, _, radii) in &drawn {
             fill_border(dc, g, area, *radii, &to_px);
         }
         for (area, g, editing, radii) in drawn {
@@ -3301,8 +3298,6 @@ impl AlbumView {
                         with_pen_style(mem, AREA_COLOR, 1, PS_SOLID as i32, || polygon(mem, &outline));
                     }
                 }
-            }
-            for (area, g, radii) in &drawn {
                 fill_border(mem, g, area, *radii, &to_px);
             }
             if let Some(page) = first_page {
