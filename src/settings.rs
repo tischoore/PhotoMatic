@@ -8,7 +8,16 @@ use crate::library::LibraryDb;
 /// How many projects File > Recent Projects remembers.
 pub const MAX_RECENT_PROJECTS: usize = 5;
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+/// The Snap distance setting's default (mm): what a 10 mm safe margin gave before it was a setting.
+pub const DEFAULT_SNAP_DISTANCE_MM: f64 = 1.0;
+/// The largest Snap distance the Settings dialog accepts (mm).
+pub const MAX_SNAP_DISTANCE_MM: f64 = 20.0;
+
+fn default_snap_distance() -> f64 {
+    DEFAULT_SNAP_DISTANCE_MM
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AppConfig {
     pub fullscreen: bool,
     /// Project files most recently loaded or saved, newest first, at most
@@ -23,6 +32,38 @@ pub struct AppConfig {
     /// `recent_projects` existed. Read only by the one-time import, to seed `recent_projects`.
     #[serde(default)]
     recent_path: Option<PathBuf>,
+    /// How close (mm) a photo or text area's edge must come to a line (page edge, margin,
+    /// another area) to snap to it, in every album (Settings dialog); 0 turns snapping off.
+    #[serde(default = "default_snap_distance")]
+    pub snap_distance_mm: f64,
+}
+
+impl Default for AppConfig {
+    fn default() -> AppConfig {
+        AppConfig {
+            fullscreen: false,
+            recent_projects: Vec::new(),
+            open_last_project: false,
+            recent_path: None,
+            snap_distance_mm: DEFAULT_SNAP_DISTANCE_MM,
+        }
+    }
+}
+
+/// The Settings dialog's Snap distance box: a number of mm from 0 to `MAX_SNAP_DISTANCE_MM`,
+/// with a comma or a dot as the decimal separator.
+pub fn parse_snap_distance(text: &str) -> Option<f64> {
+    let value: f64 = text.trim().replace(',', ".").parse().ok()?;
+    (value.is_finite() && (0.0..=MAX_SNAP_DISTANCE_MM).contains(&value)).then_some(value)
+}
+
+/// A snap distance as the Settings dialog shows it: whole numbers without decimals.
+pub fn format_snap_distance(mm: f64) -> String {
+    if mm.fract() == 0.0 {
+        format!("{}", mm as i64)
+    } else {
+        format!("{mm}")
+    }
 }
 
 /// Moves `path` to the front of `list` (adding it if new), dropping any other entry for the
@@ -55,6 +96,7 @@ pub fn startup_project(config: &AppConfig) -> Option<&Path> {
 /// Library keys for `AppConfig`'s settings.
 const KEY_FULLSCREEN: &str = "fullscreen";
 const KEY_OPEN_LAST_PROJECT: &str = "open_last_project";
+const KEY_SNAP_DISTANCE: &str = "snap_distance_mm";
 
 /// PhotoMatic's folder under `%APPDATA%` (`Tischer\PhotoMatic`). Resolved by hand (rather than
 /// via the cross-platform `directories` crate) because that crate's `dirs-sys` dependency pulls
@@ -98,6 +140,7 @@ fn read(db: &LibraryDb) -> Result<AppConfig, DbError> {
         fullscreen: db.get_bool(KEY_FULLSCREEN, false)?,
         open_last_project: db.get_bool(KEY_OPEN_LAST_PROJECT, false)?,
         recent_projects: db.recent_projects()?,
+        snap_distance_mm: db.get_setting(KEY_SNAP_DISTANCE)?.and_then(|v| parse_snap_distance(&v)).unwrap_or(DEFAULT_SNAP_DISTANCE_MM),
         ..Default::default()
     })
 }
@@ -105,6 +148,7 @@ fn read(db: &LibraryDb) -> Result<AppConfig, DbError> {
 fn write(db: &mut LibraryDb, config: &AppConfig) -> Result<(), DbError> {
     db.set_bool(KEY_FULLSCREEN, config.fullscreen)?;
     db.set_bool(KEY_OPEN_LAST_PROJECT, config.open_last_project)?;
+    db.set_setting(KEY_SNAP_DISTANCE, &config.snap_distance_mm.to_string())?;
     db.set_recent_projects(&config.recent_projects)
 }
 
@@ -154,6 +198,7 @@ mod tests {
             fullscreen: true,
             recent_projects: paths(&[r"C:\projects\demo.json", r"D:\other.json"]),
             open_last_project: true,
+            snap_distance_mm: 2.5,
             ..Default::default()
         };
 
@@ -166,6 +211,29 @@ mod tests {
     fn an_empty_library_gives_the_defaults() {
         let db = LibraryDb::open_in_memory().unwrap();
         assert_eq!(read(&db).unwrap(), AppConfig::default());
+    }
+
+    #[test]
+    fn the_snap_distance_defaults_to_one_mm() {
+        assert_eq!(AppConfig::default().snap_distance_mm, 1.0);
+        // An unreadable stored value falls back to the default.
+        let db = LibraryDb::open_in_memory().unwrap();
+        db.set_setting(KEY_SNAP_DISTANCE, "lots").unwrap();
+        assert_eq!(read(&db).unwrap().snap_distance_mm, 1.0);
+    }
+
+    #[test]
+    fn the_snap_distance_box_accepts_0_to_20_mm() {
+        assert_eq!(parse_snap_distance("1"), Some(1.0));
+        assert_eq!(parse_snap_distance(" 2,5 "), Some(2.5));
+        assert_eq!(parse_snap_distance("0"), Some(0.0));
+        assert_eq!(parse_snap_distance("20"), Some(20.0));
+        assert_eq!(parse_snap_distance("20.1"), None);
+        assert_eq!(parse_snap_distance("-1"), None);
+        assert_eq!(parse_snap_distance("abc"), None);
+        assert_eq!(parse_snap_distance(""), None);
+        assert_eq!(format_snap_distance(1.0), "1");
+        assert_eq!(format_snap_distance(2.5), "2.5");
     }
 
     #[test]

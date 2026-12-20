@@ -90,6 +90,8 @@ pub const PAPER_SIZES_CLOSE: &str = "&Close";
 pub const SETTINGS_WINDOWED: &str = "&Windowed";
 pub const SETTINGS_FULLSCREEN: &str = "&Full screen";
 pub const SETTINGS_OPEN_LAST_PROJECT: &str = "&Open last project at startup";
+/// The Settings dialog's Snap distance box's caption (its mnemonic focuses the box).
+pub const SETTINGS_SNAP_DISTANCE: &str = "&Snap distance (mm):";
 pub const SETTINGS_ACCEPT: &str = "&Accept";
 pub const SETTINGS_CANCEL: &str = "&Cancel";
 
@@ -431,7 +433,7 @@ mod tests {
 
     #[test]
     fn settings_dialog_mnemonics_are_unique() {
-        let labels = [SETTINGS_WINDOWED, SETTINGS_FULLSCREEN, SETTINGS_OPEN_LAST_PROJECT, SETTINGS_ACCEPT, SETTINGS_CANCEL];
+        let labels = [SETTINGS_WINDOWED, SETTINGS_FULLSCREEN, SETTINGS_OPEN_LAST_PROJECT, SETTINGS_SNAP_DISTANCE, SETTINGS_ACCEPT, SETTINGS_CANCEL];
         assert!(duplicates(&labels).is_empty());
     }
 

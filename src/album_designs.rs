@@ -241,12 +241,6 @@ pub struct SnapTargets {
     pub ys: Vec<f64>,
 }
 
-/// How close (mm) an edge must come to a line to snap: a tenth of the safe margin (1 mm at the
-/// default 10 mm); no snapping when the margin is 0.
-pub fn snap_threshold(margin_mm: f64) -> f64 {
-    (margin_mm / 10.0).max(0.0)
-}
-
 /// Every line a design's areas snap to: each page's edges (the gutter included), each page's
 /// safe-margin lines, and the bounding-box edges of the design's other areas (all but
 /// `except`, the area being moved). The canvas builds the same lines from its `Context`'s
@@ -292,6 +286,26 @@ fn nearest(v: f64, lines: &[f64], threshold: f64) -> Option<f64> {
 /// `p` with each coordinate snapped to the nearest line within `threshold` — a drawn corner.
 pub fn snap_point(p: Point, t: &SnapTargets, threshold: f64) -> Point {
     (nearest(p.0, &t.xs, threshold).unwrap_or(p.0), nearest(p.1, &t.ys, threshold).unwrap_or(p.1))
+}
+
+/// The snap guides for box `b`: the edges of `others` (the other photo areas) that `b`'s edges
+/// lie on — vertical guides (x) where `b`'s left or right edge meets another area's left or
+/// right edge, horizontal guides (y) likewise for top and bottom. Page edges and margins are
+/// not guides; each line appears once.
+pub fn area_guides(b: MmRect, others: &[MmRect]) -> SnapTargets {
+    let mut t = SnapTargets::default();
+    let add = |lines: &mut Vec<f64>, edges: [f64; 2], candidates: [f64; 2]| {
+        for c in candidates {
+            if edges.iter().any(|e| (e - c).abs() <= EPSILON) && !lines.iter().any(|l| (l - c).abs() <= EPSILON) {
+                lines.push(c);
+            }
+        }
+    };
+    for o in others {
+        add(&mut t.xs, [b.left, b.right], [o.left, o.right]);
+        add(&mut t.ys, [b.top, b.bottom], [o.top, o.bottom]);
+    }
+    t
 }
 
 /// The shift that snaps a moving box's nearest edge to a line, per axis (0 where nothing is in
@@ -987,12 +1001,15 @@ pub struct Context {
     pub selected: Option<i64>,
     /// How close (mm) a press must come to a handle to grab it.
     pub handle_tolerance_mm: f64,
+    /// How close (mm) an edge must come to a line to snap (the global Snap distance setting);
+    /// 0 turns snapping off.
+    pub snap_mm: f64,
 }
 
 impl Context {
     /// Design mode's context: the design's photo areas are the shapes.
-    pub fn for_areas(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, areas: &[DesignAreaRecord]) -> Context {
-        Context { kind, page_mm, margin_mm, shapes: area_shapes(areas), snap_boxes: Vec::new(), selected: None, handle_tolerance_mm: 0.0 }
+    pub fn for_areas(kind: DesignKind, page_mm: (f64, f64), margin_mm: f64, snap_mm: f64, areas: &[DesignAreaRecord]) -> Context {
+        Context { kind, page_mm, margin_mm, shapes: area_shapes(areas), snap_boxes: Vec::new(), selected: None, handle_tolerance_mm: 0.0, snap_mm }
     }
 
     /// This context with shape `selected`'s handles grabbable within `tolerance_mm`.
@@ -1011,7 +1028,25 @@ impl Context {
     }
 
     fn threshold(&self) -> f64 {
-        snap_threshold(self.margin_mm)
+        self.snap_mm.max(0.0)
+    }
+
+    /// The snap guides to draw for `tool`: where the area being drawn, moved or resized (an
+    /// unturned one only, as only those snap their edges) lines up with the other shapes and
+    /// snap boxes (`area_guides`). None for any other tool.
+    pub fn guides(&self, tool: Tool) -> SnapTargets {
+        let (b, except) = match tool {
+            Tool::Drawing { anchor, corner } => (
+                MmRect { left: anchor.0.min(corner.0), top: anchor.1.min(corner.1), right: anchor.0.max(corner.0), bottom: anchor.1.max(corner.1) },
+                None,
+            ),
+            Tool::Moving { id, current, .. } => (current.bounding_box(), Some(id)),
+            Tool::Resizing { id, current, .. } if is_unturned(&current) => (current.bounding_box(), Some(id)),
+            _ => return SnapTargets::default(),
+        };
+        let mut others: Vec<MmRect> = self.shapes.iter().filter(|s| Some(s.id) != except).map(|s| s.geom.bounding_box()).collect();
+        others.extend(self.snap_boxes.iter().copied());
+        area_guides(b, &others)
     }
 
     fn corner(&self, p: Point) -> Point {
@@ -1556,10 +1591,38 @@ mod tests {
     // ---- snapping ----
 
     #[test]
-    fn the_snap_distance_is_a_tenth_of_the_margin() {
-        assert_eq!(snap_threshold(10.0), 1.0);
-        assert_eq!(snap_threshold(25.0), 2.5);
-        assert_eq!(snap_threshold(0.0), 0.0);
+    fn the_snap_distance_comes_from_the_setting_not_the_margin() {
+        let areas = vec![area(1, (100.0, 100.0), (20.0, 20.0), 1, 0)];
+        // A 25 mm margin no longer widens the reach: 1.5 mm off doesn't snap at 1 mm…
+        let c = Context::for_areas(DesignKind::Page, A4, 25.0, 1.0, &areas);
+        let (tool, _) = press(Tool::AddArmed, &c, (50.0, 50.0), false, false);
+        let (tool, _) = drag(tool, &c, (50.0, 88.5));
+        assert!(matches!(tool, Tool::Drawing { corner, .. } if close(corner, (50.0, 88.5))));
+        // …but does at a 2 mm snap distance (to the other area's top edge at 90).
+        let c = Context { snap_mm: 2.0, ..c };
+        let (tool, _) = drag(tool, &c, (50.0, 88.5));
+        assert!(matches!(tool, Tool::Drawing { corner, .. } if close(corner, (50.0, 90.0))));
+        // 0 turns snapping off.
+        let c = Context { snap_mm: 0.0, ..c };
+        let (tool, _) = drag(tool, &c, (50.0, 89.9));
+        assert!(matches!(tool, Tool::Drawing { corner, .. } if close(corner, (50.0, 89.9))));
+    }
+
+    #[test]
+    fn area_guides_are_the_other_areas_edges_a_box_lies_on() {
+        let others = [MmRect { left: 10.0, top: 20.0, right: 50.0, bottom: 60.0 }, MmRect { left: 50.0, top: 100.0, right: 80.0, bottom: 120.0 }];
+        // Left edge on the first's right edge (and the second's left — the same line, once);
+        // bottom edge on the first's top edge.
+        let t = area_guides(MmRect { left: 50.0, top: 0.0, right: 70.0, bottom: 20.0 }, &others);
+        assert_eq!(t.xs, vec![50.0]);
+        assert_eq!(t.ys, vec![20.0]);
+        // Close but not on a line: no guides.
+        let t = area_guides(MmRect { left: 50.4, top: 0.0, right: 70.0, bottom: 19.6 }, &others);
+        assert_eq!(t, SnapTargets::default());
+        // Both edges on lines of different areas.
+        let t = area_guides(MmRect { left: 10.0, top: 30.0, right: 80.0, bottom: 120.0 }, &others);
+        assert_eq!(t.xs, vec![10.0, 80.0]);
+        assert_eq!(t.ys, vec![120.0]);
     }
 
     #[test]
@@ -1597,9 +1660,9 @@ mod tests {
     }
 
     #[test]
-    fn no_snapping_with_a_zero_margin() {
+    fn no_snapping_with_a_zero_snap_distance() {
         let t = snap_targets(DesignKind::Page, A4, 0.0, &[], None);
-        assert_eq!(snap_point((0.3, 0.3), &t, snap_threshold(0.0)), (0.3, 0.3));
+        assert_eq!(snap_point((0.3, 0.3), &t, 0.0), (0.3, 0.3));
     }
 
     #[test]
@@ -1831,7 +1894,7 @@ mod tests {
     // ---- interaction ----
 
     fn ctx(areas: &[DesignAreaRecord]) -> Context {
-        Context::for_areas(DesignKind::Spread, A4, 10.0, areas)
+        Context::for_areas(DesignKind::Spread, A4, 10.0, 1.0, areas)
     }
 
     // ---- resizing ----
@@ -2314,12 +2377,65 @@ mod tests {
             snap_boxes: vec![MmRect { left: 120.0, top: 150.0, right: 180.0, bottom: 200.0 }],
             selected: None,
             handle_tolerance_mm: 0.0,
+            snap_mm: 1.0,
         };
         let (tool, _) = press(Tool::Idle, &c, (100.0, 100.0), true, false);
         // Right edge lands at 119.4, within 1 mm of the box's left edge at 120.
         let (tool, _) = drag(tool, &c, (109.4, 100.0));
         let Tool::Moving { current, .. } = tool else { panic!() };
         assert!(close(current.center, (110.0, 100.0)), "{:?}", current.center);
+    }
+
+    #[test]
+    fn guides_show_where_a_drawn_area_lines_up_with_another() {
+        let areas = vec![area(1, (60.0, 60.0), (40.0, 40.0), 1, 0)]; // 40..80 both ways
+        let c = Context::for_areas(DesignKind::Page, A4, 10.0, 1.0, &areas);
+        let t = c.guides(Tool::Drawing { anchor: (100.0, 40.0), corner: (130.0, 70.0) });
+        assert_eq!(t.xs, Vec::<f64>::new());
+        assert_eq!(t.ys, vec![40.0]);
+        // No guides while idle or armed.
+        assert_eq!(c.guides(Tool::AddArmed), SnapTargets::default());
+        assert_eq!(c.guides(Tool::Idle), SnapTargets::default());
+    }
+
+    #[test]
+    fn a_moved_area_gets_guides_from_the_others_not_itself() {
+        let areas = vec![area(1, (60.0, 60.0), (40.0, 40.0), 1, 0), area(2, (150.0, 150.0), (20.0, 20.0), 2, 1)];
+        let c = Context::for_areas(DesignKind::Page, A4, 10.0, 1.0, &areas);
+        // Area 1, unmoved, would line up with itself everywhere: no guides.
+        let own = geom(&areas[0]);
+        assert_eq!(c.guides(Tool::Moving { id: 1, grab: (0.0, 0.0), current: own, armed: false }), SnapTargets::default());
+        // Moved so its right edge (160) meets area 2's right edge.
+        let moved = Geom { center: (140.0, 60.0), ..own };
+        let t = c.guides(Tool::Moving { id: 1, grab: (0.0, 0.0), current: moved, armed: false });
+        assert_eq!(t.xs, vec![160.0]);
+        assert!(t.ys.is_empty());
+    }
+
+    #[test]
+    fn a_turned_area_being_resized_gets_no_guides() {
+        let areas = vec![area(1, (60.0, 60.0), (40.0, 40.0), 1, 0), area(2, (150.0, 60.0), (20.0, 40.0), 2, 1)];
+        let c = Context::for_areas(DesignKind::Page, A4, 10.0, 1.0, &areas);
+        let straight = geom(&areas[0]);
+        let t = c.guides(Tool::Resizing { id: 1, handle: ResizeHandle::E, start: straight, current: straight, armed: false });
+        assert_eq!(t.ys, vec![40.0, 80.0]);
+        let turned = Geom { rotation_deg: 30.0, ..straight };
+        let t = c.guides(Tool::Resizing { id: 1, handle: ResizeHandle::E, start: turned, current: turned, armed: false });
+        assert_eq!(t, SnapTargets::default());
+    }
+
+    #[test]
+    fn on_a_spread_guides_cross_from_one_page_to_the_other() {
+        // An area on the left page; one drawn on the right page lines up with its top.
+        let areas = vec![area(1, (60.0, 60.0), (40.0, 40.0), 1, 0)];
+        let c = Context::for_areas(DesignKind::Spread, A4, 10.0, 1.0, &areas);
+        // Drawing near (within the snap distance) snaps the corner onto the other area's top…
+        let (tool, _) = press(Tool::AddArmed, &c, (300.0, 100.0), false, false);
+        let (tool, _) = drag(tool, &c, (350.0, 40.6));
+        let Tool::Drawing { corner, .. } = tool else { panic!() };
+        assert!(close(corner, (350.0, 40.0)), "{corner:?}");
+        // …and that line is a guide.
+        assert_eq!(c.guides(tool).ys, vec![40.0]);
     }
 
     #[test]

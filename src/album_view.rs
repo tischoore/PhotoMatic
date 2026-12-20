@@ -65,7 +65,8 @@ const INFO_HEIGHT: f32 = 36.0;
 const HANDLE_PX: i32 = 7;
 /// How far (pixels) from a handle's centre a press still grabs it.
 const HANDLE_GRAB_PX: f64 = 5.0;
-/// The dashed outline on the areas whose width or height a resized area matches.
+/// The snap guides' colour: the full-length lines where an area lines up with another, and the
+/// dashed outline on the areas whose width or height a resized area matches.
 const SNAP_GUIDE_COLOR: (u8, u8, u8) = (0, 120, 215);
 
 /// The Designs strip never shrinks below about one row of thumbnails.
@@ -256,6 +257,9 @@ pub struct AlbumView {
     /// Album mode: the photo area (and page/spread, by first page) waiting for a photo from the
     /// Image Viewer's Select.
     pending_pick: Cell<Option<(i64, i64)>>,
+    /// How close (mm) an edge must come to a line to snap: the global Snap distance setting
+    /// (`set_snap_distance`; `App` sets it when the window is built and when Settings changes).
+    snap_mm: Cell<f64>,
     /// Set by an Alt+click on the canvas, so releasing Alt afterwards doesn't open the menu bar.
     alt_clicked: Cell<bool>,
     /// The filled photo area the canvas's context menu (Remove Photo) was opened on.
@@ -812,6 +816,11 @@ impl AlbumView {
         self.album.borrow().clone()
     }
 
+    pub fn set_snap_distance(&self, mm: f64) {
+        self.snap_mm.set(mm.max(0.0));
+        self.invalidate_canvas();
+    }
+
     pub fn set_docked(&self, docked: bool) {
         self.docked.set(docked);
         set_status_bar_visible(&self.status_bar, !docked);
@@ -1263,7 +1272,7 @@ impl AlbumView {
         let Some((layout, here)) = self.canvas_geometry() else { return };
         let p = album_designs::px_to_mm(album_designs::design_origin_px(&layout), layout.scale, (x as f64, y as f64));
         let selected = self.selected_area.get().filter(|_| self.mode.get() == AlbumMode::Design);
-        let ctx = Context::for_areas(here.kind, here.page_mm, here.album.margin_mm, &self.areas.borrow())
+        let ctx = Context::for_areas(here.kind, here.page_mm, here.album.margin_mm, self.snap_mm.get(), &self.areas.borrow())
             .with_selection(selected, HANDLE_GRAB_PX / layout.scale.max(1e-9));
         let (tool, effect) = step(self.tool.get(), &ctx, p);
         self.tool.set(tool);
@@ -2951,6 +2960,29 @@ impl AlbumView {
             }
             _ => {}
         }
+        // Snap guides (Design mode): full-length blue lines, like the red safe-margin lines,
+        // where the area being drawn, moved or resized lines up with another photo area —
+        // horizontal ones across every shown page, so on a spread they cross both.
+        if self.mode.get() == AlbumMode::Design {
+            if let Some(here) = self.here() {
+                let ctx = Context::for_areas(here.kind, here.page_mm, here.album.margin_mm, self.snap_mm.get(), &areas);
+                let guides = ctx.guides(tool);
+                let left = layout.pages.iter().map(|(_, r)| r.left).min().unwrap_or(layout.spread.left);
+                let right = layout.pages.iter().map(|(_, r)| r.right).max().unwrap_or(layout.spread.right);
+                let top = layout.pages.iter().map(|(_, r)| r.top).min().unwrap_or(layout.spread.top);
+                let bottom = layout.pages.iter().map(|(_, r)| r.bottom).max().unwrap_or(layout.spread.bottom);
+                with_pen(dc, SNAP_GUIDE_COLOR, || {
+                    for &x in &guides.xs {
+                        let (px, _) = to_px((x, 0.0));
+                        line(dc, (px, top), (px, bottom));
+                    }
+                    for &y in &guides.ys {
+                        let (_, py) = to_px((0.0, y));
+                        line(dc, (left, py), (right, py));
+                    }
+                });
+            }
+        }
         // The selected area's resize handles (Design mode), where it is drawn now.
         if self.mode.get() == AlbumMode::Design {
             if let Some((_, g)) = self.selected_area.get().and_then(|id| geoms.iter().find(|(gid, _)| *gid == id)) {
@@ -3753,7 +3785,12 @@ impl AlbumView {
         let (layout, here) = self.canvas_geometry()?;
         let shapes = album_text::text_shapes(&self.text_areas.borrow(), here.first_page);
         let snap_boxes = self.areas.borrow().iter().map(|a| album_designs::geom(a).bounding_box()).collect();
-        let ctx = Context { kind: here.kind, page_mm: here.page_mm, margin_mm: here.album.margin_mm, shapes, snap_boxes, selected: None, handle_tolerance_mm: 0.0 };
+        let ctx = Context { kind: here.kind, page_mm: here.page_mm, margin_mm: here.album.margin_mm, shapes,
+            snap_boxes,
+            selected: None,
+            handle_tolerance_mm: 0.0,
+            snap_mm: self.snap_mm.get(),
+        };
         Some((ctx, layout, here))
     }
 

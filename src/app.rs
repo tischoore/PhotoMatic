@@ -2354,6 +2354,7 @@ impl App {
             }
         });
         let album = album_view::create(&self.window, listener);
+        album.set_snap_distance(self.config.borrow().snap_distance_mm);
         *self.album.borrow_mut() = Some(album.clone());
         Some(album)
     }
@@ -3666,7 +3667,11 @@ impl App {
 
         let current = {
             let config = self.config.borrow();
-            settings_modal::SettingsChoice { fullscreen: config.fullscreen, open_last_project: config.open_last_project }
+            settings_modal::SettingsChoice {
+                fullscreen: config.fullscreen,
+                open_last_project: config.open_last_project,
+                snap_distance_mm: config.snap_distance_mm,
+            }
         };
         let handle = settings_modal::open(current, self.settings_notice.sender());
         *self.settings_thread.borrow_mut() = Some(handle);
@@ -3706,8 +3711,13 @@ impl App {
             let mut config = self.config.borrow_mut();
             config.fullscreen = choice.fullscreen;
             config.open_last_project = choice.open_last_project;
+            config.snap_distance_mm = choice.snap_distance_mm;
         }
         self.save_config();
+        // An open album snaps with the new distance straight away.
+        if let Some(album) = self.current_album() {
+            album.set_snap_distance(choice.snap_distance_mm);
+        }
         window_mode::apply(&self.window, choice.fullscreen);
     }
 
